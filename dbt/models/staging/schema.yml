@@ -1,0 +1,27 @@
+version: 2
+
+models:
+  - name: stg_lvr__main
+    columns:
+      - name: source_row_id
+        data_tests: [not_null, unique]
+      - name: source_release_id
+        data_tests: [not_null]
+  - name: stg_lvr__build
+    columns:
+      - name: source_row_id
+        data_tests: [not_null, unique]
+      - name: source_release_id
+        data_tests: [not_null]
+  - name: stg_lvr__land
+    columns:
+      - name: source_row_id
+        data_tests: [not_null, unique]
+      - name: source_release_id
+        data_tests: [not_null]
+  - name: stg_lvr__park
+    columns:
+      - name: source_row_id
+        data_tests: [not_null, unique]
+      - name: source_release_id
+        data_tests: [not_null]

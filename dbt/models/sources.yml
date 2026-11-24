@@ -1,0 +1,18 @@
+version: 2
+
+sources:
+  - name: lvr_raw
+    schema: lvr_raw
+    tables:
+      - name: main
+        config:
+          external_location: "read_parquet('{{ env_var('LVR_PARQUET_DIR') }}/main.parquet')"
+      - name: build
+        config:
+          external_location: "read_parquet('{{ env_var('LVR_PARQUET_DIR') }}/build.parquet')"
+      - name: land
+        config:
+          external_location: "read_parquet('{{ env_var('LVR_PARQUET_DIR') }}/land.parquet')"
+      - name: park
+        config:
+          external_location: "read_parquet('{{ env_var('LVR_PARQUET_DIR') }}/park.parquet')"
