@@ -13,9 +13,14 @@ from unittest.mock import patch
 from scripts.download_lvr_sales import ArchiveValidationError, download_latest, validate_archive
 
 
-def make_archive(*, missing_csv: bool = False, bad_data_width: bool = False) -> bytes:
+def make_archive(
+    *,
+    missing_csv: bool = False,
+    bad_data_width: bool = False,
+    bad_unrelated_width: bool = False,
+) -> bytes:
     output = io.BytesIO()
-    listed_name = "absent.csv" if missing_csv else "sales.csv"
+    listed_name = "absent.csv" if missing_csv else "a_lvr_land_a.csv"
     sales_rows = [
         ["鄉鎮市區", "交易標的"],
         ["district", "transaction sign"],
@@ -29,12 +34,17 @@ def make_archive(*, missing_csv: bool = False, bad_data_width: bool = False) -> 
     writer.writerow(["name", "schema", "description"])
     writer.writerow([listed_name, "schema-main.csv", "synthetic fixture"])
     writer.writerow(["build_time.xml", "schema-time.csv", "period fixture"])
+    if bad_unrelated_width:
+        writer.writerow(["a_lvr_land_b.csv", "schema-main-sale.csv", "presale fixture"])
 
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("manifest.csv", manifest.getvalue().encode("utf-8"))
         archive.writestr("schema-main.csv", "name,title\n鄉鎮市區,鄉鎮市區\n交易標的,交易標的\n")
         archive.writestr("schema-time.csv", "name,title\nlvr_time,案件資料期程\n")
-        archive.writestr("sales.csv", "\n".join(",".join(row) for row in sales_rows) + "\n")
+        archive.writestr(listed_name if not missing_csv else "sales.csv", "\n".join(",".join(row) for row in sales_rows) + "\n")
+        if bad_unrelated_width:
+            archive.writestr("schema-main-sale.csv", "name,title\n預售,預售\n")
+            archive.writestr("a_lvr_land_b.csv", "預售\npre-sale\n欄位多一欄,資料\n")
         archive.writestr("build_time.xml", "<?xml version='1.0'?><root><period>fixture</period></root>")
     return output.getvalue()
 
@@ -72,6 +82,37 @@ class DownloadArchiveTests(unittest.TestCase):
     def test_malformed_csv_row_width_fails_closed(self):
         with self.assertRaisesRegex(ArchiveValidationError, "line 3 has 1 columns"):
             validate_archive(io.BytesIO(make_archive(bad_data_width=True)))
+
+    def test_regular_sales_validation_ignores_malformed_presale_rows(self):
+        payload = make_archive(bad_unrelated_width=True)
+        with self.assertRaisesRegex(ArchiveValidationError, "line 3 has 2 columns"):
+            validate_archive(io.BytesIO(payload))
+        result = validate_archive(io.BytesIO(payload), regular_sales_only=True)
+        self.assertEqual(result["csv_data_rows_by_table"], {"main": 1})
+        self.assertEqual(result["data_files_by_type"]["csv_ignored_by_sales_filter"], 1)
+
+    def test_historical_download_without_resale_main_is_not_persisted(self):
+        for filename, schema in (
+            ("a_lvr_land_b.csv", "schema-main-sale.csv"),
+            ("a_lvr_land_a_build.csv", "schema-build.csv"),
+        ):
+            with self.subTest(filename=filename):
+                payload = io.BytesIO()
+                with zipfile.ZipFile(payload, "w") as archive:
+                    archive.writestr("manifest.csv", f"name,schema\n{filename},{schema}\n")
+                    archive.writestr(schema, "name,title\n編號,編號\n")
+                    archive.writestr(filename, "編號\nserial number\nfixture-1\n")
+                response = FakeResponse(payload.getvalue())
+                response.headers["Content-Type"] = "application/octet-stream"
+                with tempfile.TemporaryDirectory() as directory, patch.object(
+                    urllib.request, "urlopen", return_value=response
+                ):
+                    with self.assertRaisesRegex(ArchiveValidationError, "no regular resale main CSV"):
+                        download_latest(
+                            "https://example.test/season.zip", Path(directory),
+                            allow_octet_stream=True, regular_sales_only=True,
+                        )
+                    self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_download_is_content_addressed_and_repeat_is_noop(self):
         payload = make_archive()

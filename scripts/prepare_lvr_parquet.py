@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 import zipfile
 from collections import defaultdict
@@ -54,6 +55,15 @@ def _table_type(filename: str) -> str:
     return "main"
 
 
+def _is_resale_file(filename: str) -> bool:
+    """Select only regular resale (`_lvr_land_a`) files, excluding presale/rent."""
+    return re.fullmatch(
+        r"[a-z]_lvr_land_a(?:_(?:build|land|park))?\.csv",
+        Path(filename).name,
+        flags=re.IGNORECASE,
+    ) is not None
+
+
 def _load_manifest(archive: zipfile.ZipFile) -> list[dict[str, str]]:
     manifest_name = next(
         name for name in archive.namelist()
@@ -68,6 +78,7 @@ def _load_manifest(archive: zipfile.ZipFile) -> list[dict[str, str]]:
     return [
         {
             "name": (row.get(name_col) or "").strip(),
+            "schema": (row.get(fields.get("schema")) or "").strip() if fields.get("schema") else "",
             "description": (row.get(description_col) or "").strip() if description_col else "",
         }
         for row in reader
@@ -159,7 +170,7 @@ def convert_archive_to_parquet(
         return _verify_existing(output_dir, source_sha256)
 
     with archive_path.open("rb") as archive_file:
-        archive_summary = validate_archive(archive_file)
+        archive_summary = validate_archive(archive_file, regular_sales_only=True)
 
     staging_dir = Path(tempfile.mkdtemp(prefix=f".{source_release_id}.", dir=parquet_root))
     try:
@@ -174,11 +185,15 @@ def convert_archive_to_parquet(
             ingested_at_utc = datetime.now(timezone.utc).isoformat()
             for item in manifest_rows:
                 filename = item["name"]
-                if Path(filename).suffix.casefold() != ".csv":
+                if Path(filename).suffix.casefold() != ".csv" or not _is_resale_file(filename):
                     continue
                 table = _table_type(filename)
-                if table not in TABLE_SCHEMA:
-                    raise ValueError(f"unsupported sales table in Manifest: {filename}")
+                expected_schema = TABLE_SCHEMA[table]
+                if item["schema"].casefold() != expected_schema.casefold():
+                    raise ValueError(
+                        f"resale file {filename!r} references {item['schema']!r}; "
+                        f"expected {expected_schema!r}"
+                    )
                 frame = _read_table_file(
                     archive,
                     filename,

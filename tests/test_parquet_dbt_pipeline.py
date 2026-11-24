@@ -49,6 +49,20 @@ TABLES = {
         "english": ["serial number", "parking type", "price", "area"],
         "values": ["fixture-1", "坡道平面", "1500000", "10"],
     },
+    "a_lvr_land_b.csv": {
+        "schema": "schema-main-sale.csv",
+        "description": "測試市預售屋買賣",
+        "fields": ["交易標的", "總價元", "編號"],
+        "english": ["object", "price", "id"],
+        "values": ["預售屋", "30000000", "presale-1"],
+    },
+    "a_lvr_land_c.csv": {
+        "schema": "schema-main-rent.csv",
+        "description": "測試市不動產租賃",
+        "fields": ["交易標的", "租金元", "編號"],
+        "english": ["object", "rent", "id"],
+        "values": ["房地(土地+建物)", "30000", "rent-1"],
+    },
 }
 
 

@@ -270,12 +270,12 @@ dbt profile 的基本結構可參考官方 setup，並以當時 adapter 支援�
 
 ### 其他尚待驗證的來源問題
 
-- 確認 `build_time.xml` 的期程文字與各檔實際資料期間一致；目前 downloader 只驗證 XML well-formed，尚未解析語意。
+- 已手動讀到本 release 的 `build_time.xml` 宣告買賣案件登記日期為 2026-11-01 至 2026-11-10；但 downloader 目前只驗證 XML well-formed，尚未把期程寫入 release metadata 或跨批次核對。需要再確認歷史批次取得方式與每期內容涵蓋範圍。
 - 用至少兩個不同發布批次對照 schema hash、欄位增減、候選識別欄位及同筆交易變化；在此之前不承諾主鍵或修訂追蹤方案。
 - 單獨查明異動資料服務是否需要申請／付費、交付格式、頻率、狀態碼與識別鍵；未取得官方明確答覆前維持「批次快照差異」方案。
 - 在任何公開原始資料、快取或衍生欄位前，核對實際下載頁授權與再散布條件；data.gov.tw 上的授權標示可作線索，但不代替對供應系統條款的確認。
 
-**本節狀態：**已完成單一官方 CSV ZIP 的連線、封裝、Manifest、schema、CSV 表頭及列寬抽查；尚未驗證 XML 內容、跨批次 schema／主鍵／修訂行為、dbt/Parquet ingestion 或授權再散布細節。
+**本節狀態：**已完成單一官方 CSV ZIP 的連線、封裝、Manifest、schema、CSV 表頭及列寬抽查，並手動讀取該 release 的期程文字；尚未自動解析期程、驗證跨批次 schema／主鍵／修訂行為、歷史資料取得方式或授權再散布細節。
 
 **本機工具環境（2026-11-24）：**在目前 Linux workspace 使用 Python 3.12.3、uv 0.13.9 建立 `.venv`，並以 `pyproject.toml`／`uv.lock` 鎖定 `duckdb 2.0.1`、`polars 2.1.0`、`dbt-duckdb 1.11.1`（含 `dbt-core 1.12.7`）；`.venv/` 已加入 `.gitignore`。DuckDB／Polars import 與簡單查詢通過；正式 dbt project、release-scoped Parquet 與 DuckDB/dbt pipeline 已在第 11 節建立並以 `dbt debug`／`dbt build` 驗證。dbt profile 由 runner 暫時產生，未提交；未使用 Docker，且尚未在 Windows 環境驗證。
 
@@ -323,3 +323,40 @@ uv run python -m scripts.run_lvr_pipeline
 **如何判斷這段管線通過：**測試命令 exit code 為 0；runner 各階段未中斷；重跑顯示相同 release checksum 與兩個 `unchanged`；dbt debug 成功連線；dbt build 的模型和 tests 全通過；再用 DuckDB 查到 staging 數量與 Parquet manifest 相等，且 mart 非空。合成 fixture 已測試 Manifest 引用檔缺失、CSV 欄數錯誤、同一 release 重跑 no-op；dbt 還會檢查產生的 `source_row_id` 唯一且非空。
 
 **範圍限制：**這是單一 release 的 end-to-end POC/MVP，不等於價格估值模型或 production scheduler。尚未跨期修訂比對、還未正式連結明細表、沒有地址 geocoding、沒有回測或 UI；數值 cast 失敗保留為 NULL 並以 mart 計數，尚未做欄位精度／單位業務驗證。此 Linux runtime 的結果不保證 Windows 環境已驗證。
+
+## 12. 當前 release 資料盤點與清理方向（2026-11-24）
+
+### 目前資料長什麼樣
+
+- 這個 release 不是歷史全量資料。`build_time.xml` 的買賣登記日期窗是 **2026-11-01 至 2026-11-10**；目前一批 7,413 筆主檔只覆蓋這段期間。建模需要多期／歷史樣本，先查可取得的歷史批次，或從現在開始每次發布即保存不可變 release；不可以只用這一批聲稱能泛化到全台。
+- 主檔 33 個來源欄位（7,413 列）、建物 9 欄（11,708 列）、土地 8 欄（11,138 列）、車位 5 欄（3,487 列）。此外 Parquet 加 lineage 欄位。四表來源值目前以字串保留；欄名含交易種類、面積、總價／單價、型態、樓層、格局、屋齡、地址文字、地號等。
+- 主檔 21 個來源區域描述、301 個 `鄉鎮市區` 值；這是目前 Manifest 中觀察到的區域數，不保證全台行政區完整覆蓋。當地圖要表示「全台」時，應先將行政區列表對齊正式行政區清冊，並區分「該期沒有成交」和「來源檔缺失」。
+- 當前來源表沒有 latitude/longitude 欄。主檔的 `土地位置建物門牌` 7,413/7,413 非空、6,999 個不同文字值；7,412 筆含數字，另有 7,412 筆含「號」字樣（只比對格式，未輸出原始值）。這只能說地址字串看似有門牌標記，**不證明地址正確、座標可精確 geocode 或代表實際中心點**。本次沒有輸出任何原始地址值。
+
+### 可量測的品質現象（僅限這一批）
+
+- 主檔缺漏較多的欄位包括：非都市土地使用分區／編定約 80%、移轉編號約 71%、車位類別約 59%、建築完成年月與主要建材各約 26%、總樓層／移轉層次等約 26%。部分是交易種類或申報情境下的結構性不適用，不能一律填值或刪列。建物子表的屋齡約 41% 空白、建物分層約 50% 空白；車位面積約 12% 空白。
+- 主檔交易種類分布：房地＋車位 2,956、房地 2,497、土地 1,855、車位 73、建物 32。建物移轉總面積為 0 的 1,854 筆中，1,853 筆是土地交易；零面積不等於全表資料壞掉，但這些列不應混入住宅建物的 per-sqm 樣本。建物型態「其他」也高度包含非房地交易，應先按交易標的分 cohort 再使用。
+- 單價欄有 75 筆空白、139 筆為 0（其中 138 筆是土地類）；車位類 73 筆的單價都空白。總價在本批都可解析成整數文字，但整體價格橫跨土地、車位、建物、房地，不能直接套一套 outlier 門檻或同一個估價 target。
+- 主要欄位 `交易年月日` 有 7,411 筆 7 位數表示及 2 筆 6 位數表示；建築完成年月存在不同長度與缺漏。應按欄位定義設計民國年月／年月日 parser，遇到觀察到的非典型長度時先標成待判定，建立 `parse_status`，而不是靠全欄強制 cast。建物／土地面積的文字表示有小數且部分精度超過兩位；保留 raw，先釐清面積精度和單位，再決定儲存的 decimal scale。
+- 本批主檔 `編號` 7,413 筆皆非空且唯一。建物 11,708 列對應 5,559 個主檔編號、土地 11,138 列對應 7,352 個、車位 3,487 列對應 3,035 個；本批所有子表編號都能在主檔找到，但子表是明顯的一對多。關聯成立只在本期觀察到，尚不證明跨期穩定。日後 join 前應先依 `編號` 聚合子表，避免重複放大主檔價格；不要把目前產生的 `source_row_id` 當成跨 release 交易主鍵。
+
+### 建議清理與建模順序
+
+1. **Bronze 不改值：**保留來源 ZIP、checksum、Manifest、原始 schema 與 release 期程。Parquet string raw 欄位繼續保留，清理結果另加 typed 欄位與 parse/error flags。
+2. **先切交易 cohort：**房地、房地＋車位、土地、車位、單獨建物分開報告。若 MVP 是一般住宅估價，先只比較房地兩類，測試車位扣除與未扣除口徑；土地／車位／單獨建物不併入同一個房價模型。不要只因零面積或缺單價就刪除全表列。
+3. **日期／數值解析可追溯：**清掉空白後轉 typed columns，保留 raw；日期採欄位專屬 ROC parser，面積按原始精度存 DECIMAL，總價／單價按整數元或文件定義轉型。為無法解析、零／負值、缺漏、極端值增加旗標，先按交易 cohort 與可比面積分析，再決定排除或人工審核。
+4. **交易特徵建模前再連明細：**在一筆主檔交易層級聚合建物數／面積、土地數／面積、車位數／面積與價格；保留各表 rows 和匹配率。先決定多建物、多車位及面積口徑，不做直接扁平 join。
+5. **逐步增加地理精度：**目前可安全做的第一層是行政區 join 至官方界線 polygon，並標示行政區層級的不確定性。若要地點特徵細到門牌／地號，另建 geocoding／地址匹配表，保存座標來源、匹配等級、分數、行政區／門牌精度及版本；抽樣人工驗證後才用於 model。公開地圖先用行政區或有足夠樣本的彙總格網，不直接揭露逐筆點位。
+6. **先明確 target，再擴張全台：**MVP 優先輸出地點＋物件條件下的「每坪價格區間」，之後可依輸入面積換算物件總價區間。官方欄位是元／平方公尺，canonical/raw 層保留該單位；展示時用 1 坪 = 3.305785 平方公尺轉成元／坪，避免重複轉換與捨入。先選一種住宅交易 cohort 和車位口徑，做近期可比案例／簡單 baseline，再以時間切分回測、另外做地理 holdout 檢查空間泛化。地圖要固定或讓使用者選擇物件情境（型態、面積、屋齡等），每區顯示樣本量、資料日期、位置精度及區間寬度；不以隨機 train/test 或未校準分數宣稱可靠機率。
+
+### 歷史批次下載與循序回補（2026-11-24）
+
+- 官方資料集 [18703「非本期發布之實價批次資料」](https://data.gov.tw/dataset/18703) 公開列出 15 個季度 CSV ZIP：112S1–115S3（2023 Q1–2026 Q3）；資料集備註雖稱資料自民國 101 年起提供，公開清單不代表 2012 年起每季都可下載。入口：[內政部 DownloadOpenData](https://plvr.land.moi.gov.tw/DownloadOpenData)。
+- 已實際下載並轉換清單中的 **15/15 季**，使用 `uv run python -m scripts.backfill_lvr_sales --start 112S1 --end 115S3`。原 ZIP 與 Parquet 分別放在 `data/raw/moi_lvr/sales_history/season=<season>/`、`data/parquet/moi_lvr/sales_history/season=<season>/`，均由 `.gitignore` 排除。原始 ZIP 總計 **232,751,016 bytes**；挑選的買賣主檔共 **1,307,345 rows**，連同建物、土地、車位明細共 **6,099,866 rows**。每個季度依 ZIP SHA-256 保存，不覆寫舊 checksum。
+- 15 份 `build_time.xml` 顯示登記日期窗由 111-12-11 至 115-09-10，季度窗口前後銜接；因此 112S1 資料其實包含部分 2022-12 的登記案件，不能把季資料期別直接等同曆年季度成交日。這只確認來源宣告的登記日期範圍，不證明沒有跨期重複交易或後續修訂。
+- 歷史 ZIP 同時含 schema-main（33 欄，`*_lvr_land_a*` 一般買賣）、schema-main-sale（31 欄，`*_lvr_land_b*` 預售屋買賣）、schema-main-rent（35 欄，`*_lvr_land_c*` 租賃）。本次的產品 cohort 僅選 `*_lvr_land_a.csv` 及其 build/land/park 明細，排除預售屋及租賃，沒有把不同 schema 的主檔混堆。下載器允許歷史 endpoint 回傳的 `application/octet-stream`，但仍完整檢查 ZIP CRC、Manifest、schema、選定 CSV 欄寬；未選 cohort 的 CSV 不因其列寬問題阻擋一般買賣回補，但 Manifest 沒有一般買賣主檔的歷史包會在寫入 ZIP 或 sidecar 之前被拒絕。115S2 ZIP 本身為 14,705,972 bytes、SHA-256 `6b4c148bad106a235dddf214001d605ff9ffa45ac50561f7125c6d7fa795d4da`。
+- `scripts.backfill_lvr_sales` 依序迴圈下載並轉換每季；重新跑 115S3 後回報 download `unchanged`、Parquet `unchanged`，證明對該批次可重跑且不重複產生 Parquet。為檢查官方是否修訂舊季度，重跑仍會 GET 該季度 URL 再比 checksum；不是跳過網路的 cache。若歷史 ZIP 變動，新 checksum 會形成另一份不可變 release，尚未自動判定或合併修訂。
+- **循序回補可行；完整 incremental analytics 尚未完成。**目前資料是各季度獨立的 snapshot Parquet，還沒有跨季 union/dbt mart、跨期交易去重、異動語意處理或定期排程。下一步應把各季 append/union 成有 `source_quarter` 與 `source_release_id` lineage 的分析來源，量測跨季重複／修訂後，再決定 incremental merge key；不能只因季度窗口銜接就把「逐季下載」視為官方事件流。
+
+**本節證據界線：**這次驗證只涵蓋官方目錄列出的 15 季、所選一般買賣 cohort 及本機 Linux pipeline；沒有證據顯示資料集列出的季別等於民國 101 年以來完整連續資料。原始逐筆地址未輸出或加入 Git。本節的批次下載和轉換也不代表已實作估價、地理編碼或完成模型。

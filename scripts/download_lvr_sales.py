@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import urllib.request
@@ -36,7 +37,19 @@ def _normalized_name(name: str) -> str:
     return PurePosixPath(name.replace("\\", "/")).name.casefold()
 
 
-def validate_archive(fileobj: BinaryIO) -> dict[str, Any]:
+def _is_regular_resale_file(name: str) -> bool:
+    return re.fullmatch(
+        r"[a-z]_lvr_land_a(?:_(?:build|land|park))?\.csv",
+        PurePosixPath(name).name,
+        flags=re.IGNORECASE,
+    ) is not None
+
+
+def validate_archive(
+    fileobj: BinaryIO,
+    *,
+    regular_sales_only: bool = False,
+) -> dict[str, Any]:
     """Validate ZIP integrity, Manifest references, schemas, and CSV row widths."""
     try:
         archive = zipfile.ZipFile(fileobj)
@@ -139,6 +152,10 @@ def validate_archive(fileobj: BinaryIO) -> dict[str, Any]:
             if suffix == ".csv":
                 if schema_fields is None:
                     raise ArchiveValidationError(f"CSV {item['name']!r} has no usable schema")
+                if regular_sales_only and not _is_regular_resale_file(item["name"]):
+                    counts["csv_ignored_by_sales_filter"] += 1
+                    data_file_count += 1
+                    continue
                 try:
                     with archive.open(info) as binary:
                         text_stream = io.TextIOWrapper(binary, encoding="utf-8-sig", newline="")
@@ -188,6 +205,8 @@ def validate_archive(fileobj: BinaryIO) -> dict[str, Any]:
 
         if data_file_count != len(manifest_rows):
             raise ArchiveValidationError("not all Manifest entries were validated")
+        if regular_sales_only and "main" not in row_counts:
+            raise ArchiveValidationError("Manifest has no regular resale main CSV")
 
         return {
             "zip_entry_count": len(infos),
@@ -203,6 +222,8 @@ def download_latest(
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     *,
     max_bytes: int = MAX_DOWNLOAD_BYTES,
+    allow_octet_stream: bool = False,
+    regular_sales_only: bool = False,
 ) -> dict[str, Any]:
     """Download, validate, and atomically persist a content-addressed ZIP snapshot."""
     output_dir = Path(output_dir)
@@ -224,7 +245,10 @@ def download_latest(
                 if status != 200:
                     raise RuntimeError(f"download returned HTTP {status}, expected 200")
                 content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
-                if content_type not in {"application/zip", "application/x-zip-compressed"}:
+                accepted_content_types = {"application/zip", "application/x-zip-compressed"}
+                if allow_octet_stream:
+                    accepted_content_types.add("application/octet-stream")
+                if content_type not in accepted_content_types:
                     raise RuntimeError(f"unexpected Content-Type: {content_type or '(missing)'}")
                 content_length = response.headers.get("Content-Length")
                 response_headers = {
@@ -252,7 +276,7 @@ def download_latest(
             )
 
         with temp_path.open("rb") as archive_file:
-            inspection = validate_archive(archive_file)
+            inspection = validate_archive(archive_file, regular_sales_only=regular_sales_only)
 
         sha256 = digest.hexdigest()
         release_id = f"sha256-{sha256}"
@@ -322,10 +346,23 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=DEFAULT_URL, help="official CSV ZIP URL")
+    parser.add_argument("--season", help="historical season code, e.g. 112S1; enables official octet-stream ZIP response")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args(argv)
+    if args.season and not re.fullmatch(r"1\d{2}S[1-4]", args.season):
+        parser.error("--season must look like 112S1")
+    url = (
+        f"https://plvr.land.moi.gov.tw/DownloadSeason?season={args.season}&type=zip&fileName=lvr_landcsv.zip"
+        if args.season else args.url
+    )
+    output_dir = args.output_dir / f"season={args.season}" if args.season else args.output_dir
     try:
-        result = download_latest(args.url, args.output_dir)
+        result = download_latest(
+            url,
+            output_dir,
+            allow_octet_stream=bool(args.season),
+            regular_sales_only=bool(args.season),
+        )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
