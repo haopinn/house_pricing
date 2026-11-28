@@ -4,6 +4,8 @@
 
 **每個 session 開始前，先讀 [`docs/north-star.md`](docs/north-star.md)。** 它定義終極目標、架構圖（①–⑨ 節點）、里程碑、設計原則與 scope guard。工作要能對應到某個節點與目前焦點里程碑；偏離時先問使用者。
 
+**派出 subagent 時，在它的 prompt 裡要求先讀 `AGENTS.md` 與 `docs/north-star.md`。** Subagent 不會自動載入 `CLAUDE.md`／`AGENTS.md`（見 `evals/north_star/RESULTS.md`）。
+
 ## Repo 地圖
 
 | 路徑 | 內容 |
