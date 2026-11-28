@@ -1,0 +1,216 @@
+# North Star：Agentic Geospatial Real Estate Intelligence
+
+> 這份文件定義本 repo 的**終極目標、系統架構與里程碑**。每個 session 開始前先讀這份；所做的工作都應能對應到下方架構圖的某個節點與某個里程碑。
+> 最後更新：2026-11-28
+
+## 1. 終極目標
+
+**以自然語言驅動的台灣房地產時空分析、估值與 self-service analytics 平台。**
+
+使用者可以：
+
+- **Exploration Mode**：自己操作疊在 OSM 底圖上的 HTML 地圖、時間軸、篩選器與圖表，瀏覽時空成交資料集。
+- **Agent Mode**：用 prompt 詢問，例如「民生東路三段最近一年房價」「這個座標 500m 內的租金」「25 坪、屋齡 15 年的電梯大樓合理價」「幫我做一個比較不同屋齡走勢的 dashboard」。Agent 會解析位置（路名／門牌／經緯度／地號），規劃分析，呼叫 typed tools，回傳有證據支撐的敘述，以及受 schema 約束的地圖或 dashboard。
+
+核心研究問題（README 主軸）：
+
+> **Can an AI agent reliably translate natural-language real estate questions into reproducible spatiotemporal analytics, statistical inference, and interactive geospatial data products?**
+
+**最有價值的資產是經過治理、保留歷史版本、空間定位可靠的房地產資料集，不是 agent，也不是 GNN。** LLM、agent framework 和模型都可以換；資料、data contract、point-in-time 特徵和評估協定則會隨時間累積價值。
+
+## 2. 系統架構
+
+圖中標示的狀態：✅ 已有 · 🟡 進行中／PoC · ⬜ 規劃中 · ⏸ 刻意延後
+
+```mermaid
+flowchart TB
+  subgraph SRC["① 資料來源"]
+    direction LR
+    S0["Tier 0 交易<br/>實價登錄 買賣✅ 租賃⬜ 預售⬜<br/>土地／建物／車位明細✅"]
+    S1["Tier 1 空間脈絡<br/>NLSC 行政界✅ 地籍／國土利用⬜<br/>都市計畫分區⬜ TDX 捷運／公車⬜<br/>OSM／Overture⬜ 人口⬜ 商工⬜"]
+    S2["Tier 2 進階（需 ablation 證明價值）<br/>淹水／液化⏸ DEM⏸ Sentinel-2⏸<br/>學區⏸ 捷運通車史⏸ 利率政策⏸"]
+  end
+
+  subgraph ING["② Ingestion 與 Geocoding（Python scripts + systemd）"]
+    direction LR
+    I1["download / backfill LVR✅<br/>checksum 定址、不可覆寫"]
+    I2["prepare_lvr_parquet✅<br/>release-scoped、lineage 欄位"]
+    G1["Geocoding🟡<br/>MOA 門牌／地號中心點<br/>TGOS 試點<br/>輸出 precision level + 不確定半徑"]
+  end
+
+  subgraph WH["③ Lakehouse（Parquet + DuckDB + dbt）"]
+    direction LR
+    B["Bronze✅<br/>raw ZIP snapshot<br/>hash + release_id"]
+    SV["Silver🟡<br/>stg_lvr__*✅<br/>int_transactions⬜ 清理旗標⬜<br/>geocode join⬜ 版本 diff⬜"]
+    GD["Gold⬜<br/>point-in-time 特徵表<br/>可比成交 mart<br/>預聚合趨勢 / H3"]
+    DQ["DQ／Quarantine🟡<br/>dbt tests✅ preflight🟡<br/>release 摘要⬜"]
+  end
+
+  subgraph FE["④ 空間特徵（point-in-time）⬜"]
+    F1["H3 cell、捷運／站點距離<br/>分區 spatial join、鄰近成交統計<br/>只能用估價日之前的資料"]
+  end
+
+  subgraph ML["⑤ 空間統計與模型"]
+    direction LR
+    M0["M0 可比成交中位數🟡"]
+    M1["M1 Hedonic🟡"]
+    M2["M2 GBM（主模型）🟡"]
+    M3["M3 SAR / SEM / MGWR⬜"]
+    M4["M4 Regression kriging 🟡<br/>LISA 殘差診斷⬜"]
+    M5["M5 時空模型⬜"]
+    M6["M6 GNN（ablation）⏸"]
+    EV["評估協定<br/>temporal holdout · spatial block CV<br/>ST holdout · interval coverage<br/>依稀疏度分組"]
+  end
+
+  subgraph SVC["⑥ Serving"]
+    direction LR
+    T["Typed Tool API⬜（FastAPI + Pydantic）<br/>resolve_location · query_transactions · buffer_search<br/>price_trend · price_distribution · local_moran<br/>find_comparables · valuate · get_context<br/>check_coverage · check_sample_size<br/>create_map_layer · create_chart"]
+    TL["GeoParquet / PMTiles⬜"]
+  end
+
+  subgraph AG["⑦ Agent Runtime（LangGraph）⬜"]
+    direction LR
+    A1["Intent + 澄清<br/>（歧義路名反問）"] --> A2["AnalysisPlan<br/>Pydantic contract"]
+    A2 --> A3["Tool 執行<br/>（agent 不自己算數字）"]
+    A3 --> A4["Evidence validator<br/>數字比對 · n / CI · 拒答"]
+    A4 --> A5["敘述 + DashboardSpec"]
+  end
+
+  subgraph UI["⑧ 前端"]
+    direction LR
+    U1["Exploration Mode⬜<br/>Folium 原型 → MapLibre + DuckDB-WASM"]
+    U2["Agent Mode⬜<br/>對話 + 地圖狀態同步"]
+    U3["Spec Renderer⬜<br/>Vega-Lite + 固定圖層型別<br/>schema 驗證，不跑任意 HTML/JS"]
+  end
+
+  subgraph EVAL["⑨ Agent Eval⬜"]
+    E1["~100 題 NL benchmark<br/>golden SQL / spatial scope / metrics / spec<br/>intent · location · 時空精度 · grounding · abstention"]
+  end
+
+  SRC --> ING --> B --> SV --> GD
+  DQ -.-> SV
+  DQ -.-> GD
+  G1 --> SV
+  GD --> FE --> ML
+  EV -.-> ML
+  ML --> T
+  GD --> T
+  GD --> TL
+  T --> A3
+  A5 --> U3
+  TL --> U1
+  U2 --> A1
+  U3 --> U1
+  U3 --> U2
+  E1 -.-> AG
+```
+
+### 三種 workflow 不要混在一起
+
+| Workflow | 負責 | 現況 → 目標 |
+|---|---|---|
+| Data（ingest、ETL、DQ、訓練） | 產生可重建的 Gold 層與模型 | `scripts/` + systemd ✅ → Dagster ⏸（等到多個來源有排程依賴時再導入） |
+| Application agent（使用者查詢） | 規劃、呼叫 tool、驗證、輸出 spec | LangGraph + Pydantic ⬜（先證明簡單 tool-calling loop 不夠用） |
+| Development agent（寫程式、研究） | 開發本 repo | Claude Code / Pi + subagents，讀 `AGENTS.md` |
+
+### Agent runtime 的資料流
+
+```mermaid
+sequenceDiagram
+  actor U as User
+  participant P as Planner (LangGraph)
+  participant T as Typed Tools
+  participant D as Gold / Models
+  participant V as Validator
+  participant R as Spec Renderer
+  U->>P: 「民生東路三段最近一年房價」
+  P->>T: resolve_location("民生東路三段")
+  T-->>P: 候選路段 + precision（有歧義時反問 U）
+  P->>P: 產生 AnalysisPlan（範圍、時間、屋型、分析、視覺化）
+  P->>T: query_transactions / price_trend / check_sample_size
+  T->>D: point-in-time 查詢
+  D-->>T: 結果 + n + CI
+  T-->>V: tool outputs
+  V-->>P: 敘述數字是否與 tool 輸出一致；n 不足時拒答
+  P->>R: DashboardSpec（JSON，已通過 schema 驗證）
+  R-->>U: 地圖 + 圖表 + 有證據支撐的敘述
+```
+
+## 3. 不可妥協的設計原則
+
+1. **Point-in-time correctness。** 每筆估值、鄰近特徵、kriging 或圖結構只能使用估價日之前已公開的資料（交易日、登記日和首次可見日要分開）。2023 年的回測不能用 2026 年的捷運站或商家密度。
+2. **不確定性是產品的一部分。** 每個數字都附樣本數、區間與空間解析度；稀疏時從街廓收縮到行政區（partial pooling），樣本不足就明說「資料不足」。
+3. **三種輸出不能混用：** 物件估值（現在合理價）、區域歷史走勢、未來預測。最後一種不做承諾。
+4. **Agent 不計算任何數字。** LLM 只負責澄清、規劃、挑 tool 和敘述；數字一律來自 tool。敘述裡的數字要能自動比對 tool 輸出。
+5. **Agent 只輸出 spec，不輸出任意程式碼。** Dashboard／地圖是經過 schema 驗證的 JSON（Vega-Lite + 固定圖層型別），由固定的 renderer 呈現。
+6. **複雜模型要證明自己。** M0→M6 依序比較；新模型必須在 spatial / temporal / ST holdout 上勝過較簡單的模型，才能成為預設。輸了也要記錄成研究結果。
+7. **描述性關聯 ≠ 因果。** 例如捷運通車後房價上漲，不代表是捷運造成的；event study 要明確寫出因果假設。
+8. **資料治理：** raw 不可覆寫、schema 不符時 fail closed、geocode 要附 precision level、log 不留地址／token。輸出標示「統計推估，非正式鑑價」。公開展示以區域彙總為主，並保留 OSM ODbL attribution。
+
+## 4. 里程碑
+
+每個里程碑都要能獨立驗收。**先打通一條 vertical slice**：實價登錄 → geocoding → DuckDB/dbt → 地圖查詢 → 房價趨勢 → agent tool calling → HTML dashboard。之後的工作是擴充這條已能運作的產品線，不是開發彼此沒串起來的技術模組。
+
+| # | 里程碑 | 驗收條件（exit criteria） | 狀態 |
+|---|---|---|---|
+| 01 | **Spatial Data Foundation**（DE / GIS） | 多個 release 可安全重跑；`int_transactions` 含清理旗標與車位拆分；geocode 附 precision 並 join 進 Silver；release DQ 摘要；GeoParquet 匯出 | 🟡 買賣 15 季已回補（1.3M 列）、staging + dbt tests 完成；MOA geocoding 約 1% |
+| 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n），能匯出靜態 HTML | ⬜ |
+| 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用） |
+| 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗） |
+| 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | ⬜ |
+| 06 | **Advanced Research & Agent Eval** | GNN／時空模型 ablation；約 100 題 spatial agent benchmark，比較不同 agent 設計 | ⏸ |
+
+**目前焦點：M01 → M02 的 vertical slice。** 範圍先鎖定單一都會區（預設雙北，詳見 §7）。
+
+## 5. 技術選型
+
+| Layer | 已採用 | 規劃 | 延後 |
+|---|---|---|---|
+| 環境 | Python 3.12、uv | | |
+| Storage / Engine | Parquet、DuckDB、dbt-duckdb、Polars | DuckDB Spatial、GeoParquet、H3 | |
+| Orchestration | scripts + systemd user units | | Dagster |
+| DQ | dbt tests、pytest | Pandera | |
+| Spatial | NLSC 界線 | GeoPandas、Shapely、pyproj、PySAL、PyKrige／GSTools | |
+| ML | scikit-learn（PoC）| LightGBM／CatBoost、MLflow | PyTorch Geometric |
+| Agent | | LangGraph、Pydantic、Pydantic Evals／DeepEval | |
+| Serving / UI | | FastAPI、Folium → MapLibre、PMTiles、Vega-Lite／Altair | deck.gl、DuckDB-WASM（視資料量） |
+
+新增依賴前先確認它服務哪個里程碑；不要一次裝齊整份清單。
+
+## 6. Scope guard：避免發散
+
+開始任何工作前，先回答三個問題：
+
+1. **對應哪個架構節點（①–⑨）和哪個里程碑？** 無法對應就先停下來問使用者，或記到 §8 的 backlog。
+2. **是否屬於目前焦點里程碑？** 若要跳到後面的里程碑（例如 M01 還沒完成就做 agent 或 GNN），要先經使用者同意。
+3. **新增資料來源或模型時：** 它服務哪個特徵、哪個評估？Tier 2 資料要先有 ablation 計畫；新模型要先有能勝過的 baseline 和評估協定。
+
+Session 結束時：
+
+- 若有節點或里程碑狀態改變，更新 §2 的圖示和 §4 的狀態欄。
+- 重要決策或取捨記到 §8 的決策紀錄（一行，附日期）。
+- 研究結果寫在 `research/`，並從這裡連結過去；這份文件只放摘要。
+
+## 7. 待決事項
+
+- **MVP 地理範圍：** 預設雙北（資料密、捷運完整，空間 PoC 也用雙北），尚待使用者確認。
+- **地址揭露精細度：** 批次資料的門牌是完整門牌還是區間，要依 release 逐期檢查；這會決定 precision level 的分布。
+- **MOA／TGOS 批次授權與額度：** 正式啟用條件見 `research/overnight-address-geocoding.md`。
+- **都市計畫分區與國土利用圖資：** vector bulk download、歷史版本與再散布授權尚未逐一查證。
+- **OSM tile provider：** 公開服務時要改用符合使用政策的 provider 或自架 tiles。
+
+## 8. 決策紀錄與 backlog
+
+| 日期 | 決策 |
+|---|---|
+| 2026-11-24 | 行政區尺度 kriging 未採用：variogram range 碰上界，且 MAE 不如行政區 Ridge／ExtraTrees（`research/spatial_valuation_poc.md`） |
+| 2026-11-28 | 確立本文件為 repo 北極星；Dagster 延後，先以 scripts + systemd 運作 |
+
+Backlog（已想到、但不在目前焦點）：租賃與預售屋 ingestion、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率。
+
+## 相關文件
+
+- [開放資料深度探索與 infra 藍圖](../research/real-estate-open-data-deep-dive.md)
+- [時空估價研究](../research/taiwan-housing-spatiotemporal-valuation.md)
+- [空間估價 PoC](../research/spatial_valuation_poc.md) · [PyCaret baseline](../research/pycaret_ml_poc.md)
+- [MOA geocoding 長跑](../research/overnight-address-geocoding.md) · [TGOS 試點](../research/tgos-geocoding-pilot.md) · [MOA 地號查核](../research/moa-parcel-pilot.md)
