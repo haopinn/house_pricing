@@ -1,0 +1,455 @@
+"""Resume MOA address and parcel-center lookups for a fixed set of LVR releases."""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import signal
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+from argparse import ArgumentParser
+from collections import Counter
+from contextlib import closing, contextmanager
+from pathlib import Path
+from threading import Event
+
+import polars as pl
+from dotenv import dotenv_values
+
+from .geocode_moa_parcels import (
+    ROOT, VERSION, WKID, ParcelReview, PilotError, SourceError, arcgis_error_code, decode_result,
+    number_setting, parcel_fields, parse_geometry, private_file, response_error, retry_at, xy,
+)
+from .geocode_tgos import normalize_address
+from .moa_http_transport import ADDRESS_ENDPOINT, ENDPOINT, MAX_BODY, ArcGISHttp, HttpFailure, HttpReply
+
+RELEASES = Path(__file__).with_name("moa_location_releases.txt")
+SOURCE_ROOT = ROOT / "data/parquet/moi_lvr"
+STATE = ROOT / "data/geocoding/moa-locations/state.sqlite3"
+LOGGER = logging.getLogger(__name__)
+SECONDS_PER_DAY = 86400
+TAIPEI_OFFSET = 8 * 3600
+COOLDOWN = 300
+COLUMNS = ("source_release_id", "source_row_id", "土地位置建物門牌", "source_area_description", "鄉鎮市區")
+KINDS = ("address", "parcel")
+MIN_INTERVAL = 3
+HAN = r"[\u3400-\u9fff]"
+COUNTY = re.compile(rf"{HAN}{{1,3}}[縣市]")
+DISTRICT = re.compile(rf"{HAN}+[區鄉鎮市]")
+PARCEL = re.compile(rf"({HAN}+段)([0-9]{{1,4}}(?:-[0-9]{{1,4}})?)(地號|號)?")
+ROAD_SECTION = re.compile(r"(?:路|街|大道)[一二三四五六七八九十廿百0-9]+段$")
+HOUSE = re.compile(rf"{HAN}[\u3400-\u9fff0-9]*?[0-9]+(?:之[0-9]+)?號(?:之[0-9]+)?"
+                   r"(?:(?:地下)?[0-9一二三四五六七八九十百零〇]+[樓層](?:之[0-9]+)?)?")
+
+
+def classify(raw: str | None, area: str | None, district_name: str | None) -> tuple[str, str | None]:
+    text = normalize_address(raw or "")
+    if not text:
+        return "excluded", None
+    county = normalize_address(area or "").removesuffix("不動產買賣")
+    district = normalize_address(district_name or "")
+    if (len(text) > 100 or not text.isprintable() or not COUNTY.fullmatch(county)
+            or not DISTRICT.fullmatch(district)):
+        return "review", None
+    # Compare 台/臺 for administrative context only; keep the submitted spelling.
+    district = "" if district.replace("台", "臺") == county.replace("台", "臺") else district
+    prefix = county + district
+    qualified = text.replace("台", "臺").startswith(prefix.replace("台", "臺"))
+    local = text[len(prefix):] if qualified else text
+    parcel = PARCEL.fullmatch(local)
+    if parcel and not ROAD_SECTION.search(parcel[1]):
+        if (not qualified and re.search(r"[市縣鄉鎮區]", parcel[1].split("段", 1)[0])) or (
+                parcel[3] == "號" and not parcel[1].endswith("小段")):
+            return "review", None
+        # The existing parcel lookup was verified only with SpatialRefZone=本島.
+        if county in {"澎湖縣", "金門縣", "連江縣"}:
+            return "review", None
+        admin = text[:len(prefix)] if qualified else prefix
+        return "parcel", admin + parcel[1] + parcel[2] + "號"
+    if qualified and "地號" not in local and not re.search(r"[0-9][至到][0-9]", local) and HOUSE.fullmatch(local):
+        return "address", text
+    return "review", None
+
+
+def release_paths() -> list[Path]:
+    return [SOURCE_ROOT / line for line in RELEASES.read_text(encoding="utf-8").splitlines() if line]
+
+
+def classified_rows(paths: list[Path]):
+    releases = [path.parent.name for path in paths]
+    if not releases or len(set(releases)) != len(releases):
+        raise PilotError("Expected a nonempty set of unique LVR releases")
+    for path, release in zip(paths, releases):
+        if path.name != "main.parquet" or not re.fullmatch(r"sha256-[a-f0-9]{64}", release):
+            raise PilotError("Invalid pinned LVR release path")
+        try:
+            frame = pl.read_parquet(path, columns=list(COLUMNS)).select(*COLUMNS)
+        except (OSError, pl.exceptions.PolarsError):
+            raise PilotError("Could not read the pinned LVR main.parquet columns") from None
+        if (any(dtype != pl.String for dtype in frame.dtypes) or not frame.height
+                or frame[COLUMNS[0]].null_count() or frame[COLUMNS[0]].unique().to_list() != [release]
+                or frame[COLUMNS[1]].null_count() or "" in frame[COLUMNS[1]]
+                or frame[COLUMNS[1]].n_unique() != frame.height):
+            raise PilotError("Invalid LVR source schema or non-unique release/row lineage")
+        for release_id, row_id, raw, area, district in frame.iter_rows():
+            kind, query = classify(raw, area, district)
+            yield release_id, row_id, kind, query
+
+
+def location_key(kind: str, query: str) -> str:
+    version = VERSION if kind == "parcel" else "v1"
+    return hashlib.sha256(f"moa-location\0{kind}\0{version}\0{WKID}\0{query}".encode()).hexdigest()
+
+
+def dry_run(paths: list[Path]) -> str:
+    counts: Counter[str] = Counter()
+    distinct: dict[str, set[str]] = {kind: set() for kind in KINDS}
+    for _, _, kind, query in classified_rows(paths):
+        counts[kind] += 1
+        if query is not None:
+            distinct[kind].add(query)
+    total = sum(len(keys) for keys in distinct.values())
+    return (f"Dry run: {len(paths)} releases; {counts.total():,} source rows; zero requests.\n"
+            f"Rows: address={counts['address']:,} parcel={counts['parcel']:,} "
+            f"review={counts['review']:,} excluded={counts['excluded']:,}.\n"
+            f"Distinct queries: {total:,} (address={len(distinct['address']):,}, parcel={len(distinct['parcel']):,}).\n"
+            f"At {MIN_INTERVAL}s between queries: about {total * MIN_INTERVAL / SECONDS_PER_DAY:.1f} days, "
+            "excluding response time, quota waits and cooldowns.")
+
+
+class AddressReview(SourceError):
+    """A recognized per-address outcome without trustworthy coordinates."""
+
+
+def parse_address(reply: HttpReply, address: str) -> tuple[str, float | None, float | None]:
+    payload = None
+    if len(reply.body) <= MAX_BODY:
+        try:
+            payload = json.loads(reply.body)
+        except (ValueError, RecursionError):
+            pass
+    if issue := response_error(reply.status, reply.retry_after, arcgis_code=arcgis_error_code(payload)):
+        raise issue
+    if not isinstance(payload, dict) or "error" in payload:
+        raise SourceError("MOA address API returned an invalid JSON response")
+    if payload.get("Status") == "查無資料" and payload.get("x") is None and payload.get("y") is None:
+        return "no_match", None, None
+    detail = payload.get("ErrMsg")
+    if (payload.get("Status") == "定位失敗" and isinstance(detail, str)
+            and {"address", "wkid", "x", "y"}.isdisjoint(payload)):
+        summary = detail.partition("\n")[0].strip()
+        # MOA combines several upstream errors here; it is not a verified no-match.
+        if summary.startswith("查無") and "定位" in summary and "TGOS" in detail and "ESRI" in detail:
+            raise AddressReview("MOA address lookup returned no usable result from its providers")
+    returned = payload.get("address")
+    status_ok = payload.get("Status") == "定位成功"
+    address_present = isinstance(returned, str) and bool(returned.strip())
+    fields_present = {"wkid", "x", "y"} <= payload.keys()
+    if not (status_ok and address_present and fields_present):
+        raise SourceError("MOA address API response failed envelope validation "
+                          f"(status_ok={status_ok}, address_present={address_present}, fields_present={fields_present})")
+    address_matches = normalize_address(returned) == address
+    wkid_ok = type(payload["wkid"]) is int and payload["wkid"] == WKID
+    try:
+        coords = xy((payload["x"], payload["y"]))
+    except (ValueError, OverflowError):
+        coords = None
+    if not wkid_ok or coords is None:
+        issue = AddressReview if address_matches else SourceError
+        raise issue(f"MOA address API response failed coordinate validation "
+                    f"(address_matches={address_matches}, wkid_ok={wkid_ok}, coordinates_ok={coords is not None})")
+    if not address_matches:
+        return "review", None, None
+    return "matched", *coords
+
+
+def lookup(kind: str, address: str, address_fetch, parcel_fetch) -> tuple[str, float | None, float | None]:
+    if kind == "address":
+        return parse_address(address_fetch({"address": address, "wkid": str(WKID), "f": "pjson"}), address)
+    reply = parcel_fetch(parcel_fields(address, VERSION))
+    payload = decode_result(reply.body, reply.status, reply.retry_after)
+    if not payload["ReturnResult"]:
+        return "no_match", None, None
+    status, longitude, latitude, _ = parse_geometry(payload, address)
+    return "parcel_center" if status == "matched" else status, longitude, latitude
+
+
+def check_state_directory(path: Path) -> None:
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PilotError("The MOA location state directory must be private (mode 0700)")
+
+
+@contextmanager
+def open_writer(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    check_state_directory(path.parent)
+    with private_file(path.with_suffix(".lock")) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PilotError("Another MOA location worker is writing this state") from None
+        with private_file(path), closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA foreign_keys=ON")
+            yield db
+
+
+def is_prepared(db: sqlite3.Connection) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='request_gate'").fetchone() is not None
+
+
+def prepare(db: sqlite3.Connection, paths: list[Path]) -> bool:
+    if is_prepared(db):
+        return False
+    with db:
+        db.executescript("""
+            BEGIN;
+            CREATE TABLE locations (
+                location_key TEXT PRIMARY KEY,
+                method TEXT NOT NULL CHECK (method IN ('address', 'parcel')),
+                query TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','in_flight','matched','parcel_center','no_match','review','unknown')),
+                longitude REAL, latitude REAL, checked_epoch REAL,
+                CHECK ((longitude IS NULL) = (latitude IS NULL)),
+                CHECK ((status IN ('matched', 'parcel_center')) = (longitude IS NOT NULL))
+            );
+            CREATE INDEX locations_status ON locations(status);
+            CREATE TABLE source_links (
+                source_release_id TEXT NOT NULL,
+                source_row_id TEXT NOT NULL,
+                location_key TEXT REFERENCES locations(location_key),
+                input_status TEXT NOT NULL CHECK (input_status IN ('queued', 'review', 'excluded')),
+                PRIMARY KEY (source_release_id, source_row_id),
+                CHECK ((input_status = 'queued') = (location_key IS NOT NULL))
+            );
+            CREATE TABLE request_gate (id INTEGER PRIMARY KEY CHECK (id=1), resume_at REAL NOT NULL);
+            INSERT INTO request_gate VALUES (1, 0);
+            CREATE TABLE daily_usage (day INTEGER PRIMARY KEY, attempts INTEGER NOT NULL);
+        """)
+        for release, row_id, kind, query in classified_rows(paths):
+            key = None
+            if query is not None:
+                key = location_key(kind, query)
+                db.execute("INSERT INTO locations(location_key, method, query) VALUES (?, ?, ?) "
+                           "ON CONFLICT(location_key) DO NOTHING", (key, kind, query))
+            db.execute("INSERT INTO source_links VALUES (?, ?, ?, ?)",
+                       (release, row_id, key, "queued" if key is not None else kind))
+    return True
+
+
+def quota_day(epoch: float) -> int:
+    return (math.floor(epoch) + TAIPEI_OFFSET) // SECONDS_PER_DAY
+
+
+def used_today(db: sqlite3.Connection, day: int) -> int:
+    row = db.execute("SELECT attempts FROM daily_usage WHERE day=?", (day,)).fetchone()
+    return row[0] if row else 0
+
+
+def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait, clock=time.time) -> bool:
+    """Return True after draining the queue, or False after an orderly stop."""
+    with db:
+        if db.execute("UPDATE locations SET status='unknown', checked_epoch=? WHERE status='in_flight'",
+                      (clock(),)).rowcount:
+            db.execute("UPDATE request_gate SET resume_at=max(resume_at, ?)", (clock() + COOLDOWN,))
+            LOGGER.warning("Recovered an interrupted lookup; marked unknown without retry")
+    reviews = dict.fromkeys(KINDS, 0)
+    while not wait(0):
+        row = db.execute("SELECT location_key, method, query FROM locations WHERE status='pending' "
+                         "ORDER BY rowid LIMIT 1").fetchone()
+        if row is None:
+            return True
+        key, kind, address = row
+        now = clock()
+        day = quota_day(now)
+        used = used_today(db, day)
+        resume_at = db.execute("SELECT resume_at FROM request_gate").fetchone()[0]
+        if used >= cap:
+            resume_at = max(resume_at, (day + 1) * SECONDS_PER_DAY - TAIPEI_OFFSET)
+        if resume_at > now:
+            if resume_at - now > interval:
+                LOGGER.info("MOA locations paused; used=%d/%d; resume_in_seconds=%.0f", used, cap, resume_at - now)
+            if wait(min(resume_at - now, 3600)):
+                break
+            continue
+        if wait(0):
+            break
+        # Commit the quota debit and in-flight marker before I/O, even if the process is killed.
+        with db:
+            db.execute("UPDATE locations SET status='in_flight' WHERE location_key=?", (key,))
+            db.execute("INSERT INTO daily_usage VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET attempts=attempts+1", (day,))
+        issue = None
+        try:
+            status, longitude, latitude = query(kind, address)
+        except (AddressReview, ParcelReview) as exc:
+            status, longitude, latitude = "review", None, None
+            reviews[kind] += 1
+            LOGGER.warning("MOA %s checkpoint=review: %s", kind, exc)
+        except (SourceError, HttpFailure) as exc:
+            issue = exc
+            status = "review" if kind == "parcel" else "pending"
+            if isinstance(exc, HttpFailure) and exc.retryable:
+                status = "unknown"
+            longitude = latitude = None
+        else:
+            reviews[kind] = 0
+        now = clock()
+        resume_at = now + interval
+        if issue and issue.retryable:
+            resume_at = max(resume_at, retry_at(now, getattr(issue, "retry_after", None), COOLDOWN))
+        if reviews[kind] >= 2:
+            LOGGER.warning("Repeated MOA %s anomalies; cooling down before the next target", kind)
+            resume_at = max(resume_at, now + COOLDOWN)
+            reviews[kind] = 0
+        with db:
+            db.execute("UPDATE locations SET status=?, longitude=?, latitude=?, checked_epoch=? WHERE location_key=?",
+                       (status, longitude, latitude, now, key))
+            db.execute("UPDATE request_gate SET resume_at=?", (resume_at,))
+        if issue:
+            if not issue.retryable or getattr(issue, "blocked", False):
+                raise issue
+            LOGGER.warning("%s; checkpoint=%s; cooling down", issue, status)
+    return False
+
+
+def live_settings() -> tuple[int, float, float, str]:
+    path = ROOT / ".env"
+    try:
+        info = path.stat(follow_symlinks=False)
+    except OSError:
+        raise PilotError("A private project .env is required for MOA dispatch") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PilotError("The MOA .env must be a private regular file owned by the worker (mode 0600)")
+    env = dotenv_values(path, interpolate=False)
+    cap = number_setting(None, env, "MOA_LOCATION_DAILY_CAP", 0, int, strict=True)
+    if env.get("MOA_LOCATION_BATCH_POLICY_CONFIRMED") != "yes":
+        raise PilotError("Confirm MOA batch terms and retention with MOA_LOCATION_BATCH_POLICY_CONFIRMED=yes")
+    interval = number_setting(None, env, "MOA_LOCATION_INTERVAL", MIN_INTERVAL, float, strict=True)
+    if interval < MIN_INTERVAL:
+        raise PilotError(f"MOA_LOCATION_INTERVAL must be at least {MIN_INTERVAL} seconds")
+    timeout = number_setting(None, env, "MOA_API_TIMEOUT", 20, float, strict=True)
+    token = env.get("MOA_API_TOKEN")
+    if not token:
+        raise PilotError("MOA_API_TOKEN is required in .env")
+    return cap, interval, timeout, token
+
+
+@contextmanager
+def read_snapshot(path: Path):
+    if not path.is_file():
+        raise PilotError("MOA location queue not prepared; run --prepare")
+    check_state_directory(path.parent)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        if not is_prepared(db):
+            raise PilotError("MOA location queue not prepared; run --prepare")
+        yield db
+
+
+def status_report(db: sqlite3.Connection, now: float) -> str:
+    statuses = ("pending", "in_flight", "matched", "parcel_center", "no_match", "review", "unknown")
+    counts = dict(db.execute("SELECT status, count(*) FROM locations GROUP BY status"))
+    gate = db.execute("SELECT resume_at FROM request_gate").fetchone()[0]
+    latest = db.execute("SELECT max(checked_epoch) FROM locations").fetchone()[0]
+    age = "none yet" if latest is None else f"{max(0, now - latest):.0f}s ago"
+    return (f"Distinct locations: {sum(counts.values()):,}; latest checkpoint: {age}.\n"
+            + " ".join(f"{status}={counts.get(status, 0):,}" for status in statuses)
+            + f"\nAttempts today (Asia/Taipei): {used_today(db, quota_day(now)):,}; "
+              f"pacing/cooldown remaining: {math.ceil(max(0, gate - now))}s.")
+
+
+def export_snapshot(path: Path) -> None:
+    files = {
+        "moa_location_geocodes.parquet": (
+            f"SELECT location_key, method, {WKID} AS wkid, status, longitude, latitude, checked_epoch FROM locations",
+            {"location_key": pl.String, "method": pl.String, "wkid": pl.Int64, "status": pl.String,
+             "longitude": pl.Float64, "latitude": pl.Float64, "checked_epoch": pl.Float64},
+        ),
+        "location_source_links.parquet": (
+            "SELECT source_release_id, source_row_id, location_key, input_status FROM source_links",
+            {"source_release_id": pl.String, "source_row_id": pl.String, "location_key": pl.String, "input_status": pl.String},
+        ),
+    }
+    check_state_directory(path.parent)
+    with private_file(path.with_suffix(".export.lock")) as lock:
+        # Prevent a concurrent older snapshot from overwriting the final export.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with read_snapshot(path) as db, tempfile.TemporaryDirectory(dir=path.parent) as staging:
+            for name, (sql, schema) in files.items():
+                target = Path(staging) / name
+                target.touch(mode=0o600)
+                pl.read_database(sql, db, schema_overrides=schema).write_parquet(target)
+            for name in files:
+                os.replace(Path(staging) / name, path.parent / name)
+
+
+def run_live() -> None:
+    cap, interval, timeout, token = live_settings()
+    stop = Event()
+    handlers = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with open_writer(STATE) as db:
+            if not is_prepared(db):
+                raise PilotError("MOA location queue not prepared; run --prepare")
+            address = ArcGISHttp(token, endpoint=ADDRESS_ENDPOINT, timeout=timeout)
+            parcel = ArcGISHttp(token, endpoint=ENDPOINT, timeout=timeout)
+            LOGGER.info("MOA locations started; daily cap=%d, interval=%.1fs", cap, interval)
+            drained = run_queue(db, lambda kind, text: lookup(kind, text, address.fetch, parcel.fetch),
+                                cap=cap, interval=interval, wait=stop.wait)
+            if drained:
+                export_snapshot(STATE)
+                LOGGER.info("MOA location queue drained; Parquet snapshots exported")
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+def main(argv=None) -> int:
+    cli = ArgumentParser(description=__doc__)
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="count classifications and distinct targets (default; offline)")
+    mode.add_argument("--prepare", action="store_true", help="initialize the private queue and lineage (offline)")
+    mode.add_argument("--status", action="store_true", help="read progress from the local cache (offline)")
+    mode.add_argument("--export", action="store_true", help="export local Parquet snapshots (offline)")
+    mode.add_argument("--execute", action="store_true", help="dispatch approved MOA queries until the queue drains")
+    args = cli.parse_args(argv)
+    try:
+        if args.prepare:
+            with open_writer(STATE) as db:
+                created = prepare(db, release_paths())
+            print("MOA location queue prepared." if created else "MOA location queue already prepared; unchanged.")
+        elif args.status:
+            with read_snapshot(STATE) as db:
+                print(status_report(db, time.time()))
+        elif args.export:
+            export_snapshot(STATE)
+            print(f"Exported Parquet snapshots in {STATE.parent}")
+        elif args.execute:
+            logging.basicConfig(level=logging.INFO)
+            run_live()
+        else:
+            print(dry_run(release_paths()))
+        return 0
+    except (PilotError, HttpFailure) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 78 if args.execute else 1
+    except (OSError, sqlite3.Error, pl.exceptions.PolarsError):
+        print("ERROR: Could not read LVR input or use private MOA location state", file=sys.stderr)
+    except Exception as exc:
+        # Tracebacks can include address or credential-bearing request URLs.
+        print(f"ERROR: Unexpected MOA location failure ({type(exc).__name__})", file=sys.stderr)
+        return 78 if args.execute else 1
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

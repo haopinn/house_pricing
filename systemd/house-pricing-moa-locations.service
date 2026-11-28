@@ -1,0 +1,15 @@
+[Unit]
+Description=House pricing MOA address and parcel-center geocoding
+
+[Service]
+Type=exec
+WorkingDirectory=/home/haopinnn/house_pricing
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+ExecStart=/home/haopinnn/house_pricing/.venv/bin/python -m scripts.geocode_moa_locations --execute
+Restart=on-failure
+RestartSec=5min
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target

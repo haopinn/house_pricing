@@ -1,0 +1,15 @@
+[Unit]
+Description=House pricing MOA historical parcel geocoding
+
+[Service]
+Type=simple
+WorkingDirectory=/home/haopinnn/house_pricing
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+ExecStart=/home/haopinnn/house_pricing/.venv/bin/python -m scripts.geocode_moa_parcels --all-history --execute --confirm-batch-policy --supervise
+Restart=on-failure
+RestartSec=5min
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target
