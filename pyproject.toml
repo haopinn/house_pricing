@@ -6,4 +6,5 @@ dependencies = [
     "dbt-duckdb>=1.11.1",
     "duckdb>=2.0.1",
     "polars>=2.1.0",
+    "python-dotenv>=1.2.4",
 ]
