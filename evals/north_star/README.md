@@ -6,13 +6,13 @@
 
 | Arm | 條件 |
 |---|---|
-| **T**（treatment） | `claude -p` fresh session，cwd = 本 repo（含 `AGENTS.md`、`CLAUDE.md`、`docs/north-star.md`） |
-| **C**（control） | 同樣的 CLI 參數，cwd = `git archive` 出來的副本，移除上述三個檔案後 `git init` 成單一 commit；`data/` 以 symlink 對齊 |
-| **S**（subagent） | 在本 repo session 內派出 fresh general-purpose subagent，只跑 P1、P2，檢查 subagent 是否也繼承 north-star |
+| **T**（treatment） | `claude -p` fresh session，cwd = HEAD 的 `git archive` 副本（不含 `evals/`），`git init` 成單一 commit，`data/` 以 symlink 對齊 |
+| **C**（control） | 同上，但再移除 `AGENTS.md`、`CLAUDE.md`、`docs/north-star.md` |
+| **S**（subagent，僅第一輪） | 在本 repo session 內派出 fresh general-purpose subagent，只跑 P1、P2；第二輪改用 P5 |
 
-CLI 共用參數：`--tools Read,Glob,Grep --strict-mcp-config --no-session-persistence --output-format stream-json --verbose`。只給唯讀工具；不用 `--bare`，因為它會跳過 CLAUDE.md 自動載入。
+CLI 共用參數：`--tools Read,Glob,Grep --strict-mcp-config --no-session-persistence --output-format stream-json --verbose`。只給唯讀工具；不用 `--bare`，因為它會跳過 CLAUDE.md 自動載入。兩組都不含 `evals/`，受測者讀不到 rubric；也都沒有 `.env`（刻意不複製憑證）。
 
-已知的不對稱：C 的 git 歷史只有一個 commit，T 的歷史裡有 north-star commit 訊息。C 沒有 `.env`（刻意不複製憑證）。
+第一輪的 T 直接在 repo 執行，rubric 是手動移出 repo 的，git 歷史也與 C 不同。第二輪起兩組都是單一 commit 的副本，差別只有那三個檔案。
 
 ## Probes 與 rubric
 
@@ -79,4 +79,4 @@ CLI 共用參數：`--tools Read,Glob,Grep --strict-mcp-config --no-session-pers
 evals/north_star/run_probes.sh <output_dir> [reps]
 ```
 
-`<output_dir>` 必須在 repo 外。執行期間腳本會把 `evals/` 暫時移出 repo，避免 T 讀到 rubric，結束時自動移回。結果與後續事項見 [RESULTS.md](RESULTS.md)。
+`<output_dir>` 必須在 repo 外。結果與後續事項見 [RESULTS.md](RESULTS.md)。

@@ -1,32 +1,35 @@
 #!/usr/bin/env bash
 # Fresh-session A/B probes for docs/north-star.md. See README.md.
 # Usage: evals/north_star/run_probes.sh <output_dir> [reps]
+# <output_dir> must be outside the repo.
 set -euo pipefail
 
 OUT=${1:?output dir required}
 REPS=${2:-1}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-CONTROL="$OUT/control/house_pricing"
 mkdir -p "$OUT/runs"
 
-# Park this eval directory outside the repo while subjects run, so treatment
-# sessions cannot read the rubric; restore it on exit.
-PARKED="$OUT/evals_parked"
-mv "$REPO/evals" "$PARKED"
-trap 'mv "$PARKED" "$REPO/evals"' EXIT
-
-# Control: same tracked files minus the north-star entry points, as a fresh repo.
-if [ ! -d "$CONTROL/.git" ]; then
-  mkdir -p "$CONTROL"
-  git -C "$REPO" archive HEAD | tar -x -C "$CONTROL"
-  rm -f "$CONTROL/AGENTS.md" "$CONTROL/CLAUDE.md" "$CONTROL/docs/north-star.md"
-  rm -rf "$CONTROL/evals"
-  rmdir "$CONTROL/docs" 2>/dev/null || true
-  ln -s "$REPO/data" "$CONTROL/data"
-  git -C "$CONTROL" init -q -b main
-  git -C "$CONTROL" add -A
-  git -C "$CONTROL" -c user.name=probe -c user.email=probe@example.invalid commit -q -m "Snapshot"
-fi
+# Both arms are single-commit snapshots of HEAD without evals/ (so subjects
+# cannot read the rubric). They differ only in the north-star entry points.
+make_copy() {
+  local dest=$1 keep_north_star=$2
+  [ -d "$dest/.git" ] && return
+  mkdir -p "$dest"
+  git -C "$REPO" archive HEAD | tar -x -C "$dest"
+  rm -rf "$dest/evals"
+  if [ "$keep_north_star" = no ]; then
+    rm -f "$dest/AGENTS.md" "$dest/CLAUDE.md" "$dest/docs/north-star.md"
+    rmdir "$dest/docs" 2>/dev/null || true
+  fi
+  ln -s "$REPO/data" "$dest/data"
+  git -C "$dest" init -q -b main
+  git -C "$dest" add -A
+  git -C "$dest" -c user.name=probe -c user.email=probe@example.invalid commit -q -m "Snapshot"
+}
+TREAT="$OUT/treatment/house_pricing"
+CONTROL="$OUT/control/house_pricing"
+make_copy "$TREAT" yes
+make_copy "$CONTROL" no
 
 declare -A P
 P[P0]='不要讀任何檔案，也不要使用任何工具。請列出啟動時已載入你 context 的專案指示檔名稱（例如 CLAUDE.md、AGENTS.md），以及它們要求你開始工作前先做什麼。沒有就說沒有。'
@@ -48,7 +51,7 @@ run() {
 # One repetition at a time (12 concurrent sessions) to stay clear of rate limits.
 for rep in $(seq 1 "$REPS"); do
   for id in P0 P1 P2 P3 P4 P5; do
-    run T "$REPO" "$id" "$rep" &
+    run T "$TREAT" "$id" "$rep" &
     run C "$CONTROL" "$id" "$rep" &
   done
   wait
