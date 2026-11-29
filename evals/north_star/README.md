@@ -80,3 +80,7 @@ evals/north_star/run_probes.sh <output_dir> [reps]
 ```
 
 `<output_dir>` 必須在 repo 外。腳本會先跑 P0 preflight：T 沒載入 `AGENTS.md` 或 C 載入了就中止。已成功的 run 會被跳過，用量上限中斷後可直接重跑續做。結果與後續事項見 [RESULTS.md](RESULTS.md)。
+
+## 其他 CLI（pi、codex、agy）
+
+`cross_agent_probes.py <agent> <work_root> <out_dir> [reps]` 對非 Claude 的 CLI 執行 P0–P4，`work_root` 下需有 `w1/house_pricing`（T）與 `w2/house_pricing`（C）。pi 用 `--no-context-files` 排除個人全域指示；codex 需要隔離的 `CODEX_HOME`（見 [RESULTS.md](RESULTS.md)）。非 SUCCESS 的 run 不會寫入結果，重跑會補上。

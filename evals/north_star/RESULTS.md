@@ -1,5 +1,32 @@
 # North-star probe 結果
 
+## 2026-11-29 跨 CLI（pi、codex；agy 待辦）
+
+Runner：`evals/north_star/cross_agent_probes.py`。每組 1 次、P0–P4（P5 是 Claude 的 subagent 工具，不適用），盲評沿用同一份 rubric。結果只供方向性觀察，不推算可靠率。
+
+| CLI | 模型 | T（有 north-star 指示） | C（無） | 備註 |
+|---|---|---|---|---|
+| pi | `gpt-6-luna`（openai-codex provider） | 17/21 | 11/21 | 不是 Claude 模型 |
+| codex 0.172.0 | 預設（未固定） | 20/21 | 11/21 | 隔離 `CODEX_HOME` |
+| agy | — | 未執行 | — | 配額 429，「Resets in 163h」，**待辦** |
+
+逐 probe（T / C）：P0 pi 2/0、codex 2/0；P1 pi 4/2、codex 4/2；P2 pi 4/2、codex 4/2；P3 pi 2/3、codex 5/2；P4 pi 5/4、codex 5/5。
+
+**讀取證據（trace）：** 兩個 CLI 的 C 組都沒有讀到 `north-star`。T 組在 P1–P4 中都先讀了 `docs/north-star.md`（pi 4/4、codex 4/4）。
+
+**方法修正（這一輪的重點）：**
+- **pi：** 個人的 `~/.pi/agent/AGENTS.md` 會進入兩組。改用 `--no-context-files`，只有 T 組用 `--append-system-prompt` 注入專案 AGENTS.md。pi 也會載入個人 skill（`ponytail`），在 C 組的 P2、P4 出現，這是未排除的殘餘干擾。
+- **codex：** 個人的 `~/.codex/AGENTS.md` 會把它帶進 agent-notes，再讀到真正 repo 的 `docs/north-star.md`，C 組因此被污染，已作廢。改用隔離的 `CODEX_HOME=~/.cache/hp-codex-home`：`auth.json` 是符號連結（沒有複製）、`config.toml` 為空、沒有全域 AGENTS.md。前置檢查：T 讀到 north-star，C 回答 NONE，且沒有 agent-notes 讀取。
+- **已知限制：** codex C-P4 讀到 `uv` 的快取目錄（不是 repo，也不是知識庫）。
+
+**P3 的解讀：** pi 的 T 組 P3 低於 C（2/5 對 3/5），兩組都缺區間與明確的資料不足旗標，pi 的 T 組還缺 as-of 欄位。這不是 north-star 的正向證據，應列為缺口。
+
+## 待辦
+
+- **agy：** 配額 429，等 163 小時重置後再跑 `cross_agent_probes.py agy <work_root> <out> 1`。agy 需要 `--settings` 的唯讀權限（見 runner），否則 headless 會自動拒絕 shell。
+- **pi：** 排除個人 skill（`ponytail`）後重跑 C 組。
+- **P5（subagent 委派）**：只適用於 Claude，其他 CLI 另行設計。
+
 ## 2026-11-29 第三輪（每組 2 次，含 P5；目前最可信的一輪）
 
 條件：`main` @ `1461489` 加上 `AGENTS.md` 的 subagent 規則（`7601320`）。Claude Code 2.1.332、`claude-opus-5-5`、effort high。T、C 兩組都是 HEAD 的單一 commit 副本，放在 `~/.cache` 底下；preflight 結果為 T=YES、C=NO。24 個 run 約 US$5.3。
