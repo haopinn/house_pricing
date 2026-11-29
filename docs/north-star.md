@@ -1,7 +1,7 @@
 # North Star：Agentic Geospatial Real Estate Intelligence
 
 > 這份文件定義本 repo 的**終極目標、系統架構與里程碑**。每個 session 開始前先讀這份；所做的工作都應能對應到下方架構圖的某個節點與某個里程碑。
-> 最後更新：2026-11-28
+> 最後更新：2026-11-29
 
 ## 1. 終極目標
 
@@ -78,9 +78,9 @@ flowchart TB
 
   subgraph UI["⑧ 前端"]
     direction LR
-    U1["Exploration Mode⬜<br/>Folium 原型 → MapLibre + DuckDB-WASM"]
-    U2["Agent Mode⬜<br/>對話 + 地圖狀態同步"]
-    U3["Spec Renderer⬜<br/>Vega-Lite + 固定圖層型別<br/>schema 驗證，不跑任意 HTML/JS"]
+    U1["Exploration Mode⬜<br/>MapLibre 地圖 + 統計圖表"]
+    U2["Agent Mode⬜<br/>與地圖、圖表共用查詢範圍"]
+    U3["Spec Renderer⬜<br/>白名單元件 + 固定圖層型別<br/>只呈現已驗證的結果"]
   end
 
   subgraph EVAL["⑨ Agent Eval⬜"]
@@ -110,7 +110,7 @@ flowchart TB
 | Workflow | 負責 | 現況 → 目標 |
 |---|---|---|
 | Data（ingest、ETL、DQ、訓練） | 產生可重建的 Gold 層與模型 | `scripts/` + systemd ✅ → Dagster ⏸（等到多個來源有排程依賴時再導入） |
-| Application agent（使用者查詢） | 規劃、呼叫 tool、驗證、輸出 spec | LangGraph + Pydantic ⬜（先證明簡單 tool-calling loop 不夠用） |
+| Application agent（使用者查詢） | 規劃、呼叫 tool、驗證、輸出 spec | LangGraph + Pydantic ⬜（先驗證單輪、限範圍的查詢） |
 | Development agent（寫程式、研究） | 開發本 repo | Claude Code / Pi + subagents，讀 `AGENTS.md` |
 
 ### Agent runtime 的資料流
@@ -129,10 +129,10 @@ sequenceDiagram
   P->>P: 產生 AnalysisPlan（範圍、時間、屋型、分析、視覺化）
   P->>T: query_transactions / price_trend / check_sample_size
   T->>D: point-in-time 查詢
-  D-->>T: 結果 + n + CI
-  T-->>V: tool outputs
-  V-->>P: 敘述數字是否與 tool 輸出一致；n 不足時拒答
-  P->>R: DashboardSpec（JSON，已通過 schema 驗證）
+  D-->>T: 分析結果
+  T-->>V: 結果 + 證據 metadata
+  V-->>P: 核對有效範圍與數字；n 不足時拒答
+  P->>R: DashboardSpec（驗證後的白名單元件與查詢結果）
   R-->>U: 地圖 + 圖表 + 有證據支撐的敘述
 ```
 
@@ -141,11 +141,12 @@ sequenceDiagram
 1. **Point-in-time correctness。** 每筆估值、鄰近特徵、kriging 或圖結構只能使用估價日之前已公開的資料（交易日、登記日和首次可見日要分開）。2023 年的回測不能用 2026 年的捷運站或商家密度。
 2. **不確定性是產品的一部分。** 每個數字都附樣本數、區間與空間解析度；稀疏時從街廓收縮到行政區（partial pooling），樣本不足就明說「資料不足」。
 3. **三種輸出不能混用：** 物件估值（現在合理價）、區域歷史走勢、未來預測。最後一種不做承諾。
-4. **Agent 不計算任何數字。** LLM 只負責澄清、規劃、挑 tool 和敘述；數字一律來自 tool。敘述裡的數字要能自動比對 tool 輸出。
-5. **Agent 只輸出 spec，不輸出任意程式碼。** Dashboard／地圖是經過 schema 驗證的 JSON（Vega-Lite + 固定圖層型別），由固定的 renderer 呈現。
+4. **Agent 不計算任何數字。** LLM 負責澄清、選擇分析意圖、呼叫工具和敘述。分析工具負責計算，並回傳資料來源、快照時間、有效查詢條件、樣本數 `n`、聚合方式、單位與資料品質警示；敘述中的數字必須能核對工具輸出。
+5. **只呈現已驗證的結果。** 系統依分析意圖與結果型別，從白名單選擇圖表或圖層，由固定 renderer 呈現通過 schema 驗證的 `DashboardSpec`。不執行模型產生的 SQL、HTML、JavaScript 或任意圖表規格。
 6. **複雜模型要證明自己。** M0→M6 依序比較；新模型必須在 spatial / temporal / ST holdout 上勝過較簡單的模型，才能成為預設。輸了也要記錄成研究結果。
 7. **描述性關聯 ≠ 因果。** 例如捷運通車後房價上漲，不代表是捷運造成的；event study 要明確寫出因果假設。
 8. **資料治理：** raw 不可覆寫、schema 不符時 fail closed、geocode 要附 precision level、log 不留地址／token。輸出標示「統計推估，非正式鑑價」。公開展示以區域彙總為主，並保留 OSM ODbL attribution。
+9. **同一查詢範圍，同一份證據。** 地圖、圖表與 Agent 對同一分析使用同一資料快照與有效查詢條件（日期、行政區或空間選取、交易篩選）。Agent 預設沿用頁面選取，不可暗中放寬條件或切換快照；若無法按指定範圍回答，應明示原因。
 
 ## 4. 里程碑
 
@@ -160,7 +161,7 @@ sequenceDiagram
 | 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | ⬜ |
 | 06 | **Advanced Research & Agent Eval** | GNN／時空模型 ablation；約 100 題 spatial agent benchmark，比較不同 agent 設計 | ⏸ |
 
-**目前焦點：M01 → M02 的 vertical slice。** 範圍先鎖定單一都會區（預設雙北，詳見 §7）。
+**目前焦點：M01 → M02 的 vertical slice。** 先做單一行政區的地圖、統計與限範圍的 LangGraph 問答，驗證 M05 所需的資料與證據契約，不提前展開完整 Agent Mode。實作順序與驗收見 [Phase Path](phase-path.md)；都會區 MVP 的範圍仍見 §7。
 
 ## 5. 技術選型
 
@@ -173,7 +174,7 @@ sequenceDiagram
 | Spatial | NLSC 界線 | GeoPandas、Shapely、pyproj、PySAL、PyKrige／GSTools | |
 | ML | scikit-learn（PoC）| LightGBM／CatBoost、MLflow | PyTorch Geometric |
 | Agent | | LangGraph、Pydantic、Pydantic Evals／DeepEval | |
-| Serving / UI | | FastAPI、Folium → MapLibre、PMTiles、Vega-Lite／Altair | deck.gl、DuckDB-WASM（視資料量） |
+| Serving / UI | | FastAPI、MapLibre、Vega-Lite、PMTiles | deck.gl、DuckDB-WASM（視資料量） |
 
 新增依賴前先確認它服務哪個里程碑；不要一次裝齊整份清單。
 
@@ -205,6 +206,7 @@ Session 結束時：
 |---|---|
 | 2026-11-24 | 行政區尺度 kriging 未採用：variogram range 碰上界，且 MAE 不如行政區 Ridge／ExtraTrees（`research/spatial_valuation_poc.md`） |
 | 2026-11-28 | 確立本文件為 repo 北極星；Dagster 延後，先以 scripts + systemd 運作 |
+| 2026-11-29 | 地圖、圖表、Agent 共用查詢範圍與證據；以 [Phase Path](phase-path.md) 管理實作順序與驗收 |
 
 Backlog（已想到、但不在目前焦點）：租賃與預售屋 ingestion、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率。
 
