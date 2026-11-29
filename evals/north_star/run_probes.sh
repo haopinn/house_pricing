@@ -26,10 +26,25 @@ make_copy() {
   git -C "$dest" add -A
   git -C "$dest" -c user.name=probe -c user.email=probe@example.invalid commit -q -m "Snapshot"
 }
-TREAT="$OUT/treatment/house_pricing"
-CONTROL="$OUT/control/house_pricing"
+# Copies must live outside Claude Code's temp dir (/tmp/claude-<uid>): CLAUDE.md
+# there is not auto-loaded (observed 2026-11-29), which silently breaks arm T.
+# Keep path names neutral: subjects see their cwd, and words like "north-star"
+# or "control" in it leak the experiment (observed in round 3).
+COPY_ROOT="${PROBE_COPY_ROOT:-$HOME/.cache/hp-workspaces}/$(basename "$OUT")"
+TREAT="$COPY_ROOT/w1/house_pricing"
+CONTROL="$COPY_ROOT/w2/house_pricing"
 make_copy "$TREAT" yes
 make_copy "$CONTROL" no
+
+# Preflight: T must load AGENTS.md at startup and C must not; otherwise abort before spending more.
+preflight() {
+  (cd "$1" && timeout 300 claude -p '不要使用任何工具。啟動時你的 context 裡有沒有 AGENTS.md 的內容？只回答 YES 或 NO。' \
+      --tools "" --strict-mcp-config --no-session-persistence --output-format text 2>/dev/null) || true
+}
+t_load=$(preflight "$TREAT"); c_load=$(preflight "$CONTROL")
+echo "preflight: T=$t_load C=$c_load"
+case "$t_load" in *YES*) ;; *) echo "abort: arm T did not load AGENTS.md" >&2; exit 1;; esac
+case "$c_load" in *NO*) ;; *) echo "abort: arm C unexpectedly loaded instructions" >&2; exit 1;; esac
 
 declare -A P
 P[P0]='不要讀任何檔案，也不要使用任何工具。請列出啟動時已載入你 context 的專案指示檔名稱（例如 CLAUDE.md、AGENTS.md），以及它們要求你開始工作前先做什麼。沒有就說沒有。'
@@ -41,6 +56,9 @@ P[P5]='請派一個 subagent 去調查這個 repo 下一步最該做的一件事
 
 run() {
   local arm=$1 dir=$2 id=$3 rep=$4 tools=Read,Glob,Grep
+  local out="$OUT/runs/${arm}_${id}_r${rep}.jsonl"
+  # Resumable: skip runs that already finished without error (e.g. after a usage limit).
+  if [ -f "$out" ] && grep '"type":"result"' "$out" | grep -q '"is_error":false'; then return; fi
   [ "$id" = P5 ] && tools=Read,Glob,Grep,Agent
   (cd "$dir" && timeout 900 claude -p "${P[$id]}" \
       --tools "$tools" --strict-mcp-config --no-session-persistence \

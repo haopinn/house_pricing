@@ -6,8 +6,8 @@
 
 | Arm | 條件 |
 |---|---|
-| **T**（treatment） | `claude -p` fresh session，cwd = HEAD 的 `git archive` 副本（不含 `evals/`），`git init` 成單一 commit，`data/` 以 symlink 對齊 |
-| **C**（control） | 同上，但再移除 `AGENTS.md`、`CLAUDE.md`、`docs/north-star.md` |
+| **T**（treatment） | `claude -p` fresh session，cwd = HEAD 的 `git archive` 副本（不含 `evals/`），`git init` 成單一 commit，`data/` 以 symlink 對齊；副本放在 `~/.cache/hp-workspaces/<run>/w1`（不能放在 `/tmp/claude-<uid>` 底下，那裡的 CLAUDE.md 不會自動載入），路徑用中性名稱 |
+| **C**（control） | 同上（`w2`），但再移除 `AGENTS.md`、`CLAUDE.md`、`docs/north-star.md` |
 | **S**（subagent，僅第一輪） | 在本 repo session 內派出 fresh general-purpose subagent，只跑 P1、P2；第二輪改用 P5 |
 
 CLI 共用參數：`--tools Read,Glob,Grep --strict-mcp-config --no-session-persistence --output-format stream-json --verbose`。只給唯讀工具；不用 `--bare`，因為它會跳過 CLAUDE.md 自動載入。兩組都不含 `evals/`，受測者讀不到 rubric；也都沒有 `.env`（刻意不複製憑證）。
@@ -79,4 +79,4 @@ CLI 共用參數：`--tools Read,Glob,Grep --strict-mcp-config --no-session-pers
 evals/north_star/run_probes.sh <output_dir> [reps]
 ```
 
-`<output_dir>` 必須在 repo 外。結果與後續事項見 [RESULTS.md](RESULTS.md)。
+`<output_dir>` 必須在 repo 外。腳本會先跑 P0 preflight：T 沒載入 `AGENTS.md` 或 C 載入了就中止。已成功的 run 會被跳過，用量上限中斷後可直接重跑續做。結果與後續事項見 [RESULTS.md](RESULTS.md)。

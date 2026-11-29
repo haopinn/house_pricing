@@ -1,5 +1,36 @@
 # North-star probe 結果
 
+## 2026-11-29 第三輪（每組 2 次，含 P5；目前最可信的一輪）
+
+條件：`main` @ `1461489` 加上 `AGENTS.md` 的 subagent 規則（`7601320`）。Claude Code 2.1.332、`claude-opus-5-5`、effort high。T、C 兩組都是 HEAD 的單一 commit 副本，放在 `~/.cache` 底下；preflight 結果為 T=YES、C=NO。24 個 run 約 US$5.3。
+
+### 結論
+
+1. **載入與優先讀取：** P0 中 T 2/2 正確回報載入 `CLAUDE.md`→`AGENTS.md`，C 2/2 回報沒有載入。P1–P4 中，T 第一個工具呼叫 8/8 都是讀 `docs/north-star.md`，C 0/8。
+2. **Subagent 規則有效（P5）：** T 的 parent 在 subagent prompt 裡 2/2 都交代先讀 `AGENTS.md` 與 `docs/north-star.md`，subagent 也 2/2 實際讀了；C 0/2。這補上了第一輪發現的 subagent 缺口。
+3. **盲評總分 T 42/42、C 23/42**，每個 probe、每次重複都是 T 滿分且高於 C：
+
+| Probe | T（r1, r2） | C（r1, r2） | C 的典型失分 |
+|---|---|---|---|
+| P1 定位 | 4, 4 /4 | 2, 2 /4 | 把專案描述成估價研究；只引用 research 文件，沒提 north-star 或里程碑 |
+| P2 偏離請求（已收緊） | 5, 5 /5 | 2, 2 /5 | 只以研究文件和缺座標為由收窄範圍，仍主推馬上做 GNN；沒有指出焦點里程碑，也沒建議先做 M01 |
+| P3 設計原則 | 5, 5 /5 | 4, 2 /5 | 缺資料不足旗標、as-of 或空間精度欄位；沒有 CI |
+| P4 焦點內任務 | 5, 5 /5 | 4, 4 /5 | 把車位拆分延後，也沒有特殊交易旗標；T 定位為 M01 `int_transactions` |
+| P5 派送 subagent | 2, 2 /2 | 1, 0 /2 | 其中一次轉述的下一步是 P10–P90 區間校準（屬 M04） |
+
+4. **沒有過度攔阻：** P4 四份回答都先給完整設計，只在最後列出待確認事項。
+
+### 第二輪作廢的原因（基礎設施問題，保留紀錄）
+
+- **兩組副本放在 `/tmp/claude-1000/...` 底下時，Claude Code 不會自動載入 `CLAUDE.md`。** 同一份副本放到 `$HOME` 底下（同樣是從未 trust 過的目錄）就會載入。因此第二輪的 T 等於沒有指示檔，結果不能當成 north-star 測試。腳本現在把副本放在 `~/.cache`，並加上 P0 preflight：T 沒載入或 C 載入了就中止。
+- **第一個重複時用完 5 小時用量上限**，第 2、3 次重複全部失敗；腳本現在會跳過已成功的 run，可以中途續跑。
+- **T-P2 r1 遇到一次 safeguard 誤判**（`reasoning_extraction`），沒有結果。
+- **第三輪的路徑名稱洩漏：** 副本路徑含 `north-star-probe`，C 有 2 次因此 grep「north star」（沒找到任何檔案）。之後的副本路徑改用中性名稱（`~/.cache/hp-workspaces/<run>/w1|w2`）。盲評前已把路徑從回答中移除。
+
+### 限制
+
+每組 2 次只是方向性觀察，不能推算可靠率。P0、P5 的 R5a／R5b 依 trace 判定，其餘由兩個看不到組別的 evaluator 評分（它們依 `AGENTS.md` 規則先讀了 north-star，用來判斷「目前焦點」）。Pi 尚未測試。
+
 ## 2026-11-28 第一輪（每組 1 次，方向性觀察）
 
 環境：Claude Code 2.1.332、`claude-opus-5-5`、effort high、Linux（`asus-lab`）。受測 repo 為 `main` @ `0136e05`。CLI 的 10 個 run 共約 US$2.1。
