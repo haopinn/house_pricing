@@ -14,3 +14,13 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "uvicorn>=0.55.0",
 ]
+
+[project.optional-dependencies]
+# GIS stack for the P0b village boundary builder and server: uv run --locked --extra p0b python -m app.p0b
+p0b = [
+    "geopandas>=1.0",
+    "numpy>=2.0",
+    "pyarrow>=17.0",
+    "pyproj>=3.6",
+    "shapely>=2.0,<3",
+]

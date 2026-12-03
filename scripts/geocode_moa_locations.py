@@ -29,11 +29,30 @@ from .geocode_moa_parcels import (
 )
 from .geocode_tgos import normalize_address
 from .moa_http_transport import ADDRESS_ENDPOINT, ENDPOINT, MAX_BODY, ArcGISHttp, HttpFailure, HttpReply
+from .moa_villages import BOUNDARY, Boundary, BuildError, load_boundary
 
 RELEASES = Path(__file__).with_name("moa_location_releases.txt")
 SOURCE_ROOT = ROOT / "data/parquet/moi_lvr"
 STATE = ROOT / "data/geocoding/moa-locations/state.sqlite3"
 LOGGER = logging.getLogger(__name__)
+BACKFILL_BATCH = 2000
+# Additive village cache: one row per (matched address, NLSC boundary SHA-256). Readers verify the coordinates.
+VILLAGE_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS location_villages (
+        location_key TEXT NOT NULL REFERENCES locations(location_key),
+        boundary_sha256 TEXT NOT NULL CHECK (length(boundary_sha256) = 64),
+        longitude REAL NOT NULL, latitude REAL NOT NULL,
+        village_code TEXT,
+        status TEXT NOT NULL CHECK (status IN ('assigned', 'no_hit', 'multiple', 'unnamed')),
+        PRIMARY KEY (location_key, boundary_sha256),
+        CHECK ((status = 'assigned') = (village_code IS NOT NULL))
+    )""",
+    "CREATE INDEX IF NOT EXISTS source_links_location_key ON source_links(location_key, source_release_id, source_row_id)",
+)
+VILLAGE_UPSERT = """INSERT INTO location_villages (location_key, boundary_sha256, longitude, latitude, village_code, status)
+    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(location_key, boundary_sha256) DO UPDATE SET
+    longitude = excluded.longitude, latitude = excluded.latitude,
+    village_code = excluded.village_code, status = excluded.status"""
 SECONDS_PER_DAY = 86400
 TAIPEI_OFFSET = 8 * 3600
 COOLDOWN = 300
@@ -238,6 +257,7 @@ def prepare(db: sqlite3.Connection, paths: list[Path]) -> bool:
             INSERT INTO request_gate VALUES (1, 0);
             CREATE TABLE daily_usage (day INTEGER PRIMARY KEY, attempts INTEGER NOT NULL);
         """)
+        prepare_village_schema(db)
         for release, row_id, kind, query in classified_rows(paths):
             key = None
             if query is not None:
@@ -249,6 +269,24 @@ def prepare(db: sqlite3.Connection, paths: list[Path]) -> bool:
     return True
 
 
+def prepare_village_schema(db: sqlite3.Connection) -> None:
+    """Additive, idempotent village cache schema. Call inside a transaction owned by the caller."""
+    for statement in VILLAGE_STATEMENTS:
+        db.execute(statement)
+
+
+class VillageWriter:
+    """Assigns a matched address under one verified boundary; called inside the lookup's own transaction."""
+
+    def __init__(self, boundary: Boundary) -> None:
+        self.sha = boundary.sha
+        self.assigner = boundary.assigner
+
+    def __call__(self, db: sqlite3.Connection, key: str, longitude: float, latitude: float) -> None:
+        ((code, status),) = self.assigner.assign_pairs([(longitude, latitude)])
+        db.execute(VILLAGE_UPSERT, (key, self.sha, longitude, latitude, code, status))
+
+
 def quota_day(epoch: float) -> int:
     return (math.floor(epoch) + TAIPEI_OFFSET) // SECONDS_PER_DAY
 
@@ -258,8 +296,12 @@ def used_today(db: sqlite3.Connection, day: int) -> int:
     return row[0] if row else 0
 
 
-def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait, clock=time.time, kinds=KINDS) -> bool:
-    """Return True after draining the queue, or False after an orderly stop."""
+def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait, clock=time.time, kinds=KINDS,
+              village=None) -> bool:
+    """Return True after draining the queue, or False after an orderly stop.
+
+    `village(db, key, longitude, latitude)`, when given, runs in the same transaction as a matched address result.
+    """
     with db:
         # Lazy migration: states prepared before per-method cooldowns or retry counts lack these columns.
         db.execute("CREATE TABLE IF NOT EXISTS kind_gate (method TEXT PRIMARY KEY CHECK (method IN ('address', 'parcel')), "
@@ -347,6 +389,8 @@ def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait,
             db.execute("UPDATE request_gate SET resume_at=?", (resume_at,))
             if kind_resume is not None:
                 db.execute("UPDATE kind_gate SET resume_at=? WHERE method=?", (kind_resume, kind))
+            if village is not None and kind == "address" and status == "matched":
+                village(db, key, longitude, latitude)
         if issue:
             if not issue.retryable or getattr(issue, "blocked", False):
                 raise issue
@@ -434,6 +478,56 @@ def export_snapshot(path: Path) -> None:
                 os.replace(Path(staging) / name, path.parent / name)
 
 
+def checked_boundary(path: Path = BOUNDARY) -> Boundary:
+    """Verify and load the NLSC boundary; failures are sanitized into PilotError before any network I/O."""
+    try:
+        return load_boundary(path)
+    except ImportError:
+        raise PilotError("Install the GIS dependencies with uv sync --inexact --locked --extra p0b") from None
+    except BuildError as exc:
+        raise PilotError(str(exc)) from None
+
+
+def backfill_villages(path: Path = STATE, boundary_path: Path = BOUNDARY) -> dict[str, int]:
+    """Local only: fill or refresh village assignments for matched addresses under the current boundary."""
+    if not path.is_file():
+        raise PilotError("MOA location queue not prepared; run --prepare")
+    boundary = checked_boundary(boundary_path)
+    counts: Counter[str] = Counter()
+    with open_writer(path) as db:
+        if not is_prepared(db):
+            raise PilotError("MOA location queue not prepared; run --prepare")
+        with db:
+            prepare_village_schema(db)
+        after = ""
+        while True:
+            rows = db.execute(
+                "SELECT g.location_key, g.longitude, g.latitude, v.longitude, v.latitude FROM locations g "
+                "LEFT JOIN location_villages v ON v.location_key = g.location_key AND v.boundary_sha256 = ? "
+                "WHERE g.method = 'address' AND g.status = 'matched' AND g.location_key > ? "
+                "ORDER BY g.location_key LIMIT ?", (boundary.sha, after, BACKFILL_BATCH)).fetchall()
+            if not rows:
+                break
+            after = rows[-1][0]
+            todo = [(key, lon, lat) for key, lon, lat, cached_lon, cached_lat in rows
+                    if cached_lon is None or cached_lon != lon or cached_lat != lat]
+            counts["matched"] += len(rows)
+            counts["already_current"] += len(rows) - len(todo)
+            for _, lon, lat in todo:
+                try:
+                    xy((lon, lat))
+                except (TypeError, ValueError, OverflowError):
+                    raise PilotError("Invalid matched coordinate in MOA location state") from None
+            results = boundary.assigner.assign_pairs([(lon, lat) for _, lon, lat in todo])
+            with db:
+                db.executemany(VILLAGE_UPSERT, [(key, boundary.sha, lon, lat, code, status)
+                                                for (key, lon, lat), (code, status) in zip(todo, results)])
+            counts["written"] += len(todo)
+            for _, status in results:
+                counts[status] += 1
+    return dict(counts)
+
+
 def run_live() -> None:
     cap, interval, timeout, token = live_settings()
     stop = Event()
@@ -442,11 +536,15 @@ def run_live() -> None:
         with open_writer(STATE) as db:
             if not is_prepared(db):
                 raise PilotError("MOA location queue not prepared; run --prepare")
+            # Verify the boundary before the first request so a bad layer never reaches MOA.
+            village = VillageWriter(checked_boundary(BOUNDARY))
+            with db:
+                prepare_village_schema(db)
             address = ArcGISHttp(token, endpoint=ADDRESS_ENDPOINT, timeout=timeout)
             parcel = ArcGISHttp(token, endpoint=ENDPOINT, timeout=timeout)
             LOGGER.info("MOA locations started; daily cap=%d, interval=%.1fs", cap, interval)
             drained = run_queue(db, lambda kind, text: lookup(kind, text, address.fetch, parcel.fetch),
-                                cap=cap, interval=interval, wait=stop.wait, kinds=LIVE_KINDS)
+                                cap=cap, interval=interval, wait=stop.wait, kinds=LIVE_KINDS, village=village)
             if drained:
                 export_snapshot(STATE)
                 LOGGER.info("MOA location queue drained; Parquet snapshots exported")
@@ -463,12 +561,17 @@ def main(argv=None) -> int:
     mode.add_argument("--status", action="store_true", help="read progress from the local cache (offline)")
     mode.add_argument("--export", action="store_true", help="export local Parquet snapshots (offline)")
     mode.add_argument("--execute", action="store_true", help="dispatch approved MOA queries until the queue drains")
+    mode.add_argument("--backfill-villages", action="store_true",
+                      help="assign villages for matched addresses under the current NLSC boundary (offline, local)")
     args = cli.parse_args(argv)
     try:
         if args.prepare:
             with open_writer(STATE) as db:
                 created = prepare(db, release_paths())
             print("MOA location queue prepared." if created else "MOA location queue already prepared; unchanged.")
+        elif args.backfill_villages:
+            counts = backfill_villages()
+            print("Village backfill: " + " ".join(f"{key}={value:,}" for key, value in sorted(counts.items())))
         elif args.status:
             with read_snapshot(STATE) as db:
                 print(status_report(db, time.time()))

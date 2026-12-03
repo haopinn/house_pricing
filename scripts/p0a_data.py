@@ -1,4 +1,4 @@
-"""Read P0a transaction slices and their local geocode snapshots."""
+"""Read P0a transaction slices from LVR Parquet and the private MOA SQLite state."""
 from __future__ import annotations
 
 import argparse
@@ -61,23 +61,68 @@ def load_slice(main: Path, snapshot: Path, release: str) -> tuple[dict, list[tup
 
 
 def load_explorer(mains: list[Path], state: Path) -> tuple[dict, list[tuple[float, float]]]:
-    """Read one consistent SQLite snapshot of the configured 2022–2026 slice."""
-    return _read_slice({path: path.parent.name for path in mains}, None, (2022, 2026),
-                       include_points=True, state=state)
+    """One-shot read of the configured 2022–2026 slice from the current committed SQLite rows."""
+    cohort = Cohort({path: path.parent.name for path in mains}, (2022, 2026), live=True)
+    try:
+        return cohort.publish(read_matched(state, cohort.releases, keys=cohort.keys))
+    finally:
+        cohort.close()
 
 
-def _read_slice(mains: dict[Path, str], snapshot: Path | None, years: tuple[int, int], *,
-                include_points: bool, state: Path = STATE) -> tuple[dict, list[tuple[float, float]]]:
-    if not mains or len(set(mains.values())) != len(mains):
-        raise ValueError("Expected a nonempty set of unique LVR releases")
-    if snapshot is not None:
-        manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
-        if set(manifest) != set(FILES) or any(digest(snapshot / f) != manifest[f] for f in FILES):
-            raise ValueError("Geocode snapshot manifest or hashes do not match")
-    start_year, end_year = years
-    date_range = [f"{start_year}-01-01", f"{end_year + 1}-01-01"]
-    with duckdb.connect() as db:
+def read_matched(state: Path, releases: list[str], *, keys: list[tuple[str, str]] | None = None
+                 ) -> list[tuple[str, str, float, float]]:
+    """Read committed address matches for the given releases or a narrower sorted cohort."""
+    if not releases:
+        return []
+    query = """SELECT l.source_release_id, l.source_row_id, g.longitude, g.latitude
+        FROM source_links l JOIN locations g ON l.location_key = g.location_key
+        WHERE g.method = 'address' AND g.status = 'matched'"""
+    with read_snapshot(state) as db:
+        if keys is None:
+            placeholders = ", ".join("?" for _ in releases)
+            rows = db.execute(
+                f"{query} AND l.source_release_id IN ({placeholders}) ORDER BY 1, 2", releases
+            ).fetchall()
+        else:
+            rows = []
+            for key in keys:
+                row = db.execute(f"{query} AND l.source_release_id = ? AND l.source_row_id = ?", key).fetchone()
+                if row is not None:
+                    rows.append(row)
+    matched = []
+    for release, row_id, lon, lat in rows:
+        try:
+            x, y = xy((lon, lat))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("Invalid matched coordinate in geocode state") from None
+        matched.append((release, row_id, x, y))
+    return matched
+
+
+def stage_matched(db: duckdb.DuckDBPyConnection, matched: list[tuple[str, str, float, float]]) -> None:
+    columns = list(zip(*matched, strict=True)) if matched else [(), (), (), ()]
+    db.execute("""CREATE OR REPLACE TEMP TABLE geo AS SELECT
+        unnest(?::VARCHAR[]) AS source_release_id, unnest(?::VARCHAR[]) AS source_row_id,
+        unnest(?::DOUBLE[]) AS longitude, unnest(?::DOUBLE[]) AS latitude""", columns)
+
+
+class Cohort:
+    """Fixed LVR cohort in a private in-memory DuckDB, prepared once per app instance.
+
+    Callers must serialize use of one Cohort (the live source holds a mutex).
+    """
+
+    def __init__(self, mains: dict[Path, str], years: tuple[int, int], *, live: bool) -> None:
+        if not mains or len(set(mains.values())) != len(mains):
+            raise ValueError("Expected a nonempty set of unique LVR releases")
+        self.years = years
+        self.live = live
+        self.releases = list(mains.values())
+        start_year, end_year = years
+        date_range = [f"{start_year}-01-01", f"{end_year + 1}-01-01"]
         releases = {str(path.resolve()): release for path, release in mains.items()}
+        self.db = duckdb.connect()
+        db = self.db
         db.read_parquet(list(releases), filename=True).create_view("raw")
         if set(db.execute("SELECT DISTINCT filename, source_release_id FROM raw").fetchall()) != set(releases.items()):
             raise ValueError("Transaction file must contain exactly the selected release")
@@ -92,27 +137,45 @@ def _read_slice(mains: dict[Path, str], snapshot: Path | None, years: tuple[int,
                                 || substr(trade_date_roc_raw,4,4), '%Y%m%d')::DATE END AS trade_date
             FROM staged WHERE replace(source_area_description, '台', '臺') = '臺北市不動產買賣'
               AND district = '中山區' AND transaction_object = '房地(土地+建物)'""")
-        quality = db.execute("""SELECT count(*) FILTER (WHERE trade_date IS NULL),
+        self.quality = db.execute("""SELECT count(*) FILTER (WHERE trade_date IS NULL),
             count(*) FILTER (WHERE trade_date >= ?::DATE AND trade_date < ?::DATE
               AND (reported_unit_price_ntd_per_sqm IS NULL OR NOT isfinite(reported_unit_price_ntd_per_sqm) OR reported_unit_price_ntd_per_sqm <= 0))
             FROM candidates""", date_range).fetchone()
         db.execute("""CREATE TEMP TABLE cohort AS SELECT * FROM candidates
             WHERE trade_date >= ?::DATE AND trade_date < ?::DATE
             AND reported_unit_price_ntd_per_sqm > 0 AND isfinite(reported_unit_price_ntd_per_sqm)""", date_range)
-        if snapshot is None:
+        if live:
             if db.execute("""SELECT EXISTS (SELECT 1 FROM cohort WHERE lvr_record_number IS NOT NULL
                     GROUP BY lvr_record_number HAVING count(DISTINCT source_release_id) > 1)""").fetchone()[0]:
                 raise ValueError("Transaction identifiers overlap across the selected releases")
-            manifest = _join_live(db, state)
+            self.keys = db.execute("SELECT source_release_id, source_row_id FROM cohort ORDER BY 1, 2").fetchall()
+            self.metadata = {"source_release_ids": self.releases,
+                             "main_sha256": {release: digest(path) for path, release in mains.items()}}
         else:
-            db.execute("CREATE TEMP TABLE links AS SELECT * FROM read_parquet(?)", [str(snapshot / "links.parquet")])
-            db.execute("CREATE TEMP TABLE geo AS SELECT * FROM read_parquet(?)", [str(snapshot / "geocodes.parquet")])
-            _unique(db, "links", "source_release_id, source_row_id")
-            _unique(db, "geo", "location_key")
-            coordinates = ", g.wkid, g.longitude, g.latitude" if include_points else ""
-            db.execute(f"""CREATE TEMP VIEW joined AS SELECT c.*, g.method, g.status{coordinates}
-                FROM cohort c LEFT JOIN links l USING (source_release_id, source_row_id)
-                LEFT JOIN geo g ON l.location_key=g.location_key""")
+            self.metadata = {"source_release_id": next(iter(mains.values())), "main_sha256": digest(next(iter(mains)))}
+
+    def close(self) -> None:
+        self.db.close()
+
+    def join_matched(self, matched: list[tuple[str, str, float, float]]) -> None:
+        """Attach matched address coordinates to the fixed cohort (this replaces any previous join)."""
+        db = self.db
+        stage_matched(db, matched)
+        _unique(db, "geo", "source_release_id, source_row_id")
+        db.execute(f"""CREATE OR REPLACE TEMP VIEW joined AS SELECT c.*,
+            CASE WHEN g.longitude IS NOT NULL THEN 'address' END AS method,
+            CASE WHEN g.longitude IS NOT NULL THEN 'matched' END AS status,
+            {WKID} AS wkid, g.longitude, g.latitude
+            FROM cohort c LEFT JOIN geo g USING (source_release_id, source_row_id)""")
+
+    def publish(self, matched: list[tuple[str, str, float, float]]) -> tuple[dict, list[tuple[float, float]]]:
+        """Summary and points for the current committed matched rows."""
+        self.join_matched(matched)
+        return self.summarize(include_points=True, geocode=None)
+
+    def summarize(self, *, include_points: bool, geocode: dict | None) -> tuple[dict, list[tuple[float, float]]]:
+        db = self.db
+        start_year, end_year = self.years
         total, matched = db.execute("SELECT count(*), count(*) FILTER (WHERE method='address' AND status='matched') FROM joined").fetchone()
         if total != db.execute("SELECT count(*) FROM cohort").fetchone()[0]:
             raise ValueError("Join changed the transaction count")
@@ -129,52 +192,53 @@ def _read_slice(mains: dict[Path, str], snapshot: Path | None, years: tuple[int,
                 except (ValueError, OverflowError):
                     raise ValueError("Invalid matched coordinate in pinned geocode snapshot") from None
         quarters = {q: (n, median) for q, n, median in rows}
-        source_metadata = (
-            {"source_release_ids": list(mains.values()),
-             "main_sha256": {release: digest(path) for path, release in mains.items()}}
-            if snapshot is None else
-            {"source_release_id": next(iter(mains.values())), "main_sha256": digest(next(iter(mains)))}
-        )
-        period = {"start_year": start_year, "end_year": end_year} if snapshot is None else {"year": start_year}
+        period = {"start_year": start_year, "end_year": end_year} if self.live else {"year": start_year}
         price_key = f"invalid_price_{start_year}" if start_year == end_year else "invalid_price_in_period"
         warnings = ["Prices describe address-matched transactions only, not all transactions or an appraisal."]
-        if snapshot is not None:
+        if not self.live:
             warnings.append("A single release is not necessarily a complete view of all 2022 transactions.")
         warnings.append("Historical public availability has not been verified.")
-        return {"scope": {"city": "臺北市", "district": "中山區", **period,
-                          "transaction_object": "房地(土地+建物)", "unit": "NTD/m²",
-                          "coverage_denominator": "Transactions in scope with a valid positive finite reported unit price"},
-                **source_metadata, "geocode_snapshot": manifest,
-                "valid_price_geocode_coverage": {"matched_address": matched, "eligible": total, "ratio": matched / total if total else None,
-                             "in_scope_before_price_filter": total + quality[1]},
-                "quarters": [{"quarter": q, "n": quarters.get(q, (0, None))[0],
-                              "median": quarters.get(q, (0, None))[1]} for q in range(1, 5)],
-                "quality": {"invalid_date_candidates": quality[0], price_key: quality[1]},
-                "warnings": warnings}, points
+        summary = {"scope": {"city": "臺北市", "district": "中山區", **period,
+                             "transaction_object": "房地(土地+建物)", "unit": "NTD/m²",
+                             "coverage_denominator": "Transactions in scope with a valid positive finite reported unit price"},
+                   **self.metadata,
+                   "valid_price_geocode_coverage": {"matched_address": matched, "eligible": total,
+                                                    "ratio": matched / total if total else None,
+                                                    "in_scope_before_price_filter": total + self.quality[1]},
+                   "quarters": [{"quarter": q, "n": quarters.get(q, (0, None))[0],
+                                 "median": quarters.get(q, (0, None))[1]} for q in range(1, 5)],
+                   "quality": {"invalid_date_candidates": self.quality[0], price_key: self.quality[1]},
+                   "warnings": warnings}
+        if geocode is not None:
+            summary["geocode_snapshot"] = geocode
+        return summary, points
+
+
+def _read_slice(mains: dict[Path, str], snapshot: Path, years: tuple[int, int], *,
+                include_points: bool) -> tuple[dict, list[tuple[float, float]]]:
+    """Offline path: summarize one release against a pinned, hash-checked geocode snapshot."""
+    manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    if set(manifest) != set(FILES) or any(digest(snapshot / f) != manifest[f] for f in FILES):
+        raise ValueError("Geocode snapshot manifest or hashes do not match")
+    cohort = Cohort(mains, years, live=False)
+    try:
+        db = cohort.db
+        db.execute("CREATE TEMP TABLE links AS SELECT * FROM read_parquet(?)", [str(snapshot / "links.parquet")])
+        db.execute("CREATE TEMP TABLE geo AS SELECT * FROM read_parquet(?)", [str(snapshot / "geocodes.parquet")])
+        _unique(db, "links", "source_release_id, source_row_id")
+        _unique(db, "geo", "location_key")
+        coordinates = ", g.wkid, g.longitude, g.latitude" if include_points else ""
+        db.execute(f"""CREATE TEMP VIEW joined AS SELECT c.*, g.method, g.status{coordinates}
+            FROM cohort c LEFT JOIN links l USING (source_release_id, source_row_id)
+            LEFT JOIN geo g ON l.location_key=g.location_key""")
+        return cohort.summarize(include_points=include_points, geocode=manifest)
+    finally:
+        cohort.close()
 
 
 def _unique(db: duckdb.DuckDBPyConnection, table: str, keys: str) -> None:
     if db.execute(f"SELECT EXISTS (SELECT 1 FROM {table} GROUP BY {keys} HAVING count(*) > 1)").fetchone()[0]:
         raise ValueError(f"Duplicate keys in {table}")
-
-
-def _join_live(db: duckdb.DuckDBPyConnection, state: Path) -> dict:
-    keys = db.execute("SELECT source_release_id, source_row_id FROM cohort ORDER BY 1, 2").fetchall()
-    with read_snapshot(state) as cache:
-        rows = []
-        for key in keys:
-            match = cache.execute("""SELECT g.method, g.status, g.longitude, g.latitude, g.checked_epoch
-                FROM source_links l LEFT JOIN locations g ON l.location_key=g.location_key
-                WHERE l.source_release_id=? AND l.source_row_id=?""", key).fetchone()
-            if match is not None:
-                rows.append((*key, *match))
-    db.execute("""CREATE TEMP TABLE geo (source_release_id VARCHAR, source_row_id VARCHAR,
-        method VARCHAR, status VARCHAR, longitude DOUBLE, latitude DOUBLE, checked_epoch DOUBLE)""")
-    if rows:
-        db.executemany("INSERT INTO geo VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
-    db.execute(f"""CREATE TEMP VIEW joined AS SELECT c.*, g.method, g.status,
-        {WKID} AS wkid, g.longitude, g.latitude FROM cohort c LEFT JOIN geo g USING (source_release_id, source_row_id)""")
-    return {"location_rows_sha256": hashlib.sha256(json.dumps(rows).encode()).hexdigest()}
 
 
 def main() -> None:

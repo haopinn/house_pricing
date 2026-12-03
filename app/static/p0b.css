@@ -14,7 +14,6 @@
 .village-head { display: flex; align-items: start; justify-content: space-between; gap: .5rem; }
 .village-head h2 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
 #clear-selection { flex: none; padding: .3rem .55rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .8rem; cursor: pointer; }
-#report-link[hidden] { display: none; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #b8571f; outline-offset: 2px; }
 
 @media (max-width: 48rem) {

@@ -54,7 +54,7 @@ th, td { text-align: start; padding: .32rem .2rem; font-variant-numeric: tabular
 #questions button[aria-disabled="true"] { opacity: .6; cursor: wait; }
 #answer { font-size: .9rem; }
 #answer:empty { margin: 0; }
-.download { display: inline-block; margin-block-start: .65rem; color: #285d4f; font-size: .85rem; }
+.notes { margin: .6rem 0 0; padding-inline-start: 1.1rem; font-size: .78rem; color: #465853; }
 
 @media (max-width: 48rem) {
   #insights {
