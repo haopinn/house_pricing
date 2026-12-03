@@ -37,6 +37,9 @@ LOGGER = logging.getLogger(__name__)
 SECONDS_PER_DAY = 86400
 TAIPEI_OFFSET = 8 * 3600
 COOLDOWN = 300
+DEFER = 300  # a failed address row waits this long; other rows keep moving
+MAX_RETRIES = 3  # shortcut: a row failing this often becomes unknown with no re-queue, upgrade with a reset command after MOA recovers
+LIVE_KINDS = ("address",)  # parcel-center lookups are paused; their pending rows stay queued
 COLUMNS = ("source_release_id", "source_row_id", "土地位置建物門牌", "source_area_description", "鄉鎮市區")
 KINDS = ("address", "parcel")
 MIN_INTERVAL = 3
@@ -255,21 +258,40 @@ def used_today(db: sqlite3.Connection, day: int) -> int:
     return row[0] if row else 0
 
 
-def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait, clock=time.time) -> bool:
+def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait, clock=time.time, kinds=KINDS) -> bool:
     """Return True after draining the queue, or False after an orderly stop."""
     with db:
+        # Lazy migration: states prepared before per-method cooldowns or retry counts lack these columns.
+        db.execute("CREATE TABLE IF NOT EXISTS kind_gate (method TEXT PRIMARY KEY CHECK (method IN ('address', 'parcel')), "
+                   "resume_at REAL NOT NULL)")
+        db.executemany("INSERT OR IGNORE INTO kind_gate VALUES (?, 0)", [(kind,) for kind in KINDS])
+        if "retries" not in {row[1] for row in db.execute("PRAGMA table_info(locations)")}:
+            db.execute("ALTER TABLE locations ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
         if db.execute("UPDATE locations SET status='unknown', checked_epoch=? WHERE status='in_flight'",
                       (clock(),)).rowcount:
             db.execute("UPDATE request_gate SET resume_at=max(resume_at, ?)", (clock() + COOLDOWN,))
             LOGGER.warning("Recovered an interrupted lookup; marked unknown without retry")
     reviews = dict.fromkeys(KINDS, 0)
     while not wait(0):
-        row = db.execute("SELECT location_key, method, query FROM locations WHERE status='pending' "
-                         "ORDER BY rowid LIMIT 1").fetchone()
-        if row is None:
-            return True
-        key, kind, address = row
         now = clock()
+        cooling = {method: resume for method, resume in db.execute("SELECT method, resume_at FROM kind_gate")
+                   if resume > now and method in kinds}
+        ready = [kind for kind in kinds if kind not in cooling]
+        marks = ",".join("?" * len(kinds))
+        row = (db.execute("SELECT location_key, method, query FROM locations WHERE status='pending' AND method IN "
+                          f"({','.join('?' * len(ready))}) AND (retries=0 OR checked_epoch<=?) ORDER BY rowid LIMIT 1",
+                          (*ready, now - DEFER)).fetchone() if ready else None)
+        if row is None:
+            if not db.execute(f"SELECT 1 FROM locations WHERE status='pending' AND method IN ({marks}) LIMIT 1", kinds).fetchone():
+                return True
+            # Nothing eligible: sleep until a method gate reopens or a failed address row is due.
+            due = db.execute(f"SELECT min(checked_epoch) FROM locations WHERE status='pending' AND retries>0 "
+                             f"AND method IN ({marks})", kinds).fetchone()[0]
+            wakes = [*cooling.values(), *([due + DEFER] if due is not None else [])]
+            if wait(min(max(min(wakes) - now, interval), 3600)):
+                break
+            continue
+        key, kind, address = row
         day = quota_day(now)
         used = used_today(db, day)
         resume_at = db.execute("SELECT resume_at FROM request_gate").fetchone()[0]
@@ -304,20 +326,31 @@ def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait,
             reviews[kind] = 0
         now = clock()
         resume_at = now + interval
+        kind_resume = None
+        # A retryable address error defers only its own row; throttling still pauses every method.
+        deferred = bool(kind == "address" and issue and issue.retryable and not getattr(issue, "throttled", True))
         if issue and issue.retryable:
-            resume_at = max(resume_at, retry_at(now, getattr(issue, "retry_after", None), COOLDOWN))
+            cooldown_until = retry_at(now, getattr(issue, "retry_after", None), COOLDOWN)
+            if getattr(issue, "throttled", True):
+                resume_at = max(resume_at, cooldown_until)
+            elif not deferred:
+                kind_resume = cooldown_until
         if reviews[kind] >= 2:
             LOGGER.warning("Repeated MOA %s anomalies; cooling down before the next target", kind)
-            resume_at = max(resume_at, now + COOLDOWN)
+            kind_resume = max(kind_resume or 0, now + COOLDOWN)
             reviews[kind] = 0
         with db:
-            db.execute("UPDATE locations SET status=?, longitude=?, latitude=?, checked_epoch=? WHERE location_key=?",
-                       (status, longitude, latitude, now, key))
+            db.execute("UPDATE locations SET status=?, longitude=?, latitude=?, checked_epoch=?, retries=retries+? "
+                       "WHERE location_key=?", (status, longitude, latitude, now, deferred, key))
+            db.execute("UPDATE locations SET status='unknown' WHERE location_key=? AND status='pending' AND retries>=?",
+                       (key, MAX_RETRIES))
             db.execute("UPDATE request_gate SET resume_at=?", (resume_at,))
+            if kind_resume is not None:
+                db.execute("UPDATE kind_gate SET resume_at=? WHERE method=?", (kind_resume, kind))
         if issue:
             if not issue.retryable or getattr(issue, "blocked", False):
                 raise issue
-            LOGGER.warning("%s; checkpoint=%s; cooling down", issue, status)
+            LOGGER.warning("%s; checkpoint=%s; %s", issue, status, "deferred" if deferred else "cooling down")
     return False
 
 
@@ -355,16 +388,25 @@ def read_snapshot(path: Path):
         yield db
 
 
+def kind_gates(db: sqlite3.Connection) -> list[tuple[str, float]]:
+    # Read-only snapshots cannot create the table; states prepared before migration have none.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kind_gate'").fetchone() is None:
+        return []
+    return db.execute("SELECT method, resume_at FROM kind_gate").fetchall()
+
+
 def status_report(db: sqlite3.Connection, now: float) -> str:
     statuses = ("pending", "in_flight", "matched", "parcel_center", "no_match", "review", "unknown")
     counts = dict(db.execute("SELECT status, count(*) FROM locations GROUP BY status"))
     gate = db.execute("SELECT resume_at FROM request_gate").fetchone()[0]
     latest = db.execute("SELECT max(checked_epoch) FROM locations").fetchone()[0]
     age = "none yet" if latest is None else f"{max(0, now - latest):.0f}s ago"
+    cooling = [f"{method} {math.ceil(resume - now)}s" for method, resume in kind_gates(db) if resume > now]
     return (f"Distinct locations: {sum(counts.values()):,}; latest checkpoint: {age}.\n"
             + " ".join(f"{status}={counts.get(status, 0):,}" for status in statuses)
             + f"\nAttempts today (Asia/Taipei): {used_today(db, quota_day(now)):,}; "
-              f"pacing/cooldown remaining: {math.ceil(max(0, gate - now))}s.")
+              f"pacing/cooldown remaining: {math.ceil(max(0, gate - now))}s."
+            + (f"\nkind cooldown: {'; '.join(cooling)}" if cooling else ""))
 
 
 def export_snapshot(path: Path) -> None:
@@ -404,7 +446,7 @@ def run_live() -> None:
             parcel = ArcGISHttp(token, endpoint=ENDPOINT, timeout=timeout)
             LOGGER.info("MOA locations started; daily cap=%d, interval=%.1fs", cap, interval)
             drained = run_queue(db, lambda kind, text: lookup(kind, text, address.fetch, parcel.fetch),
-                                cap=cap, interval=interval, wait=stop.wait)
+                                cap=cap, interval=interval, wait=stop.wait, kinds=LIVE_KINDS)
             if drained:
                 export_snapshot(STATE)
                 LOGGER.info("MOA location queue drained; Parquet snapshots exported")
