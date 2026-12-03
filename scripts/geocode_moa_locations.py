@@ -279,6 +279,47 @@ def prepare_village_schema(db: sqlite3.Connection) -> None:
         db.execute(statement)
 
 
+def prepare_priority_schema(db: sqlite3.Connection) -> None:
+    """Additive, idempotent queue priority. Call inside a transaction owned by the caller."""
+    if "priority" not in {row[1] for row in db.execute("PRAGMA table_info(locations)")}:
+        db.execute("ALTER TABLE locations ADD COLUMN priority INTEGER NOT NULL DEFAULT 1")
+    db.execute("CREATE INDEX IF NOT EXISTS locations_queue ON locations(status, priority)")
+
+
+def set_priorities(db: sqlite3.Connection, rows: list[tuple[str, str]]) -> dict[int, int]:
+    """Priority 0 for locations linked to the listed (release, row) pairs; all others priority 1."""
+    # DDL does not open a transaction here, so drop any table left by an earlier failed call before recreating it.
+    db.execute("DROP TABLE IF EXISTS temp.priority_pairs")
+    db.execute("CREATE TEMP TABLE priority_pairs (source_release_id TEXT NOT NULL, source_row_id TEXT NOT NULL)")
+    with db:
+        prepare_priority_schema(db)
+        db.executemany("INSERT INTO priority_pairs VALUES (?, ?)", rows)
+        db.execute("UPDATE locations SET priority = 1")
+        db.execute("UPDATE locations SET priority = 0 WHERE location_key IN ("
+                   "SELECT s.location_key FROM source_links s JOIN priority_pairs p "
+                   "ON s.source_release_id = p.source_release_id AND s.source_row_id = p.source_row_id "
+                   "WHERE s.location_key IS NOT NULL)")
+        if not db.execute("SELECT 1 FROM locations WHERE priority = 0 LIMIT 1").fetchone():
+            raise PilotError("No eligible transaction matched the MOA location queue; priorities unchanged")
+        return dict(db.execute("SELECT priority, count(*) FROM locations "
+                               "WHERE status = 'pending' AND method = 'address' GROUP BY priority").fetchall())
+
+
+def prioritize_addresses() -> dict[int, int]:
+    """Offline: queue addresses behind eligible LVR transactions first; returns pending address counts by priority."""
+    from .p0b_data import TransactionCohort, taipei_today  # p0b_data imports this module
+
+    cohort = TransactionCohort(release_paths(), taipei_today())
+    try:
+        rows = cohort.eligible_rows()
+    finally:
+        cohort.close()
+    with open_writer(STATE) as db:
+        if not is_prepared(db):
+            raise PilotError("MOA location queue not prepared; run --prepare")
+        return set_priorities(db, rows)
+
+
 class VillageWriter:
     """Assigns a matched address under one verified boundary; called inside the lookup's own transaction."""
 
@@ -313,6 +354,7 @@ def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait,
         db.executemany("INSERT OR IGNORE INTO kind_gate VALUES (?, 0)", [(kind,) for kind in KINDS])
         if "retries" not in {row[1] for row in db.execute("PRAGMA table_info(locations)")}:
             db.execute("ALTER TABLE locations ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
+        prepare_priority_schema(db)
         if db.execute("UPDATE locations SET status='unknown', checked_epoch=? WHERE status='in_flight'",
                       (clock(),)).rowcount:
             db.execute("UPDATE request_gate SET resume_at=max(resume_at, ?)", (clock() + COOLDOWN,))
@@ -325,7 +367,7 @@ def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait,
         ready = [kind for kind in kinds if kind not in cooling]
         marks = ",".join("?" * len(kinds))
         row = (db.execute("SELECT location_key, method, query FROM locations WHERE status='pending' AND method IN "
-                          f"({','.join('?' * len(ready))}) AND (retries=0 OR checked_epoch<=?) ORDER BY rowid LIMIT 1",
+                          f"({','.join('?' * len(ready))}) AND (retries=0 OR checked_epoch<=?) ORDER BY priority, rowid LIMIT 1",
                           (*ready, now - DEFER)).fetchone() if ready else None)
         if row is None:
             if not db.execute(f"SELECT 1 FROM locations WHERE status='pending' AND method IN ({marks}) LIMIT 1", kinds).fetchone():
@@ -568,6 +610,8 @@ def main(argv=None) -> int:
     mode.add_argument("--execute", action="store_true", help="dispatch approved MOA queries until the queue drains")
     mode.add_argument("--backfill-villages", action="store_true",
                       help="assign villages for matched addresses under the current NLSC boundary (offline, local)")
+    mode.add_argument("--prioritize", action="store_true",
+                      help="queue addresses behind eligible LVR transactions first (offline; stop the worker first)")
     args = cli.parse_args(argv)
     try:
         if args.prepare:
@@ -577,6 +621,9 @@ def main(argv=None) -> int:
         elif args.backfill_villages:
             counts = backfill_villages()
             print("Village backfill: " + " ".join(f"{key}={value:,}" for key, value in sorted(counts.items())))
+        elif args.prioritize:
+            counts = prioritize_addresses()
+            print(f"MOA address queue: priority 0 (first)={counts.get(0, 0):,}; priority 1 (later)={counts.get(1, 0):,} pending")
         elif args.status:
             with read_snapshot(STATE) as db:
                 print(status_report(db, time.time()))
