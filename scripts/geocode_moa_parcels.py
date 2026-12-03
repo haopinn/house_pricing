@@ -29,6 +29,7 @@ from uuid import uuid4
 from dotenv import dotenv_values
 import polars as pl
 
+from .geocode_tgos import normalize_address
 from .moa_http_transport import ENDPOINT, MAX_BODY, ArcGISHttp, HttpFailure, HttpReply
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,7 +68,7 @@ class ParcelRejected(ParcelReview):
 
 
 def parcel_id(text: str) -> str:
-    compact = "".join(unicodedata.normalize("NFKC", text).split())
+    compact = normalize_address(text)
     # Preserve the main/sub number and spelling; accept only the observed suffix difference.
     return re.sub(r"(?:地號|號)$", "", compact)
 

@@ -24,3 +24,6 @@ p0b = [
     "pyproj>=3.6",
     "shapely>=2.0,<3",
 ]
+
+[dependency-groups]
+dev = ["pytest>=8", "hypothesis>=6"]
