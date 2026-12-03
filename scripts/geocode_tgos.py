@@ -45,8 +45,9 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+# NFKC again recomposes marks left behind after removing spaces, so the result is idempotent.
 def normalize_address(address: str) -> str:
-    return "".join(unicodedata.normalize("NFKC", address).split())
+    return unicodedata.normalize("NFKC", "".join(unicodedata.normalize("NFKC", address).split()))
 
 
 def address_key(address: str) -> str:
