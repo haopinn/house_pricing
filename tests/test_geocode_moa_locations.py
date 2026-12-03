@@ -453,6 +453,23 @@ class WorkerTests(unittest.TestCase):
                 moa.live_settings()
             read_env.assert_not_called()
 
+    def test_prioritized_addresses_run_first_and_unmatched_input_fails_closed(self):
+        second = ADDRESS + "二樓"
+        self.prepare([ADDRESS, PARCEL, second, second])
+        release = "sha256-" + "a" * 64
+        calls = []
+
+        def lookup(kind, query):
+            calls.append((kind, query))
+            return ("parcel_center" if kind == "parcel" else "matched"), 121.5, 25.0
+
+        with moa.open_writer(self.path) as db:
+            self.assertEqual(moa.set_priorities(db, [(release, "3")]), {0: 1, 1: 1})
+            with self.assertRaises(moa.PilotError):
+                moa.set_priorities(db, [(release, "missing")])
+            self.assertTrue(self.run_queue(db, lookup))
+        self.assertEqual(calls, [("address", second), ("address", ADDRESS), ("parcel", PARCEL)])
+
 
 class ServiceTests(unittest.TestCase):
     def setUp(self):

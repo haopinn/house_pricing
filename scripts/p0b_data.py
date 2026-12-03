@@ -201,6 +201,10 @@ class TransactionCohort:
     def releases(self) -> list[str]:
         return list(self.paths.values())
 
+    def eligible_rows(self) -> list[tuple[str, str]]:
+        """(release, row_id) of every eligible row outside a conflict group."""
+        return self.db.execute("SELECT source_release_id, source_row_id FROM candidates_base").fetchall()
+
     def close(self) -> None:
         self.db.close()
 
