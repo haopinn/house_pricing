@@ -19,7 +19,6 @@ const taiwanView = {
   maxZoom: 9,
 };
 
-let revision = '';
 let latestPoints = EMPTY;
 let nationalCount = 0;
 let map = null;
@@ -28,6 +27,7 @@ let current = null;
 let villageRequest = null;
 let scopeRequest = null;
 let chatRequest = null;
+let overviewRequest = null;
 
 function mapUnavailable(message) {
   statusNode.textContent = message;
@@ -80,10 +80,26 @@ function setPoints(points) {
 
 // Replaces the nationwide points only; the viewport, layers and selection state are kept.
 function applyOverview(overview) {
-  revision = overview.revision;
   nationalCount = overview.count;
   setPoints(overview.points);
-  if (!current) showNational();
+  if (!current && !scopeRequest) showNational();
+}
+
+async function refreshOverview() {
+  overviewRequest?.abort();
+  const controller = new AbortController();
+  overviewRequest = controller;
+  try {
+    const response = await fetch('/api/overview', { cache: 'no-store', signal: controller.signal });
+    if (!response.ok) throw new Error('overview unavailable');
+    applyOverview(await response.json());
+  } catch (error) {
+    if (error.name !== 'AbortError' && !current && !scopeRequest) {
+      statusNode.textContent = '無法更新成交點，地圖顯示先前資料。';
+    }
+  } finally {
+    if (overviewRequest === controller) overviewRequest = null;
+  }
 }
 
 function clearSelection() {
@@ -102,13 +118,14 @@ function clearSelection() {
   highlight(null);
   villagePicker.value = '';
   showNational();
-  if (wasSelecting) map?.fitBounds(TAIWAN, taiwanView);
+  if (wasSelecting) {
+    refreshOverview();
+    map?.fitBounds(TAIWAN, taiwanView);
+  }
 }
 
-// One result updates the overview, the village panel and the selection state together.
+// One result updates the village panel and the selection state together.
 function renderScope(code, data) {
-  if (data.overview) applyOverview(data.overview);
-  revision = data.revision;
   current = { code };
   titleNode.textContent = `${data.village.county}${data.village.town}${data.village.name}`;
   statusNode.textContent = `本里 ${medianText(data.located)} 筆已定位成交`;
@@ -134,7 +151,7 @@ async function selectVillage(code) {
   villagePicker.value = code;
   highlight(code);
   try {
-    const params = new URLSearchParams({ village_code: code, revision });
+    const params = new URLSearchParams({ village_code: code });
     const response = await fetch(`/api/scope?${params}`, { cache: 'no-store', signal: controller.signal });
     const data = await response.json();
     if (token !== version) return;
@@ -162,7 +179,7 @@ async function ask(questionId) {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ village_code: code, question_id: questionId, revision }),
+      body: JSON.stringify({ village_code: code, question_id: questionId }),
       signal: controller.signal,
     });
     const result = await response.json();
@@ -171,8 +188,6 @@ async function ask(questionId) {
       answer.textContent = typeof result.detail === 'string' ? result.detail : '無法取得答案。';
       return;
     }
-    if (result.overview) applyOverview(result.overview);
-    revision = result.revision;
     statusNode.textContent = `本里 ${medianText(result.scope.located)} 筆已定位成交`;
     renderAnnual(result.scope.annual);
     answer.textContent = result.answer;

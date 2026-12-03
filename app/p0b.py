@@ -33,6 +33,8 @@ ASSETS = Path(__file__).resolve().parent
 YEARS = tuple(range(2022, 2027))
 MIN_MEDIAN_N = 5
 MAX_BBOX_SPAN = 3.0
+# Village display boxes come from polygons simplified by DISPLAY_TOLERANCE_M (20 m); pad ~100 m to keep every assigned point.
+BBOX_PAD_DEG = 0.001
 Question = Literal["count", "annual_median"]
 QUESTIONS: dict[Question, str] = {"count": "已定位成交有幾筆？", "annual_median": "各年申報單價中位數？"}
 PHRASES: dict[Question, str] = {"count": "這個範圍的已定位成交筆數？", "annual_median": "各年度申報單價中位數？"}
@@ -44,7 +46,6 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     village_code: str = Field(min_length=1, max_length=32)
     question_id: Question
-    revision: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class IntentResult(BaseModel):
@@ -65,7 +66,8 @@ class ChatState(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class View:
-    """One consistent read of the committed matches: assigned rows, village-year medians and overview points."""
+    """One consistent read of the committed matches (all of them, or those near one village): assigned rows,
+    village-year medians and overview points."""
     as_of: str
     assigned: pl.DataFrame
     annual: dict[tuple[str, int], tuple[int, float | None]]
@@ -156,6 +158,9 @@ def live_source(boundary: Boundary, mains: list[Path], state: Path = STATE) -> L
     """
     releases = [path.parent.name for path in mains]
     cohorts: dict[str, TransactionCohort] = {}
+    bounds = {row["village_code"]: (row["min_lon"] - BBOX_PAD_DEG, row["min_lat"] - BBOX_PAD_DEG,
+                                    row["max_lon"] + BBOX_PAD_DEG, row["max_lat"] + BBOX_PAD_DEG)
+              for row in boundary.table.iter_rows(named=True)}
 
     def build(day: str, located: list) -> View:
         cohort = cohorts.get(day)
@@ -167,9 +172,12 @@ def live_source(boundary: Boundary, mains: list[Path], state: Path = STATE) -> L
         tx = cohort.publish_located(boundary, located)
         return build_view(date.fromisoformat(day), tx)
 
+    # shortcut: a village read still scans the whole partial index (34 ms simulated at full coverage);
+    # add a longitude-leading index if it gets slow
     return LiveSource(read=lambda: read_located(state, releases, boundary.sha), build=build,
                       key=lambda: taipei_today().isoformat(),
-                      evidence=lambda rows: [row[:4] for row in rows])
+                      evidence=lambda rows: [row[:4] for row in rows],
+                      read_scope=lambda code: read_located(state, releases, boundary.sha, bounds[code]))
 
 
 def create_app(source: LiveSource, boundary: Boundary,
@@ -221,20 +229,16 @@ def create_app(source: LiveSource, boundary: Boundary,
         return JSONResponse(bbox_view(boundary.table, west, south, east, north))
 
     @app.get("/api/scope")
-    def scope(village_code: str = Query(..., min_length=1, max_length=32),
-              revision: str | None = Query(None, min_length=1, max_length=128)):
+    def scope(village_code: str = Query(..., min_length=1, max_length=32)):
         require_village(village_code)
-        captured = source.capture()
-        body = {"revision": captured.revision, **scope_view(names, captured.data, village_code)}
-        if revision != captured.revision:
-            body["overview"] = overview_body(captured)
-        return body
+        captured = source.capture(village_code)
+        return {"revision": captured.revision, **scope_view(names, captured.data, village_code)}
 
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):
         require_same_origin_json(request)
         require_village(body.village_code)
-        captured = source.capture()  # the single live read for this action
+        captured = source.capture(body.village_code)  # the single live read for this action
         scope_body = scope_view(names, captured.data, body.village_code)
         try:
             with tracing_context(enabled=False):
@@ -242,11 +246,8 @@ def create_app(source: LiveSource, boundary: Boundary,
                                       "scope": scope_body})["answer"]
         except ChatFailure as error:
             raise HTTPException(error.status, str(error)) from None
-        response = {"answer": reply, "village_code": body.village_code, "revision": captured.revision,
-                    "scope": scope_body}
-        if body.revision != captured.revision:
-            response["overview"] = overview_body(captured)
-        return response
+        return {"answer": reply, "village_code": body.village_code, "revision": captured.revision,
+                "scope": scope_body}
 
     return app
 

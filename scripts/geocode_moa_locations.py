@@ -37,6 +37,7 @@ STATE = ROOT / "data/geocoding/moa-locations/state.sqlite3"
 LOGGER = logging.getLogger(__name__)
 BACKFILL_BATCH = 2000
 # Additive village cache: one row per (matched address, NLSC boundary SHA-256). Readers verify the coordinates.
+# The partial index serves village-bounded reads and the backfill scan over matched addresses.
 VILLAGE_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS location_villages (
         location_key TEXT NOT NULL REFERENCES locations(location_key),
@@ -48,6 +49,9 @@ VILLAGE_STATEMENTS = (
         CHECK ((status = 'assigned') = (village_code IS NOT NULL))
     )""",
     "CREATE INDEX IF NOT EXISTS source_links_location_key ON source_links(location_key, source_release_id, source_row_id)",
+    """CREATE INDEX IF NOT EXISTS locations_matched_address
+        ON locations(location_key, longitude, latitude, status, method)
+        WHERE status = 'matched' AND method = 'address'""",
 )
 VILLAGE_UPSERT = """INSERT INTO location_villages (location_key, boundary_sha256, longitude, latitude, village_code, status)
     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(location_key, boundary_sha256) DO UPDATE SET
@@ -502,7 +506,8 @@ def backfill_villages(path: Path = STATE, boundary_path: Path = BOUNDARY) -> dic
         after = ""
         while True:
             rows = db.execute(
-                "SELECT g.location_key, g.longitude, g.latitude, v.longitude, v.latitude FROM locations g "
+                "SELECT g.location_key, g.longitude, g.latitude, v.longitude, v.latitude "
+                "FROM locations g INDEXED BY locations_matched_address "
                 "LEFT JOIN location_villages v ON v.location_key = g.location_key AND v.boundary_sha256 = ? "
                 "WHERE g.method = 'address' AND g.status = 'matched' AND g.location_key > ? "
                 "ORDER BY g.location_key LIMIT ?", (boundary.sha, after, BACKFILL_BATCH)).fetchall()

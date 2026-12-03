@@ -25,34 +25,45 @@ class Captured(Generic[T]):
 class LiveSource(Generic[T]):
     """Read committed matches, then rebuild the view only if they (or the scope key) changed.
 
-    One instance holds one mutex; read() must be a single short SQLite read and build() runs under the lock.
-    Any failure fails closed with a sanitized 503 and drops the cached view.
+    capture() serves the cached national view. capture(scope) reads only that scope through read_scope, builds a
+    fresh view and never touches the cache. One instance holds one mutex; reads must be single short SQLite reads
+    and build() runs under the lock. Any failure fails closed with a sanitized 503; a failed national capture also
+    drops the cached view.
     """
 
     def __init__(self, read: Callable[[], list], build: Callable[[str, list], T],
-                 key: Callable[[], str] = lambda: "", *, evidence: Callable[[list], list] = lambda rows: rows):
+                 key: Callable[[], str] = lambda: "", *, evidence: Callable[[list], list] = lambda rows: rows,
+                 read_scope: Callable[[str], list] | None = None):
         self._read = read
         self._build = build
         self._key = key
         self._evidence = evidence
+        self._read_scope = read_scope
         self._lock = threading.Lock()
         self._instance = uuid4().hex
         self._revision: str | None = None
         self._data: T | None = None
 
-    def capture(self) -> Captured[T]:
+    def capture(self, scope: str | None = None) -> Captured[T]:
         with self._lock:
             try:
                 key = self._key()
-                rows = self._read()
-                content = json.dumps([self._instance, key, self._evidence(rows)], ensure_ascii=False)
+                if scope is None:
+                    rows = self._read()
+                    content = json.dumps([self._instance, key, self._evidence(rows)], ensure_ascii=False)
+                else:
+                    rows = self._read_scope(scope)
+                    content = json.dumps([self._instance, key, scope, self._evidence(rows)], ensure_ascii=False)
                 revision = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                if scope is not None:
+                    return Captured(revision, self._build(key, rows))
                 if revision != self._revision:
                     self._data = self._build(key, rows)
                     self._revision = revision
                 return Captured(revision, self._data)
             except Exception as error:
-                self._revision = None
-                self._data = None
+                if scope is None:
+                    self._revision = None
+                    self._data = None
                 logger.warning("live view unavailable error=%s", type(error).__name__)
                 raise HTTPException(503, UNAVAILABLE) from None
