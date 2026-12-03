@@ -196,8 +196,8 @@ class WorkerTests(unittest.TestCase):
                 with moa.open_writer(self.path):
                     self.fail("worker lock was not exclusive")
 
-    def run_queue(self, db, lookup, cap=100, wait=None):
-        return moa.run_queue(db, lookup, cap=cap, interval=3, wait=wait or self.clock.wait, clock=self.clock)
+    def run_queue(self, db, lookup, cap=100, wait=None, **kwargs):
+        return moa.run_queue(db, lookup, cap=cap, interval=3, wait=wait or self.clock.wait, clock=self.clock, **kwargs)
 
     def test_attempt_cap_is_shared_between_methods_and_survives_restart(self):
         self.prepare([ADDRESS, PARCEL, ADDRESS + "二樓"])
@@ -245,27 +245,91 @@ class WorkerTests(unittest.TestCase):
                              [("review", None, None), ("parcel_center", 121.5, 25.0)])
         self.assertEqual(calls, [(PARCEL, start), (second, start + 3)])
 
-    def test_repeated_parcel_anomalies_persist_cooldown_across_reopen(self):
-        second = PARCEL.replace("0006", "0007")
-        self.prepare([PARCEL, second, ADDRESS])
+    def test_repeated_parcel_anomalies_cool_only_parcel_and_persist_across_reopen(self):
+        second, third = PARCEL.replace("0006", "0007"), PARCEL.replace("0006", "0008")
+        self.prepare([PARCEL, second, third, ADDRESS])
         start = self.clock()
+        calls = []
 
-        def lookup(kind, address):
-            if kind == "parcel":
-                raise moa.ParcelReview("Unexpected description")
-            self.assertEqual((address, self.clock()), (ADDRESS, start + 3 + moa.COOLDOWN))
-            return "matched", 121.5, 25.0
+        def lookup(kind, query):
+            calls.append((kind, self.clock()))
+            if kind == "address":
+                return "matched", 121.5, 25.0
+            if query == third:
+                return "parcel_center", 121.5, 25.0
+            raise moa.ParcelReview("Unexpected description")
 
         with moa.open_writer(self.path) as db, self.assertLogs(moa.LOGGER, level="WARNING"):
-            def stop_at_cooldown(delay):
-                return delay >= moa.COOLDOWN or self.clock.wait(delay)
-
-            self.assertFalse(self.run_queue(db, lookup, wait=stop_at_cooldown))
-            self.assertEqual(db.execute("SELECT resume_at FROM request_gate").fetchone()[0], start + 3 + moa.COOLDOWN)
+            # Stop at the long parcel-cooldown wait; the address row must run during it.
+            self.assertFalse(self.run_queue(db, lookup, wait=lambda delay: delay >= 100 or self.clock.wait(delay)))
+            self.assertEqual(db.execute("SELECT resume_at FROM kind_gate WHERE method='parcel'").fetchone()[0],
+                             start + 3 + moa.COOLDOWN)
         with moa.open_writer(self.path) as db:
             self.assertTrue(self.run_queue(db, lookup))
             self.assertEqual(db.execute("SELECT status FROM locations ORDER BY rowid").fetchall(),
-                             [("review",), ("review",), ("matched",)])
+                             [("review",), ("review",), ("parcel_center",), ("matched",)])
+        self.assertEqual(calls, [("parcel", start), ("parcel", start + 3), ("address", start + 6),
+                                 ("parcel", start + 3 + moa.COOLDOWN)])
+
+    def test_address_arcgis_500_defers_only_that_row(self):
+        other = ADDRESS.replace("4號", "5號")
+        self.prepare([ADDRESS, other, PARCEL])
+        start = self.clock()
+        calls = []
+
+        def lookup(kind, _):
+            calls.append((kind, self.clock()))
+            if kind == "address" and len(calls) == 1:
+                raise moa.response_error(200, arcgis_code=500)
+            return ("parcel_center", 121.5, 25.0) if kind == "parcel" else ("matched", 121.5, 25.0)
+
+        with moa.open_writer(self.path) as db:
+            self.assertFalse(self.run_queue(db, lookup, wait=lambda delay: delay >= 100 or self.clock.wait(delay)))
+            self.assertEqual(db.execute("SELECT status, retries FROM locations WHERE method='address' ORDER BY rowid").fetchall(),
+                             [("pending", 1), ("matched", 0)])
+        with moa.open_writer(self.path) as db:
+            self.assertTrue(self.run_queue(db, lookup))
+            self.assertEqual(db.execute("SELECT status FROM locations ORDER BY rowid").fetchall(),
+                             [("matched",), ("matched",), ("parcel_center",)])
+        self.assertEqual(calls, [("address", start), ("address", start + 3), ("parcel", start + 6), ("address", start + 300)])
+
+    def test_failed_address_row_becomes_unknown_after_max_retries(self):
+        self.prepare([ADDRESS])
+        start = self.clock()
+        calls = []
+
+        def lookup(kind, _):
+            calls.append(self.clock())
+            raise moa.response_error(200, arcgis_code=500)
+
+        with moa.open_writer(self.path) as db:
+            self.assertTrue(self.run_queue(db, lookup))
+            self.assertEqual(db.execute("SELECT status, retries FROM locations").fetchall(), [("unknown", 3)])
+        self.assertEqual(calls, [start, start + 300, start + 600])
+
+    def test_live_kinds_leave_parcel_rows_pending(self):
+        self.prepare([PARCEL, ADDRESS])
+        calls = []
+
+        def lookup(kind, _):
+            calls.append(kind)
+            return "matched", 121.5, 25.0
+
+        with moa.open_writer(self.path) as db:
+            self.assertTrue(self.run_queue(db, lookup, kinds=("address",)))
+            self.assertEqual(db.execute("SELECT method, status FROM locations ORDER BY rowid").fetchall(),
+                             [("parcel", "pending"), ("address", "matched")])
+        self.assertEqual(calls, ["address"])
+
+    def test_legacy_state_without_kind_gate_is_readable_and_migrated_on_run(self):
+        self.prepare([ADDRESS])
+        with moa.read_snapshot(self.path) as db:
+            self.assertNotIn("kind cooldown", moa.status_report(db, self.clock()))
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='kind_gate'").fetchone())
+        with moa.open_writer(self.path) as db:
+            self.assertTrue(self.run_queue(db, lambda kind, _: ("no_match", None, None)))
+            self.assertEqual(db.execute("SELECT method, resume_at FROM kind_gate ORDER BY method").fetchall(),
+                             [("address", 0), ("parcel", 0)])
 
     def test_address_review_does_not_stop_queue_and_repeated_reviews_persist_cooldown(self):
         addresses = (ADDRESS, ADDRESS + "二樓", ADDRESS + "三樓")
