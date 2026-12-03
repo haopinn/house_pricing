@@ -17,6 +17,7 @@ gpd = pytest.importorskip("geopandas")
 pytest.importorskip("pyarrow")
 pytest.importorskip("pyproj")
 box = pytest.importorskip("shapely.geometry").box
+Polygon = pytest.importorskip("shapely.geometry").Polygon
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -30,6 +31,7 @@ from test_p0b_data import AS_OF, P_NONE, P_OVERLAP, P_UNNAMED, P_V1, P_V2, bound
 
 ORIGIN = "http://127.0.0.1"
 A = "1000101001"
+B = "1000102001"
 RELEASE = "sha256-" + "a" * 64
 OTHER = "sha256-" + "b" * 64
 
@@ -127,7 +129,8 @@ def test_failed_village_write_rolls_back_the_geocode_status(tmp_path):
         assert db.execute("SELECT count(*) FROM location_villages").fetchone()[0] == 0
 
 
-def test_cache_hits_and_every_fallback_reach_the_same_village(tmp_path, monkeypatch):
+def mixed_cache_world(tmp_path: Path):
+    """Seven matches: current cache, old-SHA cache, moved coordinates, no cache, multiple, unnamed and no_hit."""
     boundary_path = boundary(tmp_path / "boundary")
     boundary_obj = load_boundary(boundary_path)
     rows = [transaction(RELEASE, str(i), address(i)) for i in range(1, 8)]
@@ -143,6 +146,68 @@ def test_cache_hits_and_every_fallback_reach_the_same_village(tmp_path, monkeypa
         db.execute("UPDATE locations SET longitude=?, latitude=? WHERE location_key=?",
                    (*wgs(*P_V2), keys[(RELEASE, "3")]))       # coordinates moved; cache still has the old point
         db.execute("DELETE FROM location_villages WHERE location_key=?", (keys[(RELEASE, "4")],))  # never cached
+    return boundary_obj, state, mains, keys
+
+
+def explorer(monkeypatch, boundary_obj, mains, state) -> TestClient:
+    monkeypatch.setattr(p0b, "taipei_today", lambda: AS_OF)
+    return TestClient(create_app(live_source(boundary_obj, mains, state), boundary_obj), base_url=ORIGIN)
+
+
+def scope_located(browser, code: str) -> int:
+    return browser.get(f"/api/scope?village_code={code}").json()["located"]
+
+
+def test_village_scope_counts_rows_whose_cache_is_missing_stale_or_moved(tmp_path, monkeypatch):
+    boundary_obj, state, mains, _ = mixed_cache_world(tmp_path)
+    with explorer(monkeypatch, boundary_obj, mains, state) as browser:
+        assert scope_located(browser, A) == 3 and scope_located(browser, B) == 1
+        assert scope_located(browser, "1000104001") == 0  # the overlapping point is 'multiple', never assigned
+        assert browser.get("/api/overview").json()["count"] == 4
+
+
+def test_village_scope_keeps_a_point_outside_the_simplified_display_box(tmp_path, monkeypatch):
+    root = tmp_path / "boundary"
+    root.mkdir()
+    path = root / "villages-epsg3826.parquet"
+    spur = Polygon([(250000, 2770000), (250100, 2770000), (250100, 2770040), (250115, 2770050),
+                    (250100, 2770060), (250100, 2770100), (250000, 2770100)])
+    gpd.GeoDataFrame({"VILLCODE": [A], "COUNTYNAME": ["臺北市"], "TOWNNAME": ["中正區"], "VILLNAME": ["仁愛里"]},
+                     geometry=[spur], crs="EPSG:3826").to_parquet(path)
+    (root / "manifest.json").write_text(json.dumps({"files": {path.name: sha(path)}}), encoding="utf-8")
+    boundary_obj = load_boundary(path)
+    point = (250110, 2770050)
+    # The fixture discriminates: the point is assigned by the exact polygon but lies outside the display box.
+    assert wgs(*point)[0] > boundary_obj.table.row(0, named=True)["max_lon"]
+    state, mains = make_state(tmp_path, {RELEASE: [transaction(RELEASE, "1", address(1))]})
+    commit_match(state, moa.VillageWriter(boundary_obj), keys_for(state)[(RELEASE, "1")], point)
+    with explorer(monkeypatch, boundary_obj, mains, state) as browser:
+        assert scope_located(browser, A) == 1
+
+
+def test_matched_address_index_is_prepared_optional_for_reads_and_restored_by_backfill(tmp_path, monkeypatch):
+    boundary_path = boundary(tmp_path / "boundary")
+    boundary_obj = load_boundary(boundary_path)
+    state, mains = make_state(tmp_path, {RELEASE: [transaction(RELEASE, "1", address(1))]})
+    commit_match(state, moa.VillageWriter(boundary_obj), keys_for(state)[(RELEASE, "1")], P_V1)
+
+    def indexed() -> bool:
+        with closing(sqlite3.connect(state)) as db:
+            return db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='locations_matched_address'"
+                              ).fetchone() is not None
+
+    assert indexed()
+    with explorer(monkeypatch, boundary_obj, mains, state) as browser:
+        assert scope_located(browser, A) == 1
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("DROP INDEX locations_matched_address")  # a state the writer has not migrated yet
+        assert scope_located(browser, A) == 1 and browser.get("/api/overview").json()["count"] == 1
+        moa.backfill_villages(state, boundary_path)
+        assert indexed() and scope_located(browser, A) == 1
+
+
+def test_cache_hits_and_every_fallback_reach_the_same_village(tmp_path, monkeypatch):
+    boundary_obj, state, mains, keys = mixed_cache_world(tmp_path)
 
     located = builder.read_located(state, [RELEASE], boundary_obj.sha)
     cached = {row_id: (code, status) for _, row_id, _, _, code, status in located}
@@ -184,7 +249,7 @@ def test_same_valid_address_in_two_transactions_is_one_location_two_views(tmp_pa
     assert set(tx["village_code"].to_list()) == {A} and set(tx["status"].to_list()) == {"assigned"}
 
 
-def test_cross_release_duplicate_prefers_matched_copy_and_conflicts_drop_even_when_one_is_matched(tmp_path):
+def test_cross_release_duplicate_prefers_matched_copy_and_conflicts_drop_even_when_one_is_matched(tmp_path, monkeypatch):
     boundary_path = boundary(tmp_path / "boundary")
     boundary_obj = load_boundary(boundary_path)
     releases = {
@@ -214,6 +279,8 @@ def test_cross_release_duplicate_prefers_matched_copy_and_conflicts_drop_even_wh
     assert live.select("source_release_id", "source_row_id", "village_code").rows() == [(OTHER, "x1", A)]
     assert offline.select("source_release_id", "source_row_id").rows() == [(OTHER, "x1")]
     assert offline_counts["exact_duplicates"] == 1 and offline_counts["conflicts"] == {"groups": 1, "rows": 2}
+    with explorer(monkeypatch, boundary_obj, mains, state) as browser:
+        assert scope_located(browser, A) == 1 and scope_located(browser, B) == 0
 
 
 def test_backfill_is_local_idempotent_and_keeps_other_boundary_hashes(tmp_path):
@@ -262,14 +329,14 @@ def test_fifth_committed_trade_updates_the_explorer_without_restart(tmp_path, mo
     with closing(sqlite3.connect(state)) as db, db:
         db.execute("DELETE FROM location_villages WHERE location_key = ?", (keys[(RELEASE, "1")],))
     with TestClient(create_app(live_source(boundary_obj, mains, state), boundary_obj), base_url=ORIGIN) as browser:
-        before = browser.get("/api/overview").json()
-        assert before["count"] == 4
+        assert browser.get("/api/overview").json()["count"] == 4
+        cached = browser.get(f"/api/scope?village_code={A}").json()
+        assert cached["located"] == 4 and "overview" not in cached
         assert moa.backfill_villages(state, boundary_path)["written"] == 1
-        cached = browser.get(f"/api/scope?village_code={A}&revision={before['revision']}").json()
-        assert cached["revision"] == before["revision"] and cached["located"] == 4
-        assert "overview" not in cached
+        assert browser.get(f"/api/scope?village_code={A}").json()["revision"] == cached["revision"]
         commit_match(state, village, keys[(RELEASE, "5")], P_V1)
-        after = browser.get(f"/api/scope?village_code={A}&revision={before['revision']}").json()
-        assert after["overview"]["count"] == 5 and after["located"] == 5
+        after = browser.get(f"/api/scope?village_code={A}").json()
+        assert after["revision"] != cached["revision"] and after["located"] == 5
+        assert browser.get("/api/overview").json()["count"] == 5
         annual = {row["year"]: row for row in after["annual"]}
         assert annual[2024] == {"year": 2024, "n": 5, "median": 300000.0, "ping_wan": "99.2"}

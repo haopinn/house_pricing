@@ -34,9 +34,11 @@ uv run --with pytest python -m pytest -q tests/test_p0a_data.py tests/test_parqu
 
 ## P0b 村里資料（與 P0a 切片分開）
 
-`app.p0b` 直接讀取 MOA SQLite 的已提交定位狀態與 LVR Parquet，不讀取快照目錄。NLSC 村里界在啟動時驗證 SHA-256 並準備一次；交易集合依 as_of 日期（台北時間）準備，日期改變時重新準備。每次動作的定位結果決定版本，只有它或日期改變時才重算村里年度表與全臺點。只有 `assigned` 列會帶村里代碼；其他狀態保留在分母。
+`app.p0b` 直接讀取 MOA SQLite 的已提交定位狀態與 LVR Parquet，不讀取快照目錄。NLSC 村里界在啟動時驗證 SHA-256 並準備一次；交易集合依 as_of 日期（台北時間）準備，日期改變時重新準備。全臺讀取（開頁、清除選取）只有定位結果或日期改變時才重算村里年度表與全臺點。村里讀取（選里、問答）只取該村里範圍並每次重算，`revision` 含村里代碼。只有 `assigned` 列會帶村里代碼；其他狀態保留在分母。
 
 離線重建可用 `scripts/p0b_data.py build --output <不存在的目錄>`。指令讀取 MOA 定位狀態與釘選的 LVR release，輸出 `transactions.parquet`、WGS84 簡化村里界與帶 SHA-256 及品質計數的 `manifest.json`。離線輸出保留未定位列與品質計數，與即時服務的規則相同。
 
 **村里快取（`location_villages`）。** MOA 寫入器在門牌（address）定位為 `matched` 的同一個 SQLite 交易中，以已驗證的 NLSC SHA-256 寫入 `location_villages(location_key, boundary_sha256, longitude, latitude, village_code, status)`，status 為 `assigned`／`no_hit`／`multiple`／`unnamed`。P0b 讀取時只採用同一 SHA 且座標完全相同的快取；缺漏、舊 SHA 或座標不符的列才做多邊形判斷，`no_hit`／`multiple`／`unnamed` 的快取不再重算。`source_links(location_key, source_release_id, source_row_id)` 覆蓋索引用於 P0b 的關聯。舊 schema 沒有這兩者時仍可讀取，只是退回全表關聯。
+
+**門牌匹配索引與村里讀取。** `locations_matched_address` 是 `locations(location_key, longitude, latitude, status, method)` 的 partial covering index（只收 `status='matched'` 且 `method='address'`），供 P0b 讀取與村里回填使用；`--prepare`、`--execute` 啟動與 `--backfill-villages` 會建立，缺少時 P0b 退回 `locations_status`。村里讀取以顯示外框外擴 0.001° 挑候選列，再用快取或精確多邊形判定，因此不依賴快取完整。外擴是必要的：顯示多邊形經 20 m 簡化，2026-12-03 量到 23,643 筆唯一落里成交中有 12 筆落在未外擴的外框外。
 - 離線回填（只寫本機，不呼叫 MOA）：`.venv/bin/python -m scripts.geocode_moa_locations --backfill-villages`。它取得寫入器的鎖、建立附加 schema、驗證界線後，分批為目前 SHA 缺漏或座標已變的門牌補上村里；其他 SHA 的列與所有狀態、用量列保持不動，重跑不會改寫已一致的列。界線無效或狀態不存在時直接以去敏訊息退出。

@@ -63,19 +63,32 @@ def _matched_geocodes(state: Path, releases: list[str]) -> list[tuple[str, str, 
         raise BuildError(str(error)) from None
 
 
-def read_located(state: Path, releases: list[str], sha: str) -> list[Located]:
+def read_located(state: Path, releases: list[str], sha: str,
+                 bounds: tuple[float, float, float, float] | None = None) -> list[Located]:
     """One committed read: matched address links with the cached village for this boundary SHA and coordinates.
 
+    `bounds` = (west, south, east, north) in WGS84 limits the read to matched points inside that box.
     The cache columns are NULL unless a location_villages row matches this SHA and the exact coordinates.
-    Index hints are used only when the index exists; older or test schemas fall back to the plain query.
+    Index hints are used only when the index exists: locations_matched_address, else locations_status.
+    Older or test schemas fall back to the plain query, which still applies the bounds.
     """
     if not releases:
         return []
     placeholders = ", ".join("?" for _ in releases)
+    box, box_params = "", []
+    if bounds is not None:
+        west, south, east, north = bounds
+        box = " AND g.longitude BETWEEN ? AND ? AND g.latitude BETWEEN ? AND ?"
+        box_params = [west, east, south, north]
     with read_snapshot(state) as db:
         names = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
         if "source_links_location_key" in names:
-            locations = " INDEXED BY locations_status" if "locations_status" in names else ""
+            if "locations_matched_address" in names:
+                locations = " INDEXED BY locations_matched_address"
+            elif "locations_status" in names:
+                locations = " INDEXED BY locations_status"
+            else:
+                locations = ""
             joins = (f"locations g{locations} CROSS JOIN source_links s INDEXED BY source_links_location_key"
                      " ON g.location_key = s.location_key")
         else:
@@ -89,9 +102,9 @@ def read_located(state: Path, releases: list[str], sha: str) -> list[Located]:
             columns, cache, params = "NULL, NULL", "", []
         rows = db.execute(f"""SELECT s.source_release_id, s.source_row_id, g.longitude, g.latitude, {columns}
             FROM {joins}{cache}
-            WHERE g.status = 'matched' AND g.method = 'address'
+            WHERE g.status = 'matched' AND g.method = 'address'{box}
               AND s.source_release_id IN ({placeholders})
-            ORDER BY s.source_release_id, s.source_row_id""", [*params, *releases]).fetchall()
+            ORDER BY s.source_release_id, s.source_row_id""", [*params, *box_params, *releases]).fetchall()
     located: list[Located] = []
     for release, row_id, lon, lat, code, status in rows:
         try:

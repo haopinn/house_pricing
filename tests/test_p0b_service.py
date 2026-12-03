@@ -19,10 +19,11 @@ from app.p0b import (  # noqa: E402
     INTENT_SCHEMA, PHRASES, IntentResult, annual_label, classify_chat, create_app, live_source, main, ping_wan,
 )
 from scripts.p0b_data import BOUNDARY_VERSION, load_boundary  # noqa: E402
-from test_p0b_data import AS_OF, COLUMNS, P_V1, boundary, row, wgs  # noqa: E402
+from test_p0b_data import AS_OF, COLUMNS, P_V1, P_V2, boundary, row, wgs  # noqa: E402
 
 ORIGIN = {"Origin": "http://127.0.0.1"}
 A = "1000101001"  # 臺北市中正區 仁愛里
+B = "1000102001"  # 臺北市大同區 仁愛里
 PRICES = [100000 * (i + 1) for i in range(5)]  # 100k..500k; the fifth is pending until committed
 
 
@@ -102,7 +103,7 @@ def test_annual_labels_and_ping_conversion():
     assert ping_wan(151.25) == "0.1"  # exactly 0.05 萬/坪
 
 
-def test_live_overview_scope_and_chat_follow_committed_rows(tmp_path, clock):
+def test_village_scope_and_chat_follow_committed_rows(tmp_path, clock):
     boundary_path, main_path, state = live_world(tmp_path)
     boundary = load_boundary(boundary_path)
     fake = FakeClassifier()
@@ -110,43 +111,55 @@ def test_live_overview_scope_and_chat_follow_committed_rows(tmp_path, clock):
                     base_url=ORIGIN["Origin"]) as browser:
         overview = browser.get("/api/overview").json()
         assert overview["count"] == 4 and overview["boundary_version"] == BOUNDARY_VERSION
-        old = overview["revision"]
         assert len(overview["points"]["features"]) == 4
-        scope = browser.get(f"/api/scope?village_code={A}&revision={old}").json()
-        assert scope["revision"] == old and "overview" not in scope
+        scope = browser.get(f"/api/scope?village_code={A}").json()
+        assert "overview" not in scope
         assert scope["located"] == 4 and annual(scope)[2024] == {"year": 2024, "n": 4, "median": None, "ping_wan": None}
-        assert browser.get(f"/api/scope?village_code={A}&revision=0000").status_code == 200  # old revision: no 409
 
-        # An uncommitted pending→matched write is invisible to the live read.
+        # An uncommitted pending→matched write is invisible to both live reads.
         with closing(sqlite3.connect(state)) as writer:
             writer.execute("BEGIN IMMEDIATE")
             writer.execute("UPDATE locations SET status='matched', longitude=?, latitude=? WHERE location_key='k5'", wgs(*P_V1))
+            assert browser.get(f"/api/scope?village_code={A}").json()["revision"] == scope["revision"]
             assert browser.get("/api/overview").json()["count"] == 4
             writer.rollback()
 
         with closing(sqlite3.connect(state)) as db, db:
             db.execute("UPDATE locations SET status='matched', longitude=?, latitude=? WHERE location_key='k5'", wgs(*P_V1))
 
-        updated = browser.get(f"/api/scope?village_code={A}&revision={old}").json()
-        assert updated["revision"] != old and updated["overview"]["revision"] == updated["revision"]
-        assert updated["overview"]["count"] == 5 and len(updated["overview"]["points"]["features"]) == 5
+        updated = browser.get(f"/api/scope?village_code={A}").json()
+        assert updated["revision"] != scope["revision"] and "overview" not in updated
         assert annual(updated)[2024] == {"year": 2024, "n": 5, "median": 300000.0, "ping_wan": "99.2"}
-        same = browser.get(f"/api/scope?village_code={A}&revision={updated['revision']}").json()
-        assert "overview" not in same
+        assert browser.get("/api/overview").json()["count"] == 5
 
-        count = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "question_id": "count",
-                                                               "revision": old}).json()
-        assert count["revision"] == updated["revision"] and count["village_code"] == A
-        assert "已定位成交 5 筆" in count["answer"] and count["overview"]["count"] == 5
-        assert count["scope"]["located"] == 5
-        median = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "question_id": "annual_median",
-                                                                "revision": count["revision"]}).json()
+        count = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "question_id": "count"}).json()
+        assert count["revision"] == updated["revision"] and count["village_code"] == A and "overview" not in count
+        assert "已定位成交 5 筆" in count["answer"] and count["scope"]["located"] == 5
+        median = browser.post("/api/chat", headers=ORIGIN,
+                              json={"village_code": A, "question_id": "annual_median"}).json()
         assert "overview" not in median and "2024 年 300,000 元/m²（n=5）" in median["answer"]
         assert "2023 年 無已定位成交（n=0）" in median["answer"]
+        stale = {"village_code": A, "question_id": "count", "revision": count["revision"]}
+        assert browser.post("/api/chat", headers=ORIGIN, json=stale).status_code == 422  # revision is no longer an input
 
         assert browser.get("/report.html").status_code == 404
         assert "download" not in browser.get("/").text
         assert fake.calls == ["count", "annual_median"]
+
+
+def test_another_village_commit_keeps_this_village_revision(tmp_path, clock):
+    boundary_path, main_path, state = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
+    with TestClient(create_app(live_source(boundary, [main_path], state), boundary), base_url=ORIGIN["Origin"]) as browser:
+        before = browser.get(f"/api/scope?village_code={A}").json()
+        empty = browser.get(f"/api/scope?village_code={B}").json()
+        assert empty["located"] == 0 and [row["n"] for row in empty["annual"]] == [0] * 5
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("UPDATE locations SET status='matched', longitude=?, latitude=? WHERE location_key='k5'", wgs(*P_V2))
+        after = browser.get(f"/api/scope?village_code={A}").json()
+        assert after["revision"] == before["revision"] and after["located"] == 4
+        assert browser.get(f"/api/scope?village_code={B}").json()["located"] == 1
+        assert browser.get("/api/overview").json()["count"] == 5
 
 
 def test_bbox_is_static_and_limited(tmp_path, clock):
@@ -187,9 +200,10 @@ def test_missing_state_fails_closed_without_paths(tmp_path, clock):
     boundary = load_boundary(boundary_path)
     missing = tmp_path / "private" / "absent.sqlite3"
     with TestClient(create_app(live_source(boundary, [main_path], missing), boundary), base_url=ORIGIN["Origin"]) as browser:
-        response = browser.get("/api/overview")
-        assert response.status_code == 503
-        assert str(missing) not in response.text and str(tmp_path) not in response.text
+        for url in ("/api/overview", f"/api/scope?village_code={A}"):
+            response = browser.get(url)
+            assert response.status_code == 503
+            assert str(missing) not in response.text and str(tmp_path) not in response.text
 
 
 def test_chat_sends_only_fixed_phrases_to_pi(tmp_path, clock, monkeypatch):
