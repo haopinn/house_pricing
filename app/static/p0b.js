@@ -1,0 +1,332 @@
+const EMPTY = { type: 'FeatureCollection', features: [] };
+const POLYGON_MIN_ZOOM = 11;
+const TAIWAN = [[119.2, 21.8], [122.1, 25.4]];
+const mapNode = document.querySelector('#map');
+const statusNode = document.querySelector('#map-status');
+const layerControls = document.querySelector('#map-layers');
+const panel = document.querySelector('#village');
+const titleNode = document.querySelector('#village-title');
+const annualBody = document.querySelector('#annual-body');
+const answer = document.querySelector('#answer');
+const reportLink = document.querySelector('#report-link');
+const clearButton = document.querySelector('#clear-selection');
+const villagePicker = document.querySelector('#village-picker');
+const questionButtons = Array.from(document.querySelectorAll('button[data-question]'));
+const compact = window.matchMedia('(max-width: 48rem)').matches;
+const taiwanView = {
+  padding: compact
+    ? { top: 178, right: 32, bottom: 72, left: 32 }
+    : { top: 64, right: 24, bottom: 40, left: 282 },
+  maxZoom: 9,
+};
+
+let snapshot = '';
+let map = null;
+let version = 0;
+let current = null;
+let villageRequest = null;
+let scopeRequest = null;
+let chatRequest = null;
+
+function mapUnavailable(message) {
+  statusNode.textContent = message;
+  mapNode.hidden = true;
+  layerControls.hidden = true;
+  villagePicker.hidden = true;
+}
+
+function medianText(value) {
+  return value.toLocaleString('zh-Hant-TW', { maximumFractionDigits: 20 });
+}
+
+function annualText(row) {
+  if (row.n === 0) return '無已定位成交';
+  return row.ping_wan ?? '樣本不足';
+}
+
+function renderAnnual(rows) {
+  annualBody.replaceChildren(...rows.map((row) => {
+    const tr = document.createElement('tr');
+    const year = document.createElement('th');
+    year.scope = 'row';
+    year.textContent = String(row.year);
+    const n = document.createElement('td');
+    n.textContent = String(row.n);
+    const median = document.createElement('td');
+    median.textContent = annualText(row);
+    tr.append(year, n, median);
+    return tr;
+  }));
+}
+
+function highlight(code) {
+  if (!map) return;
+  const filter = ['==', ['get', 'village_code'], code ?? ''];
+  map.setFilter('village-selected', filter);
+  map.setFilter('village-selected-line', filter);
+}
+
+function clearSelection() {
+  const wasSelecting = current || scopeRequest;
+  version += 1;
+  scopeRequest?.abort();
+  chatRequest?.abort();
+  scopeRequest = null;
+  chatRequest = null;
+  current = null;
+  panel.hidden = true;
+  reportLink.hidden = true;
+  titleNode.textContent = '';
+  annualBody.replaceChildren();
+  answer.textContent = '';
+  questionButtons.forEach((button) => button.removeAttribute('aria-disabled'));
+  highlight(null);
+  villagePicker.value = '';
+  statusNode.textContent = `${medianText(overview.features.length)} 筆已定位成交`;
+  if (wasSelecting) map?.fitBounds(TAIWAN, taiwanView);
+}
+
+async function selectVillage(code) {
+  version += 1;
+  const token = version;
+  scopeRequest?.abort();
+  chatRequest?.abort();
+  chatRequest = null;
+  const controller = new AbortController();
+  scopeRequest = controller;
+  current = null;
+  panel.hidden = false;
+  titleNode.textContent = '載入中…';
+  statusNode.textContent = '正在載入村里成交…';
+  annualBody.replaceChildren();
+  answer.textContent = '';
+  questionButtons.forEach((button) => { button.disabled = true; });
+  reportLink.hidden = true;
+  villagePicker.value = code;
+  highlight(code);
+  try {
+    const params = new URLSearchParams({ village_code: code, snapshot });
+    const response = await fetch(`/api/scope?${params}`, { cache: 'no-store', signal: controller.signal });
+    const data = await response.json();
+    if (token !== version) return;
+    if (!response.ok) {
+      titleNode.textContent = typeof data.detail === 'string' ? data.detail : '無法載入村里。';
+      return;
+    }
+    current = { code };
+    titleNode.textContent = `${data.village.county}${data.village.town}${data.village.name}`;
+    statusNode.textContent = `本里 ${medianText(data.located)} 筆已定位成交`;
+    renderAnnual(data.annual);
+    questionButtons.forEach((button) => { button.disabled = false; });
+    const link = new URLSearchParams({ village_code: data.village.code, snapshot: data.snapshot });
+    reportLink.href = `/report.html?${link}`;
+    reportLink.hidden = false;
+  } catch (error) {
+    if (error.name !== 'AbortError' && token === version) titleNode.textContent = '無法載入村里。';
+  } finally {
+    if (scopeRequest === controller) scopeRequest = null;
+  }
+}
+
+async function ask(questionId) {
+  if (!current || chatRequest) return;
+  const token = version;
+  const code = current.code;
+  const controller = new AbortController();
+  chatRequest = controller;
+  answer.textContent = '正在查詢…';
+  questionButtons.forEach((button) => button.setAttribute('aria-disabled', 'true'));
+  try {
+    const response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ village_code: code, snapshot, question_id: questionId }),
+      signal: controller.signal,
+    });
+    const result = await response.json();
+    if (token !== version) return;
+    answer.textContent = response.ok ? result.answer :
+      (typeof result.detail === 'string' ? result.detail : '無法取得答案。');
+  } catch (error) {
+    if (error.name !== 'AbortError' && token === version) answer.textContent = '無法連線到問答服務。';
+  } finally {
+    if (chatRequest === controller) chatRequest = null;
+    if (!chatRequest) questionButtons.forEach((button) => button.removeAttribute('aria-disabled'));
+  }
+}
+
+function showVillages(data) {
+  map.getSource('villages').setData(data);
+  const choices = data.features.map(({ properties: { county, town, name, village_code: code } }) =>
+    new Option(`${county}${town}${name}`, code));
+  choices.sort((a, b) => a.text.localeCompare(b.text, 'zh-Hant-TW'));
+  villagePicker.replaceChildren(new Option('選擇村里', ''), ...choices);
+  villagePicker.value = current?.code ?? '';
+  villagePicker.hidden = choices.length === 0;
+}
+
+async function refreshVillages() {
+  if (!map) return;
+  villageRequest?.abort();
+  villageRequest = null;
+  if (map.getZoom() < POLYGON_MIN_ZOOM) {
+    showVillages(EMPTY);
+    return;
+  }
+  const bounds = map.getBounds();
+  const params = new URLSearchParams({
+    west: bounds.getWest(), south: bounds.getSouth(), east: bounds.getEast(), north: bounds.getNorth(),
+  });
+  const controller = new AbortController();
+  villageRequest = controller;
+  try {
+    const response = await fetch(`/api/villages?${params}`, { cache: 'no-store', signal: controller.signal });
+    const data = response.ok ? await response.json() : EMPTY;
+    if (villageRequest === controller) showVillages(data);
+  } catch (error) {
+    if (error.name !== 'AbortError' && villageRequest === controller) showVillages(EMPTY);
+  } finally {
+    if (villageRequest === controller) villageRequest = null;
+  }
+}
+
+function buildMap(points) {
+  try {
+    map = new maplibregl.Map({
+      container: mapNode,
+      attributionControl: { compact: false },
+      bounds: TAIWAN,
+      fitBoundsOptions: taiwanView,
+      fadeDuration: 0,
+      style: {
+        version: 8,
+        sources: {
+          basemap: {
+            type: 'raster',
+            tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+            tileSize: 256,
+            maxzoom: 19,
+            attribution: '© <a href="https://www.openstreetmap.org/copyright" rel="noreferrer">OpenStreetMap</a> contributors',
+          },
+          villages: { type: 'geojson', data: EMPTY },
+          transactions: { type: 'geojson', data: points, cluster: true, clusterRadius: 44, clusterMaxZoom: 17 },
+        },
+        layers: [
+          { id: 'canvas', type: 'background', paint: { 'background-color': '#e7efe9' } },
+          { id: 'basemap', source: 'basemap', type: 'raster' },
+          { id: 'village-fill', source: 'villages', type: 'fill', paint: {
+            'fill-color': '#285d4f', 'fill-opacity': 0.08,
+          } },
+          { id: 'village-line', source: 'villages', type: 'line', paint: {
+            'line-color': '#285d4f', 'line-width': 1,
+          } },
+          { id: 'village-selected', source: 'villages', type: 'fill', filter: ['==', ['get', 'village_code'], ''], paint: {
+            'fill-color': '#b8571f', 'fill-opacity': 0.3,
+          } },
+          { id: 'village-selected-line', source: 'villages', type: 'line', filter: ['==', ['get', 'village_code'], ''], paint: {
+            'line-color': '#b8571f', 'line-width': 2.5,
+          } },
+          { id: 'transactions', source: 'transactions', type: 'circle', filter: ['!', ['has', 'point_count']], paint: {
+            'circle-radius': 4,
+            'circle-color': '#8b4326',
+            'circle-opacity': 0.9,
+            'circle-stroke-color': '#fff',
+            'circle-stroke-width': 0.65,
+          } },
+          { id: 'clusters', source: 'transactions', type: 'circle', filter: ['has', 'point_count'], paint: {
+            'circle-color': ['step', ['get', 'point_count'], '#147967', 12, '#145c58', 35, '#173d4a'],
+            'circle-radius': ['step', ['get', 'point_count'], 14, 12, 19, 35, 25, 100, 30],
+            'circle-stroke-color': '#fff',
+            'circle-stroke-width': 2,
+          } },
+          { id: 'cluster-count', source: 'transactions', type: 'symbol', filter: ['has', 'point_count'], layout: {
+            'text-field': ['to-string', ['get', 'point_count']],
+            'text-font': ['Arial Bold'],
+            'text-size': 13,
+            'text-allow-overlap': true,
+            'text-ignore-placement': true,
+          }, paint: { 'text-color': '#fff' } },
+        ],
+      },
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), compact ? 'top-right' : 'bottom-left');
+    map.once('load', () => {
+      const points = layerControls.querySelector('[value="transactions"]');
+      const density = layerControls.querySelector('[value="density"]');
+      const source = map.getSource('transactions');
+      const showPoints = () => map.setLayoutProperty('transactions', 'visibility', points.checked ? 'visible' : 'none');
+      const groupPoints = () => source.setClusterOptions({ cluster: density.checked });
+      showPoints();
+      if (!density.checked) groupPoints();
+      points.addEventListener('change', showPoints);
+      density.addEventListener('change', groupPoints);
+      map.on('click', 'clusters', async (event) => {
+        const cluster = event.features?.[0];
+        if (!cluster) return;
+        try {
+          const zoom = await source.getClusterExpansionZoom(cluster.properties.cluster_id);
+          map.easeTo({ center: cluster.geometry.coordinates, zoom });
+        } catch {
+          // A zoom or layer change can discard a cluster during lookup.
+        }
+      });
+      map.on('click', 'village-fill', (event) => {
+        if (map.queryRenderedFeatures(event.point, { layers: ['clusters'] }).length) return;
+        const code = event.features?.[0]?.properties?.village_code;
+        if (typeof code === 'string') selectVillage(code);
+      });
+      for (const layer of ['clusters', 'village-fill']) {
+        map.on('mouseenter', layer, () => { map.getCanvas().style.cursor = 'pointer'; });
+        map.on('mouseleave', layer, () => { map.getCanvas().style.cursor = ''; });
+      }
+      map.on('moveend', refreshVillages);
+      villagePicker.addEventListener('change', () => {
+        if (villagePicker.value) selectVillage(villagePicker.value);
+        else clearSelection();
+      });
+      refreshVillages();
+      layerControls.hidden = false;
+      mapNode.dataset.ready = 'true';
+    });
+    map.on('error', (event) => {
+      if (event.sourceId === 'basemap') {
+        statusNode.textContent = 'OpenStreetMap 底圖無法載入。';
+      } else {
+        mapUnavailable('無法載入地圖。');
+      }
+    });
+  } catch {
+    mapUnavailable('此瀏覽器無法顯示地圖。');
+  }
+}
+
+let overview = EMPTY;
+
+async function start() {
+  let data;
+  try {
+    const response = await fetch('/api/overview', { cache: 'no-store' });
+    if (!response.ok) throw new Error('overview unavailable');
+    data = await response.json();
+  } catch {
+    mapUnavailable('無法載入成交點。');
+    return;
+  }
+  snapshot = data.snapshot;
+  overview = data.points;
+  if (!data.count) {
+    mapUnavailable('沒有已定位的成交點。');
+    return;
+  }
+  statusNode.textContent = `${data.count} 筆已定位成交`;
+  buildMap(overview);
+}
+
+clearButton.addEventListener('click', clearSelection);
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && current) clearSelection();
+});
+for (const button of questionButtons) {
+  button.addEventListener('click', () => ask(button.dataset.question));
+}
+start();

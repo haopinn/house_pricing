@@ -1,0 +1,27 @@
+#hint { font-weight: 700; }
+#village-picker { margin-block-start: .4rem; max-inline-size: 100%; font: inherit; }
+#village {
+  position: absolute;
+  z-index: 1;
+  inset-block-start: .75rem;
+  inset-inline-end: .75rem;
+  inline-size: clamp(17rem, 30vw, 21rem);
+  max-block-size: calc(100% - 2.5rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+#village[hidden] { display: none; }
+.village-head { display: flex; align-items: start; justify-content: space-between; gap: .5rem; }
+.village-head h2 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
+#clear-selection { flex: none; padding: .3rem .55rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .8rem; cursor: pointer; }
+#report-link[hidden] { display: none; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #b8571f; outline-offset: 2px; }
+
+@media (max-width: 48rem) {
+  #village {
+    inset-block: auto 1.75rem;
+    inset-inline: .75rem;
+    inline-size: auto;
+    max-block-size: 46%;
+  }
+}

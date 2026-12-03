@@ -1,0 +1,401 @@
+{
+  "data": {
+    "releases": [
+      "sha256-bfce4e0256476e41bdc7245a8b574a0a9aca4f95c6d6d6e0f667a52a678c555e"
+    ],
+    "input_sha256": "e743087a5a4e30d6708341f63a99b2719949c53f7fc7844f01c26a8453bfc9d5",
+    "rows": 1456,
+    "unique_coordinates": 1144,
+    "located_of_total": {
+      "新北市": [
+        964,
+        1227
+      ],
+      "臺北市": [
+        492,
+        496
+      ]
+    }
+  },
+  "environment": {
+    "python": "3.12.3",
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.9.1",
+    "shapely": "2.2.0",
+    "duckdb": "2.0.1",
+    "pyproj": "3.8.0",
+    "polars": "2.1.0"
+  },
+  "results": {
+    "random_rows": {
+      "models": {
+        "ridge": {
+          "mae": 130355.46333446301,
+          "median_ae": 103917.5710454335,
+          "bias": 17.27569338251903
+        },
+        "ridge+pointOK": {
+          "mae": 68066.51990325408,
+          "median_ae": 41328.7983727924,
+          "bias": 2730.234560125196
+        },
+        "ridge+knn10": {
+          "mae": 76852.09231208653,
+          "median_ae": 49841.15802738808,
+          "bias": 2237.0255430174348
+        },
+        "ridge+districtOK": {
+          "mae": 117470.99944861601,
+          "median_ae": 89143.38437812879,
+          "bias": -26764.747180297323
+        },
+        "ridgeD": {
+          "mae": 90608.80868821335,
+          "median_ae": 63431.14003770628,
+          "bias": 129.70587662743543
+        },
+        "ridgeD+pointOK": {
+          "mae": 64978.51196197991,
+          "median_ae": 38071.52024142002,
+          "bias": 2815.1794884903484
+        },
+        "ET_district": {
+          "mae": 86218.54330312954,
+          "median_ae": 54462.32853617504,
+          "bias": 1408.339846318307
+        },
+        "ET_district+xy": {
+          "mae": 68315.71216257769,
+          "median_ae": 41827.287687675016,
+          "bias": 1265.2916338500631
+        },
+        "ET_district+xy+pointOK": {
+          "mae": 74144.69094355042,
+          "median_ae": 45439.06207261409,
+          "bias": 1198.6003092847911
+        }
+      },
+      "differences": {
+        "ridge+pointOK - ridge+districtOK": {
+          "mae_diff": -49404.47954536192,
+          "ci95": [
+            -63298.8257993399,
+            -36448.910317614085
+          ]
+        },
+        "ridgeD+pointOK - ET_district+xy": {
+          "mae_diff": -3337.20020059779,
+          "ci95": [
+            -6465.14064340637,
+            -334.01284354586704
+          ]
+        },
+        "ET_district+xy+pointOK - ET_district+xy": {
+          "mae_diff": 5828.978780972709,
+          "ci95": [
+            3560.714117677065,
+            8128.594067898417
+          ]
+        }
+      },
+      "variograms": {
+        "ridge": {
+          "nugget_share_median": 0.0020565933571808958,
+          "range_km_median": 0.6929455090365213,
+          "range_km_min": 0.6116176175792546,
+          "range_km_max": 0.7596429908937693
+        },
+        "ridgeD": {
+          "nugget_share_median": 0.11068318806810962,
+          "range_km_median": 0.2708874411190639,
+          "range_km_min": 0.23637835675213795,
+          "range_km_max": 0.3007973612067254
+        },
+        "district": {
+          "nugget_share_median": 0.27811136682950155,
+          "range_km_median": 159.99999999999997,
+          "range_km_min": 61.620335177693754,
+          "range_km_max": 159.99999999999997
+        }
+      }
+    },
+    "unseen_coordinate": {
+      "models": {
+        "ridge": {
+          "mae": 130827.65050747614,
+          "median_ae": 103849.89489620284,
+          "bias": 70.53210919903817
+        },
+        "ridge+pointOK": {
+          "mae": 79735.66033334735,
+          "median_ae": 50946.01378635377,
+          "bias": -128.83835806495097
+        },
+        "ridge+knn10": {
+          "mae": 82304.90990508192,
+          "median_ae": 53918.060282140796,
+          "bias": 2826.9102362458734
+        },
+        "ridge+districtOK": {
+          "mae": 118238.13654664248,
+          "median_ae": 90767.83078627699,
+          "bias": -26746.15863168845
+        },
+        "ridgeD": {
+          "mae": 91720.36573408601,
+          "median_ae": 64038.96937844779,
+          "bias": 638.2439296027612
+        },
+        "ridgeD+pointOK": {
+          "mae": 76669.40805578449,
+          "median_ae": 47850.7746882185,
+          "bias": 2169.335721174869
+        },
+        "ET_district": {
+          "mae": 93849.58501748237,
+          "median_ae": 61319.005965000004,
+          "bias": 1587.4974900152527
+        },
+        "ET_district+xy": {
+          "mae": 76633.52000109533,
+          "median_ae": 45752.76687931248,
+          "bias": -340.8846447310305
+        },
+        "ET_district+xy+pointOK": {
+          "mae": 80690.26407409244,
+          "median_ae": 50393.00927174113,
+          "bias": -946.8911188332129
+        }
+      },
+      "differences": {
+        "ridge+pointOK - ridge+districtOK": {
+          "mae_diff": -38502.47621329509,
+          "ci95": [
+            -49262.68529216089,
+            -28452.22143057432
+          ]
+        },
+        "ridgeD+pointOK - ET_district+xy": {
+          "mae_diff": 35.88805468917257,
+          "ci95": [
+            -3447.9268617881016,
+            3619.788127033785
+          ]
+        },
+        "ET_district+xy+pointOK - ET_district+xy": {
+          "mae_diff": 4056.7440729971227,
+          "ci95": [
+            2322.5047732866014,
+            5965.259154415651
+          ]
+        }
+      },
+      "variograms": {
+        "ridge": {
+          "nugget_share_median": 0.0020933096199813326,
+          "range_km_median": 0.6823730113354525,
+          "range_km_min": 0.6163220291233884,
+          "range_km_max": 0.7679780834114174
+        },
+        "ridgeD": {
+          "nugget_share_median": 0.11500180637044065,
+          "range_km_median": 0.26916254162348596,
+          "range_km_min": 0.23377452531767648,
+          "range_km_max": 0.3269893865835926
+        },
+        "district": {
+          "nugget_share_median": 0.29516589846272295,
+          "range_km_median": 159.9999999999999,
+          "range_km_min": 53.676264828826035,
+          "range_km_max": 159.99999999999997
+        }
+      }
+    },
+    "unseen_500m_block": {
+      "models": {
+        "ridge": {
+          "mae": 133069.24704808582,
+          "median_ae": 105541.29095662507,
+          "bias": -1573.3753045129204
+        },
+        "ridge+pointOK": {
+          "mae": 86430.73780194558,
+          "median_ae": 55537.38338036637,
+          "bias": -3863.406411341979
+        },
+        "ridge+knn10": {
+          "mae": 89410.31031237908,
+          "median_ae": 59936.90828940436,
+          "bias": 3718.6931400698118
+        },
+        "ridge+districtOK": {
+          "mae": 119885.97139131167,
+          "median_ae": 91243.80557361047,
+          "bias": -27931.84592333789
+        },
+        "ridgeD": {
+          "mae": 94357.96412817657,
+          "median_ae": 67019.5160272794,
+          "bias": 1201.5001855848905
+        },
+        "ridgeD+pointOK": {
+          "mae": 84006.1695968649,
+          "median_ae": 57003.40832636399,
+          "bias": -55.658097717617196
+        },
+        "ET_district": {
+          "mae": 106205.70556279088,
+          "median_ae": 75744.42691165002,
+          "bias": 4113.525302609161
+        },
+        "ET_district+xy": {
+          "mae": 85792.25861628498,
+          "median_ae": 55442.791309325024,
+          "bias": 382.64235149214113
+        },
+        "ET_district+xy+pointOK": {
+          "mae": 86737.99611991622,
+          "median_ae": 56420.58601505814,
+          "bias": -2614.8013657216884
+        }
+      },
+      "differences": {
+        "ridge+pointOK - ridge+districtOK": {
+          "mae_diff": -33455.233589366086,
+          "ci95": [
+            -44065.520092556384,
+            -23841.087599424947
+          ]
+        },
+        "ridgeD+pointOK - ET_district+xy": {
+          "mae_diff": -1786.0890194200613,
+          "ci95": [
+            -6050.401857687549,
+            2441.2026564224434
+          ]
+        },
+        "ET_district+xy+pointOK - ET_district+xy": {
+          "mae_diff": 945.737503631247,
+          "ci95": [
+            -817.5969597383306,
+            2784.620853944112
+          ]
+        }
+      },
+      "variograms": {
+        "ridge": {
+          "nugget_share_median": 0.002110108074021442,
+          "range_km_median": 0.6774094417419466,
+          "range_km_min": 0.6111033938042048,
+          "range_km_max": 0.7841201152808688
+        },
+        "ridgeD": {
+          "nugget_share_median": 0.11416427353558047,
+          "range_km_median": 0.2732277291822633,
+          "range_km_min": 0.2132277587223675,
+          "range_km_max": 0.3893971338247442
+        },
+        "district": {
+          "nugget_share_median": 0.2936909300230243,
+          "range_km_median": 159.99999999999838,
+          "range_km_min": 23.03691603377255,
+          "range_km_max": 159.99999999999997
+        }
+      }
+    },
+    "unseen_2km_block": {
+      "models": {
+        "ridge": {
+          "mae": 136556.63461065193,
+          "median_ae": 108991.61512102545,
+          "bias": -2732.350274887378
+        },
+        "ridge+pointOK": {
+          "mae": 91937.73405007295,
+          "median_ae": 62371.14483682132,
+          "bias": -6938.318950396134
+        },
+        "ridge+knn10": {
+          "mae": 95915.37261447497,
+          "median_ae": 67396.1790247608,
+          "bias": 5285.563211386404
+        },
+        "ridge+districtOK": {
+          "mae": 121855.86589471788,
+          "median_ae": 92645.90134986074,
+          "bias": -28256.311787999464
+        },
+        "ridgeD": {
+          "mae": 99701.97179550986,
+          "median_ae": 72670.5115541197,
+          "bias": -1890.421951535949
+        },
+        "ridgeD+pointOK": {
+          "mae": 89417.949062605,
+          "median_ae": 61808.63717973593,
+          "bias": 834.7128620667738
+        },
+        "ET_district": {
+          "mae": 114203.49818207568,
+          "median_ae": 83695.12082837505,
+          "bias": 2076.7257669849905
+        },
+        "ET_district+xy": {
+          "mae": 94343.10577390749,
+          "median_ae": 63771.91496392497,
+          "bias": -9282.790953396854
+        },
+        "ET_district+xy+pointOK": {
+          "mae": 93025.58857338777,
+          "median_ae": 61523.1795019483,
+          "bias": -13274.82026511647
+        }
+      },
+      "differences": {
+        "ridge+pointOK - ridge+districtOK": {
+          "mae_diff": -29918.131844644955,
+          "ci95": [
+            -41078.881068399045,
+            -19587.595853311857
+          ]
+        },
+        "ridgeD+pointOK - ET_district+xy": {
+          "mae_diff": -4925.156711302511,
+          "ci95": [
+            -10206.231208101997,
+            1136.531154481215
+          ]
+        },
+        "ET_district+xy+pointOK - ET_district+xy": {
+          "mae_diff": -1317.5172005197228,
+          "ci95": [
+            -3364.770494424792,
+            367.1475004208711
+          ]
+        }
+      },
+      "variograms": {
+        "ridge": {
+          "nugget_share_median": 0.0038556767007495215,
+          "range_km_median": 0.6846533604228433,
+          "range_km_min": 0.5262990314981917,
+          "range_km_max": 1.1044954711416923
+        },
+        "ridgeD": {
+          "nugget_share_median": 0.11146349048022425,
+          "range_km_median": 0.26237932199684344,
+          "range_km_min": 0.20315038878087538,
+          "range_km_max": 0.5030248504067408
+        },
+        "district": {
+          "nugget_share_median": 0.28455644020186743,
+          "range_km_median": 159.99999999999997,
+          "range_km_min": 23.18499164949651,
+          "range_km_max": 159.99999999999997
+        }
+      }
+    }
+  }
+}

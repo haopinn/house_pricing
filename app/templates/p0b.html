@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>村里成交探索｜臺灣</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/maplibre/maplibre-gl.css">
+  <link rel="stylesheet" href="/static/p0a.css">
+  <link rel="stylesheet" href="/static/p0b.css">
+  <script src="/static/maplibre/maplibre-gl.js" defer></script>
+  <script src="/static/p0b.js" defer></script>
+</head>
+<body>
+<main>
+  <div id="map" role="region" aria-label="臺灣成交地圖" aria-describedby="map-status"></div>
+  <div class="map-tools">
+    <header class="card">
+      <h1>村里成交探索</h1>
+      <p id="map-status" role="status">正在載入成交點…</p>
+      <p id="hint">放大後點選村里</p>
+      <select id="village-picker" aria-label="選擇村里" hidden></select>
+    </header>
+    <fieldset id="map-layers" class="card" hidden>
+      <legend>圖層</legend>
+      <label><input type="checkbox" value="transactions" checked><span class="point-key" aria-hidden="true"></span>成交點</label>
+      <label><input type="checkbox" value="density" aria-describedby="density-key" checked><span class="cluster-key" aria-hidden="true"></span>成交密度</label>
+      <p id="density-key">圓圈數字是成交筆數。點擊可放大。</p>
+    </fieldset>
+  </div>
+  <section id="village" class="card" aria-labelledby="village-title" hidden>
+    <div class="village-head">
+      <h2 id="village-title"></h2>
+      <button type="button" id="clear-selection">清除選取</button>
+    </div>
+    <table>
+      <caption>已定位成交的年度成交摘要</caption>
+      <thead><tr><th scope="col">年度</th><th scope="col">n</th><th scope="col">中位數（萬元/坪）</th></tr></thead>
+      <tbody id="annual-body"></tbody>
+    </table>
+    <section class="question-panel">
+      <h2>問這個村里</h2>
+      <div id="questions">
+      {% for id, question in questions.items() %}
+        <button type="button" data-question="{{ id }}">{{ question }}</button>
+      {% endfor %}
+      </div>
+      <p id="answer" role="status"></p>
+    </section>
+    <a id="report-link" class="download" href="/report.html" download hidden>下載 HTML 報表</a>
+  </section>
+</main>
+</body>
+</html>
