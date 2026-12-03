@@ -261,7 +261,7 @@ class WorkerTests(unittest.TestCase):
 
         with moa.open_writer(self.path) as db, self.assertLogs(moa.LOGGER, level="WARNING"):
             # Stop at the long parcel-cooldown wait; the address row must run during it.
-            self.assertFalse(self.run_queue(db, lookup, wait=lambda delay: delay >= 100 or self.clock.wait(delay)))
+            self.assertFalse(self.run_queue(db, lookup, wait=lambda delay: delay > 3 or self.clock.wait(delay)))
             self.assertEqual(db.execute("SELECT resume_at FROM kind_gate WHERE method='parcel'").fetchone()[0],
                              start + 3 + moa.COOLDOWN)
         with moa.open_writer(self.path) as db:
@@ -284,14 +284,14 @@ class WorkerTests(unittest.TestCase):
             return ("parcel_center", 121.5, 25.0) if kind == "parcel" else ("matched", 121.5, 25.0)
 
         with moa.open_writer(self.path) as db:
-            self.assertFalse(self.run_queue(db, lookup, wait=lambda delay: delay >= 100 or self.clock.wait(delay)))
+            self.assertFalse(self.run_queue(db, lookup, wait=lambda delay: delay > 3 or self.clock.wait(delay)))
             self.assertEqual(db.execute("SELECT status, retries FROM locations WHERE method='address' ORDER BY rowid").fetchall(),
                              [("pending", 1), ("matched", 0)])
         with moa.open_writer(self.path) as db:
             self.assertTrue(self.run_queue(db, lookup))
             self.assertEqual(db.execute("SELECT status FROM locations ORDER BY rowid").fetchall(),
                              [("matched",), ("matched",), ("parcel_center",)])
-        self.assertEqual(calls, [("address", start), ("address", start + 3), ("parcel", start + 6), ("address", start + 300)])
+        self.assertEqual(calls, [("address", start), ("address", start + 3), ("parcel", start + 6), ("address", start + 30)])
 
     def test_failed_address_row_becomes_unknown_after_max_retries(self):
         self.prepare([ADDRESS])
@@ -305,7 +305,7 @@ class WorkerTests(unittest.TestCase):
         with moa.open_writer(self.path) as db:
             self.assertTrue(self.run_queue(db, lookup))
             self.assertEqual(db.execute("SELECT status, retries FROM locations").fetchall(), [("unknown", 3)])
-        self.assertEqual(calls, [start, start + 300, start + 600])
+        self.assertEqual(calls, [start, start + 30, start + 60])
 
     def test_live_kinds_leave_parcel_rows_pending(self):
         self.prepare([PARCEL, ADDRESS])
@@ -395,7 +395,7 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(self.run_queue(db, lookup))
             self.assertEqual(db.execute("SELECT status FROM locations ORDER BY rowid").fetchall(),
                              [("unknown",), ("matched",)])
-        self.assertEqual(calls, [(ADDRESS, start), (ADDRESS, start + 350), (ADDRESS + "二樓", start + 650)])
+        self.assertEqual(calls, [(ADDRESS, start), (ADDRESS, start + 350), (ADDRESS + "二樓", start + 380)])
 
     def test_interrupted_reservation_is_not_replayed_and_remains_charged(self):
         self.prepare([PARCEL, ADDRESS])
