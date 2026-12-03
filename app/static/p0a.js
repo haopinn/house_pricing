@@ -1,33 +1,59 @@
-const features = JSON.parse(document.querySelector('#points').textContent);
 const mapNode = document.querySelector('#map');
 const mapStatus = document.querySelector('#map-status');
 const layerControls = document.querySelector('#map-layers');
 const insights = document.querySelector('#insights');
+const coverageNode = document.querySelector('#coverage');
+const quartersBody = document.querySelector('#quarters');
+const answer = document.querySelector('#answer');
+const buttons = Array.from(document.querySelectorAll('button[data-question]'));
 const compact = window.matchMedia('(max-width: 48rem)').matches;
+const TAIPEI_CENTER = [121.5235, 25.0633];
 insights.open = !compact;
 
+let revision = document.body.dataset.revision;
+let latestPoints = JSON.parse(document.querySelector('#points').textContent);
+let map = null;
+let busy = false;
+let askVersion = 0;
+
 function mapUnavailable(message) {
-  mapStatus.textContent = message + ' 季度表和報表仍可使用。';
+  mapStatus.textContent = message + ' 摘要與問答仍可使用。';
   mapNode.hidden = true;
   layerControls.hidden = true;
 }
 
-if (!features.features.length) {
-  mapUnavailable('沒有已匹配的門牌點。');
-} else {
+function setPoints(points) {
+  latestPoints = points;
+  map?.getSource('transactions')?.setData(points);
+}
+
+// One result updates the map source and the panel together, before its answer is shown.
+function applyUpdate(update) {
+  setPoints(update.points);
+  mapStatus.textContent = `${update.points.features.length} 筆已定位成交`;
+  coverageNode.textContent = update.panel.coverage;
+  quartersBody.replaceChildren(...update.panel.quarters.map((row) => {
+    const tr = document.createElement('tr');
+    const quarter = document.createElement('th');
+    quarter.scope = 'row';
+    quarter.textContent = `Q${row.quarter}`;
+    const n = document.createElement('td');
+    n.textContent = String(row.n);
+    const median = document.createElement('td');
+    median.textContent = row.median;
+    tr.append(quarter, n, median);
+    return tr;
+  }));
+}
+
+function buildMap() {
   try {
-    const bounds = new maplibregl.LngLatBounds();
-    for (const point of features.features) bounds.extend(point.geometry.coordinates);
-    const map = new maplibregl.Map({
+    const hasPoints = latestPoints.features.length > 0;
+    const bounds = hasPoints ? new maplibregl.LngLatBounds() : null;
+    if (bounds) for (const point of latestPoints.features) bounds.extend(point.geometry.coordinates);
+    const options = {
       container: mapNode,
       attributionControl: { compact: false },
-      bounds,
-      fitBoundsOptions: {
-        padding: compact
-          ? { top: 178, right: 32, bottom: 72, left: 32 }
-          : { top: 64, right: insights.offsetWidth + 24, bottom: 40, left: 282 },
-        maxZoom: 15,
-      },
       fadeDuration: 0,
       style: {
         version: 8,
@@ -39,7 +65,7 @@ if (!features.features.length) {
             maxzoom: 19,
             attribution: '© <a href="https://www.openstreetmap.org/copyright" rel="noreferrer">OpenStreetMap</a> contributors',
           },
-          transactions: { type: 'geojson', data: features, cluster: true, clusterRadius: 44, clusterMaxZoom: 17 },
+          transactions: { type: 'geojson', data: latestPoints, cluster: true, clusterRadius: 44, clusterMaxZoom: 17 },
         },
         layers: [
           { id: 'canvas', type: 'background', paint: { 'background-color': '#e7efe9' } },
@@ -66,13 +92,27 @@ if (!features.features.length) {
           }, paint: { 'text-color': '#fff' } },
         ],
       },
-    });
+    };
+    if (bounds) {
+      options.bounds = bounds;
+      options.fitBoundsOptions = {
+        padding: compact
+          ? { top: 178, right: 32, bottom: 72, left: 32 }
+          : { top: 64, right: insights.offsetWidth + 24, bottom: 40, left: 282 },
+        maxZoom: 15,
+      };
+    } else {
+      options.center = TAIPEI_CENTER;
+      options.zoom = 12;
+    }
+    map = new maplibregl.Map(options);
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), compact ? 'top-right' : 'bottom-left');
     map.once('load', () => {
       if (mapNode.hidden) return;
       const points = layerControls.querySelector('[value="transactions"]');
       const density = layerControls.querySelector('[value="density"]');
       const source = map.getSource('transactions');
+      source.setData(latestPoints);
       const showPoints = () => map.setLayoutProperty('transactions', 'visibility', points.checked ? 'visible' : 'none');
       const groupPoints = () => source.setClusterOptions({ cluster: density.checked });
       showPoints();
@@ -106,29 +146,37 @@ if (!features.features.length) {
   }
 }
 
-const buttons = Array.from(document.querySelectorAll('button[data-question]'));
-const answer = document.querySelector('#answer');
-let busy = false;
 for (const button of buttons) {
   button.addEventListener('click', async () => {
     if (busy) return;
     busy = true;
+    const version = ++askVersion;
     for (const preset of buttons) preset.setAttribute('aria-disabled', 'true');
     answer.textContent = '正在查詢…';
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question_id: button.dataset.question }),
+        body: JSON.stringify({ question_id: button.dataset.question, revision }),
       });
       const result = await response.json();
-      answer.textContent = response.ok ? result.answer :
-        (typeof result.detail === 'string' ? result.detail : '無法取得答案。');
+      if (version !== askVersion) return;
+      if (!response.ok) {
+        answer.textContent = typeof result.detail === 'string' ? result.detail : '無法取得答案。';
+        return;
+      }
+      if (result.revision !== revision && result.update) applyUpdate(result.update);
+      revision = result.revision;
+      answer.textContent = result.answer;
     } catch {
-      answer.textContent = '無法連線到問答服務。';
+      if (version === askVersion) answer.textContent = '無法連線到問答服務。';
     } finally {
-      busy = false;
-      for (const preset of buttons) preset.removeAttribute('aria-disabled');
+      if (version === askVersion) {
+        busy = false;
+        for (const preset of buttons) preset.removeAttribute('aria-disabled');
+      }
     }
   });
 }
+
+buildMap();

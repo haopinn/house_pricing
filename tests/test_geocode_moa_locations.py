@@ -507,6 +507,7 @@ class ServiceTests(unittest.TestCase):
         with (patch.object(moa, "release_paths", return_value=paths),
               patch.object(moa, "live_settings", return_value=(10, 3, 20, "fixture-only")),
               patch.object(moa, "ArcGISHttp", side_effect=transport), patch.object(moa, "run_queue", side_effect=run_part),
+              patch.object(moa, "checked_boundary", return_value=SimpleNamespace(sha="0" * 64, assigner=None)),
               contextlib.redirect_stdout(io.StringIO()) as out):
             self.assertEqual(moa.main(["--dry-run"]), 0)
             self.assertFalse(self.state.exists())

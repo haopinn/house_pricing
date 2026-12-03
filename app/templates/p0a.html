@@ -10,14 +10,14 @@
   <script src="/static/maplibre/maplibre-gl.js" defer></script>
   <script src="/static/p0a.js" defer></script>
 </head>
-<body>
+<body data-revision="{{ revision }}">
 <main>
   <div id="map" role="region" aria-label="成交地圖" aria-describedby="map-status"></div>
   <div class="map-tools">
     <header class="card">
       <h1>成交探索</h1>
-      <p>{{ report.scope }}</p>
-      <p id="map-status" role="status">{{ features.features | length }} 筆已定位成交</p>
+      <p id="scope">{{ panel.scope }}</p>
+      <p id="map-status" role="status">{{ points.features | length }} 筆已定位成交</p>
     </header>
     <fieldset id="map-layers" class="card" hidden>
       <legend>圖層</legend>
@@ -28,16 +28,21 @@
   </div>
   <details id="insights" class="card" open>
     <summary>成交摘要</summary>
-    <p class="coverage">有效單價成交的門牌定位覆蓋率<br><strong>{{ report.coverage }}</strong></p>
+    <p class="coverage">有效單價成交的門牌定位覆蓋率<br><strong id="coverage">{{ panel.coverage }}</strong></p>
     <table>
-      <caption>已定位成交的申報單價{% if report.multi_year %}（各年同季合併）{% endif %}</caption>
-      <thead><tr><th scope="col">期間</th><th scope="col">n</th><th scope="col">中位數（{{ report.unit }}）</th></tr></thead>
-      <tbody>
-      {% for row in report.quarters %}
+      <caption>已定位成交的申報單價{% if panel.multi_year %}（各年同季合併）{% endif %}</caption>
+      <thead><tr><th scope="col">期間</th><th scope="col">n</th><th scope="col">中位數（{{ panel.unit }}）</th></tr></thead>
+      <tbody id="quarters">
+      {% for row in panel.quarters %}
         <tr><th scope="row">Q{{ row.quarter }}</th><td>{{ row.n }}</td><td>{{ row.median }}</td></tr>
       {% endfor %}
       </tbody>
     </table>
+    <ul class="notes">
+    {% for warning in panel.warnings %}
+      <li>{{ warning }}</li>
+    {% endfor %}
+    </ul>
     <section class="question-panel">
       <h2>問這張圖</h2>
       <div id="questions">
@@ -47,9 +52,8 @@
       </div>
       <p id="answer" role="status"></p>
     </section>
-    <a class="download" href="/report.html" download>下載 HTML 報表</a>
   </details>
 </main>
-<script type="application/json" id="points">{{ features | tojson }}</script>
+<script type="application/json" id="points">{{ points | tojson }}</script>
 </body>
 </html>

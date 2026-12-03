@@ -2,11 +2,12 @@
 
 `python -m scripts.p0a_data` 使用現有 dbt staging SQL、DuckDB 與 MOA SQLite 的唯讀交易。`pin` 從同一讀取交易匯出兩張表到新目錄，保存 SHA-256；不碰共用匯出檔或呼叫外部服務。目錄已存在時拒絕覆寫。摘要執行時重新驗證兩個 hash；成交 Parquet hash 也在輸出中，重跑時須核對它與原值相同。
 
-## 地圖服務的啟動快照
+## 地圖服務的即時讀取
 
-- `app.p0a` 讀取 [MOA 定位批次清單](../scripts/moa_location_releases.txt) 中已匯入的成交，依下方的交易類型與單價口徑選出 2022–2026 年臺北市中山區資料。
-- 每次啟動從同一個 SQLite 唯讀交易讀取這批成交的定位狀態。以來源列為單位，保留尚未定位的列作覆蓋率分母。地圖與季度單價使用有效單價且匹配門牌的成交，季度按各年同季合併。
-- API 和離線報表保留快照識別。逐筆座標只供私人地圖使用。
+- `app.p0a` 讀取 [MOA 定位批次清單](../scripts/moa_location_releases.txt) 中已匯入的成交，依下方的交易類型與單價口徑選出 2022–2026 年臺北市中山區資料。LVR Parquet 的交易日期與單價在服務啟動時準備一次，留在記憶體中的私有 DuckDB；不寫入任何服務用的暫存或快照檔。
+- 每次開頁或問答，服務在單一唯讀交易中取得已提交的 `address / matched` 定位座標（依 `source_release_id, source_row_id` 排序），再與固定的交易集合接合。未定位、parcel 與尚未提交的列不進入結果；分母仍保留未定位列。結果未改變時沿用同一版本，不重算。
+- `revision` 是服務實例、查詢日期（P0b）與排序後定位輸入的 SHA-256，供頁面核對資料版本。
+- 地圖與季度單價使用有效單價且匹配門牌的成交，季度按各年同季合併。逐筆座標只供私人地圖使用，不寫入日誌或錯誤訊息。
 
 ## 重跑原始單一批次切片
 
@@ -25,12 +26,17 @@ snapshot=data/geocoding/moa-locations/p0a-112s1-release-snapshot
 - 來源列先以 `(source_release_id, source_row_id)` 接來源關聯，再依 `location_key` 接定位；鍵重複時失敗。分母保留未定位列，但先排除無效單價；結果另列出排除無效單價前的範圍內筆數。僅 `address/matched` 納入價格與覆蓋率分子。
 - 單位 NTD/m²。空季度 `n=0`、中位數 null；單一 release 並非完整年度市場資料，結果只是該 release 的已定位成交描述，不是估價或因果結果。歷史首次公開時間未驗證。
 
-指定 release 的本機快照核對：release 如上；成交 Parquet SHA-256 `fb8945565f01d0e55e7a48b2303e983185484d2aee5efbab6f07fdfca8ed15f9`；geocode SHA-256 `706ca6027f96ed9345b7944f37b2fa6bccbeb41023fb5fd1ca78daaf5d85f597`；links SHA-256 `55581ecc23a817eea10d93b9458aa62b9c23af27320a12d71df8e7a2e03388d4`。符合條件 350 筆，address/matched 347 筆（99.14%）；四季 `(n, 中位數)` 為 `(1, 153780)`、`(3, 178743)`、`(11, 199933)`、`(332, 199378.5)`。重跑一致，並以獨立 Polars 過濾、join、分季聚合核對。樣本量低及 release 期間限制下不可解讀為全年市場趨勢。
+（歷史驗收，2026-12-03 離線 pin 快照；離線 `summary` 路徑仍可用，服務已不讀取快照。）指定 release 的本機快照核對：release 如上；成交 Parquet SHA-256 `fb8945565f01d0e55e7a48b2303e983185484d2aee5efbab6f07fdfca8ed15f9`；geocode SHA-256 `706ca6027f96ed9345b7944f37b2fa6bccbeb41023fb5fd1ca78daaf5d85f597`；links SHA-256 `55581ecc23a817eea10d93b9458aa62b9c23af27320a12d71df8e7a2e03388d4`。符合條件 350 筆，address/matched 347 筆（99.14%）；四季 `(n, 中位數)` 為 `(1, 153780)`、`(3, 178743)`、`(11, 199933)`、`(332, 199378.5)`。重跑一致，並以獨立 Polars 過濾、join、分季聚合核對。樣本量低及 release 期間限制下不可解讀為全年市場趨勢。
 
 ```sh
 uv run --with pytest python -m pytest -q tests/test_p0a_data.py tests/test_parquet_dbt_pipeline.py
 ```
 
-## P0b 村里快照（與 P0a 切片分開）
+## P0b 村里資料（與 P0a 切片分開）
 
-`scripts/p0b_data.py build --output <不存在的目錄>` 讀取同一份 MOA 定位狀態與釘選的 LVR release，輸出 `transactions.parquet`（每個來源列一筆，含 `village_code` 與 `status`）、`villages.parquet`（WGS84 簡化多邊形）及 `manifest.json`。只有 `assigned` 列會帶村里代碼；其他狀態保留在分母。`app.p0b` 只讀取此目錄。P0a 的切片、快取與 HTML 不因此改變。
+`app.p0b` 直接讀取 MOA SQLite 的已提交定位狀態與 LVR Parquet，不讀取快照目錄。NLSC 村里界在啟動時驗證 SHA-256 並準備一次；交易集合依 as_of 日期（台北時間）準備，日期改變時重新準備。每次動作的定位結果決定版本，只有它或日期改變時才重算村里年度表與全臺點。只有 `assigned` 列會帶村里代碼；其他狀態保留在分母。
+
+離線重建可用 `scripts/p0b_data.py build --output <不存在的目錄>`。指令讀取 MOA 定位狀態與釘選的 LVR release，輸出 `transactions.parquet`、WGS84 簡化村里界與帶 SHA-256 及品質計數的 `manifest.json`。離線輸出保留未定位列與品質計數，與即時服務的規則相同。
+
+**村里快取（`location_villages`）。** MOA 寫入器在門牌（address）定位為 `matched` 的同一個 SQLite 交易中，以已驗證的 NLSC SHA-256 寫入 `location_villages(location_key, boundary_sha256, longitude, latitude, village_code, status)`，status 為 `assigned`／`no_hit`／`multiple`／`unnamed`。P0b 讀取時只採用同一 SHA 且座標完全相同的快取；缺漏、舊 SHA 或座標不符的列才做多邊形判斷，`no_hit`／`multiple`／`unnamed` 的快取不再重算。`source_links(location_key, source_release_id, source_row_id)` 覆蓋索引用於 P0b 的關聯。舊 schema 沒有這兩者時仍可讀取，只是退回全表關聯。
+- 離線回填（只寫本機，不呼叫 MOA）：`.venv/bin/python -m scripts.geocode_moa_locations --backfill-villages`。它取得寫入器的鎖、建立附加 schema、驗證界線後，分批為目前 SHA 缺漏或座標已變的門牌補上村里；其他 SHA 的列與所有狀態、用量列保持不動，重跑不會改寫已一致的列。界線無效或狀態不存在時直接以去敏訊息退出。

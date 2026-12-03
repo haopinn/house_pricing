@@ -8,7 +8,6 @@ const panel = document.querySelector('#village');
 const titleNode = document.querySelector('#village-title');
 const annualBody = document.querySelector('#annual-body');
 const answer = document.querySelector('#answer');
-const reportLink = document.querySelector('#report-link');
 const clearButton = document.querySelector('#clear-selection');
 const villagePicker = document.querySelector('#village-picker');
 const questionButtons = Array.from(document.querySelectorAll('button[data-question]'));
@@ -20,7 +19,9 @@ const taiwanView = {
   maxZoom: 9,
 };
 
-let snapshot = '';
+let revision = '';
+let latestPoints = EMPTY;
+let nationalCount = 0;
 let map = null;
 let version = 0;
 let current = null;
@@ -66,6 +67,25 @@ function highlight(code) {
   map.setFilter('village-selected-line', filter);
 }
 
+function showNational() {
+  statusNode.textContent = nationalCount
+    ? `${medianText(nationalCount)} 筆已定位成交`
+    : '目前沒有已定位的成交點。';
+}
+
+function setPoints(points) {
+  latestPoints = points;
+  map?.getSource('transactions')?.setData(points);
+}
+
+// Replaces the nationwide points only; the viewport, layers and selection state are kept.
+function applyOverview(overview) {
+  revision = overview.revision;
+  nationalCount = overview.count;
+  setPoints(overview.points);
+  if (!current) showNational();
+}
+
 function clearSelection() {
   const wasSelecting = current || scopeRequest;
   version += 1;
@@ -75,15 +95,25 @@ function clearSelection() {
   chatRequest = null;
   current = null;
   panel.hidden = true;
-  reportLink.hidden = true;
   titleNode.textContent = '';
   annualBody.replaceChildren();
   answer.textContent = '';
   questionButtons.forEach((button) => button.removeAttribute('aria-disabled'));
   highlight(null);
   villagePicker.value = '';
-  statusNode.textContent = `${medianText(overview.features.length)} 筆已定位成交`;
+  showNational();
   if (wasSelecting) map?.fitBounds(TAIWAN, taiwanView);
+}
+
+// One result updates the overview, the village panel and the selection state together.
+function renderScope(code, data) {
+  if (data.overview) applyOverview(data.overview);
+  revision = data.revision;
+  current = { code };
+  titleNode.textContent = `${data.village.county}${data.village.town}${data.village.name}`;
+  statusNode.textContent = `本里 ${medianText(data.located)} 筆已定位成交`;
+  renderAnnual(data.annual);
+  questionButtons.forEach((button) => { button.disabled = false; });
 }
 
 async function selectVillage(code) {
@@ -101,11 +131,10 @@ async function selectVillage(code) {
   annualBody.replaceChildren();
   answer.textContent = '';
   questionButtons.forEach((button) => { button.disabled = true; });
-  reportLink.hidden = true;
   villagePicker.value = code;
   highlight(code);
   try {
-    const params = new URLSearchParams({ village_code: code, snapshot });
+    const params = new URLSearchParams({ village_code: code, revision });
     const response = await fetch(`/api/scope?${params}`, { cache: 'no-store', signal: controller.signal });
     const data = await response.json();
     if (token !== version) return;
@@ -113,14 +142,7 @@ async function selectVillage(code) {
       titleNode.textContent = typeof data.detail === 'string' ? data.detail : '無法載入村里。';
       return;
     }
-    current = { code };
-    titleNode.textContent = `${data.village.county}${data.village.town}${data.village.name}`;
-    statusNode.textContent = `本里 ${medianText(data.located)} 筆已定位成交`;
-    renderAnnual(data.annual);
-    questionButtons.forEach((button) => { button.disabled = false; });
-    const link = new URLSearchParams({ village_code: data.village.code, snapshot: data.snapshot });
-    reportLink.href = `/report.html?${link}`;
-    reportLink.hidden = false;
+    renderScope(code, data);
   } catch (error) {
     if (error.name !== 'AbortError' && token === version) titleNode.textContent = '無法載入村里。';
   } finally {
@@ -140,13 +162,20 @@ async function ask(questionId) {
     const response = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ village_code: code, snapshot, question_id: questionId }),
+      body: JSON.stringify({ village_code: code, question_id: questionId, revision }),
       signal: controller.signal,
     });
     const result = await response.json();
     if (token !== version) return;
-    answer.textContent = response.ok ? result.answer :
-      (typeof result.detail === 'string' ? result.detail : '無法取得答案。');
+    if (!response.ok) {
+      answer.textContent = typeof result.detail === 'string' ? result.detail : '無法取得答案。';
+      return;
+    }
+    if (result.overview) applyOverview(result.overview);
+    revision = result.revision;
+    statusNode.textContent = `本里 ${medianText(result.scope.located)} 筆已定位成交`;
+    renderAnnual(result.scope.annual);
+    answer.textContent = result.answer;
   } catch (error) {
     if (error.name !== 'AbortError' && token === version) answer.textContent = '無法連線到問答服務。';
   } finally {
@@ -190,7 +219,7 @@ async function refreshVillages() {
   }
 }
 
-function buildMap(points) {
+function buildMap() {
   try {
     map = new maplibregl.Map({
       container: mapNode,
@@ -209,7 +238,7 @@ function buildMap(points) {
             attribution: '© <a href="https://www.openstreetmap.org/copyright" rel="noreferrer">OpenStreetMap</a> contributors',
           },
           villages: { type: 'geojson', data: EMPTY },
-          transactions: { type: 'geojson', data: points, cluster: true, clusterRadius: 44, clusterMaxZoom: 17 },
+          transactions: { type: 'geojson', data: latestPoints, cluster: true, clusterRadius: 44, clusterMaxZoom: 17 },
         },
         layers: [
           { id: 'canvas', type: 'background', paint: { 'background-color': '#e7efe9' } },
@@ -254,6 +283,7 @@ function buildMap(points) {
       const points = layerControls.querySelector('[value="transactions"]');
       const density = layerControls.querySelector('[value="density"]');
       const source = map.getSource('transactions');
+      setPoints(latestPoints);
       const showPoints = () => map.setLayoutProperty('transactions', 'visibility', points.checked ? 'visible' : 'none');
       const groupPoints = () => source.setClusterOptions({ cluster: density.checked });
       showPoints();
@@ -300,8 +330,6 @@ function buildMap(points) {
   }
 }
 
-let overview = EMPTY;
-
 async function start() {
   let data;
   try {
@@ -312,14 +340,8 @@ async function start() {
     mapUnavailable('無法載入成交點。');
     return;
   }
-  snapshot = data.snapshot;
-  overview = data.points;
-  if (!data.count) {
-    mapUnavailable('沒有已定位的成交點。');
-    return;
-  }
-  statusNode.textContent = `${data.count} 筆已定位成交`;
-  buildMap(overview);
+  applyOverview(data);
+  buildMap();
 }
 
 clearButton.addEventListener('click', clearSelection);

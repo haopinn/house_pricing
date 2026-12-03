@@ -1,7 +1,6 @@
-"""Serve the P0a explorer privately over loopback."""
+"""Serve the P0a explorer privately over loopback from the live MOA SQLite state."""
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -18,11 +17,12 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.live import Captured, LiveSource
 from scripts.geocode_moa_locations import STATE, release_paths
-from scripts.p0a_data import load_explorer
+from scripts.p0a_data import Cohort, read_matched
 
 ASSETS = Path(__file__).resolve().parent
 MODEL = "gpt-6-luna"
@@ -36,12 +36,18 @@ QUESTIONS: dict[Question, str] = {
     "coverage": "這批成交的門牌定位覆蓋率？",
     "q4": "第 4 季申報單價中位數？",
 }
+WARNINGS = [
+    "單價統計只含有效單價且已匹配門牌的成交；門牌點精度未驗證。",
+    "各年同季合併。資料範圍依已匯入批次，樣本少的季度不宜解讀為趨勢。",
+    "未驗證歷史首次公開時間；統計推估，非正式鑑價。",
+]
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     question_id: Question
+    revision: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class Classification(BaseModel):
@@ -59,6 +65,7 @@ SCHEMA_JSON = schema_json(Classification)
 
 class ChatState(TypedDict, total=False):
     question_id: Question
+    view: Captured
     result: Classification
     answer: str
 
@@ -159,28 +166,22 @@ def require_same_origin_json(request: Request) -> None:
         raise HTTPException(415, "只接受 JSON。")
 
 
-def report_view(summary: dict) -> dict:
+def point_collection(points: list[tuple[float, float]]) -> dict:
+    return {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": position}, "properties": {}}
+        for position in points
+    ]}
+
+
+def panel_view(summary: dict) -> dict:
+    """Everything the panel shows, derived from one summary."""
     query = summary["scope"]
     coverage = summary["valid_price_geocode_coverage"]
     matched, eligible, ratio = coverage["matched_address"], coverage["eligible"], coverage["ratio"]
-    multi_year = "start_year" in query
-    snapshot = hashlib.sha256(json.dumps(
-        {key: summary[key] for key in ("scope", "main_sha256", "geocode_snapshot")}, sort_keys=True,
-    ).encode()).hexdigest()
-    if multi_year:
-        period = f"{query['start_year']}–{query['end_year']}"
-        filename = f"p0a-{query['start_year']}-{query['end_year']}.html"
-        release = f"{len(summary['source_release_ids'])} 個已匯入批次"
-    else:
-        period = str(query["year"])
-        filename = "p0a-112s1.html"
-        release = f"112S1（{summary['source_release_id']}）"
+    period = f"{query['start_year']}–{query['end_year']}" if "start_year" in query else str(query["year"])
     return {
         "scope": f"{query['city']}{query['district']}｜{period} 年成交｜{query['transaction_object']}",
-        "release": release,
-        "filename": filename,
-        "multi_year": multi_year,
-        "snapshot": snapshot,
+        "multi_year": "start_year" in query,
         "coverage": f"{matched:,} / {eligible:,}（{ratio:.2%}）" if ratio is not None else "無資料（0 / 0）",
         "unit": "元/m²",
         "quarters": [
@@ -188,26 +189,38 @@ def report_view(summary: dict) -> dict:
              "median": "無資料" if row["median"] is None else f"{row['median']:,}".removesuffix(".0")}
             for row in summary["quarters"]
         ],
-        "warnings": [
-            "單價統計只含有效單價且已匹配門牌的成交；門牌點精度未驗證。",
-            "各年同季合併。資料範圍依已匯入批次，樣本少的季度不宜解讀為趨勢。" if multi_year
-            else "單一 release 不代表全年市場。樣本少的季度不宜解讀為趨勢。",
-            "未驗證歷史首次公開時間；統計推估，非正式鑑價。",
-        ],
+        "warnings": WARNINGS,
     }
 
 
-def create_app(summary: dict, points: list[tuple[float, float]],
-               classifier: Callable[[Question], Classification] | None = None) -> FastAPI:
+def answer_text(panel: dict, question_id: Question) -> str:
+    if question_id == "coverage":
+        text = f"有效單價成交的門牌定位覆蓋率：{panel['coverage']}。"
+    else:
+        q4 = panel["quarters"][3]
+        median = "無資料" if q4["n"] == 0 else f"{q4['median']} {panel['unit']}"
+        quarter = "各年第 4 季合併" if panel["multi_year"] else "第 4 季"
+        text = f"{quarter}申報單價中位數：{median}，n={q4['n']}。"
+    return f"{panel['scope']}。{text}"
+
+
+def live_explorer(mains: list[Path], state: Path = STATE) -> LiveSource:
+    """Prepare the fixed 2022–2026 cohort once; each capture reads committed matches from SQLite."""
+    cohort = Cohort({path: path.parent.name for path in mains}, (2022, 2026), live=True)
+    releases = cohort.releases
+
+    def build(_key: str, matched: list) -> dict:
+        summary, points = cohort.publish(matched)
+        return {"points": point_collection(points), "panel": panel_view(summary)}
+
+    return LiveSource(read=lambda: read_matched(state, releases, keys=cohort.keys), build=build)
+
+
+def create_app(source: LiveSource, classifier: Callable[[Question], Classification] | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.mount("/static", StaticFiles(directory=ASSETS / "static"), name="static")
     templates = Environment(loader=FileSystemLoader(ASSETS / "templates"), autoescape=select_autoescape(("html",)))
-    report = report_view(summary)
-    features = {"type": "FeatureCollection", "features": [
-        {"type": "Feature", "geometry": {"type": "Point", "coordinates": position}, "properties": {}}
-        for position in points
-    ]}
 
     def classify(state: ChatState) -> ChatState:
         if classifier is None:
@@ -219,15 +232,7 @@ def create_app(summary: dict, points: list[tuple[float, float]],
         return {"result": result}
 
     def answer(state: ChatState) -> ChatState:
-        result = state["result"]
-        if result.intent == "coverage":
-            text = f"有效單價成交的門牌定位覆蓋率：{report['coverage']}。"
-        else:
-            q4 = report["quarters"][3]
-            median = "無資料" if q4["n"] == 0 else f"{q4['median']} {report['unit']}"
-            quarter = "各年第 4 季合併" if report["multi_year"] else "第 4 季"
-            text = f"{quarter}申報單價中位數：{median}，n={q4['n']}。"
-        return {"answer": f"{report['scope']}。{text}"}
+        return {"answer": answer_text(state["view"].data["panel"], state["question_id"])}
 
     graph = (StateGraph(ChatState).add_node("classify", classify).add_node("answer", answer)
              .add_edge(START, "classify").add_edge("classify", "answer").add_edge("answer", END).compile())
@@ -240,29 +245,35 @@ def create_app(summary: dict, points: list[tuple[float, float]],
 
     @app.get("/", response_class=HTMLResponse)
     def page():
-        return templates.get_template("p0a.html").render(report=report, features=features, questions=QUESTIONS)
-
-    @app.get("/report.html", response_class=HTMLResponse)
-    def download():
-        return HTMLResponse(templates.get_template("p0a_report.html").render(report=report),
-                            headers={"Content-Disposition": f'attachment; filename="{report["filename"]}"'})
+        captured = source.capture()
+        return templates.get_template("p0a.html").render(
+            revision=captured.revision, points=captured.data["points"], panel=captured.data["panel"],
+            questions=QUESTIONS)
 
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):
         require_same_origin_json(request)
+        captured = source.capture()  # the single live read for this action
         try:
             with tracing_context(enabled=False):
-                answer = graph.invoke({"question_id": body.question_id})["answer"]
+                reply = graph.invoke({"question_id": body.question_id, "view": captured})["answer"]
         except ChatFailure as error:
             raise HTTPException(error.status, str(error)) from None
-        return {"answer": answer, "snapshot": report["snapshot"]}
+        response = {"answer": reply, "revision": captured.revision}
+        if body.revision != captured.revision:
+            response["update"] = {"points": captured.data["points"], "panel": captured.data["panel"]}
+        return response
 
     return app
 
 
 def main() -> None:
-    summary, points = load_explorer(release_paths(), STATE)
-    uvicorn.run(create_app(summary, points, classify_question), host="127.0.0.1", port=8000,
+    try:
+        source = live_explorer(release_paths(), STATE)
+        source.capture()
+    except Exception as error:
+        raise SystemExit(f"ERROR: P0a 資料無法載入（{type(error).__name__}）。") from None
+    uvicorn.run(create_app(source, classify_question), host="127.0.0.1", port=8000,
                 proxy_headers=False, access_log=False)
 
 

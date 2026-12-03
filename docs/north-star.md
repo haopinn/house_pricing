@@ -66,10 +66,10 @@ flowchart TB
     direction LR
     T["Typed Tool API⬜（FastAPI + Pydantic）<br/>resolve_location · query_transactions · buffer_search<br/>price_trend · price_distribution · local_moran<br/>find_comparables · valuate · get_context<br/>check_coverage · check_sample_size<br/>create_map_layer · create_chart"]
     TL["GeoParquet / PMTiles⬜"]
-    P0["P0a 私人 FastAPI 服務🟡<br/>固定快照、HTML、固定問答"]
+    P0["P0a／P0b 私人 FastAPI 服務🟡<br/>即時讀取 SQLite、互動地圖、固定問答"]
   end
 
-  subgraph AG["⑦ Agent Runtime（LangGraph）🟡 P0a 固定問答；真模型待驗"]
+  subgraph AG["⑦ Agent Runtime（LangGraph）🟡 P0a／P0b 固定問答已接 Pi，完整查詢規劃待驗"]
     direction LR
     A1["Intent + 澄清<br/>（歧義路名反問）"] --> A2["AnalysisPlan<br/>Pydantic contract"]
     A2 --> A3["Tool 執行<br/>（agent 不自己算數字）"]
@@ -79,7 +79,7 @@ flowchart TB
 
   subgraph UI["⑧ 前端"]
     direction LR
-    U1["Exploration Mode🟡<br/>P0b 全臺 MapLibre 成交群聚、村里年度摘要、HTML 匯出"]
+    U1["Exploration Mode🟡<br/>P0b 全臺 MapLibre 成交群聚、村里年度摘要、每次動作即時讀取"]
     U2["Agent Mode⬜<br/>與地圖、圖表共用查詢範圍"]
     U3["Spec Renderer⬜<br/>白名單元件 + 固定圖層型別<br/>只呈現已驗證的結果"]
   end
@@ -143,12 +143,12 @@ sequenceDiagram
 1. **Point-in-time correctness。** 每筆估值、鄰近特徵、kriging 或圖結構只能使用估價日之前已公開的資料（交易日、登記日和首次可見日要分開）。2023 年的回測不能用 2026 年的捷運站或商家密度。
 2. **不確定性是產品的一部分。** 每個數字都附樣本數、區間與空間解析度；稀疏時從街廓收縮到行政區（partial pooling），樣本不足就明說「資料不足」。
 3. **三種輸出不能混用：** 物件估值（現在合理價）、區域歷史走勢、未來預測。最後一種不做承諾。
-4. **Agent 不計算任何數字。** LLM 負責澄清、選擇分析意圖、呼叫工具和敘述。分析工具負責計算，並回傳資料來源、快照時間、有效查詢條件、樣本數 `n`、聚合方式、單位與資料品質警示；敘述中的數字必須能核對工具輸出。
+4. **Agent 不計算任何數字。** LLM 負責澄清、選擇分析意圖、呼叫工具和敘述。分析工具負責計算，並回傳資料來源、資料版本、有效查詢條件、樣本數 `n`、聚合方式、單位與資料品質警示。敘述中的數字必須能核對工具輸出。
 5. **只呈現已驗證的結果。** 系統依分析意圖與結果型別，從白名單選擇圖表或圖層，由固定 renderer 呈現通過 schema 驗證的 `DashboardSpec`。不執行模型產生的 SQL、HTML、JavaScript 或任意圖表規格。
 6. **複雜模型要證明自己。** M0→M6 依序比較；新模型必須在 spatial / temporal / ST holdout 上勝過較簡單的模型，才能成為預設。輸了也要記錄成研究結果。
 7. **描述性關聯 ≠ 因果。** 例如捷運通車後房價上漲，不代表是捷運造成的；event study 要明確寫出因果假設。
 8. **資料治理：** raw 不可覆寫、schema 不符時 fail closed、geocode 要附 precision level、log 不留地址／token。輸出標示「統計推估，非正式鑑價」。公開展示以區域彙總為主，並保留 OSM ODbL attribution。
-9. **同一查詢範圍，同一份證據。** 地圖、圖表與 Agent 對同一分析使用同一資料快照與有效查詢條件（日期、行政區或空間選取、交易篩選）。Agent 預設沿用頁面選取，不可暗中放寬條件或切換快照；若無法按指定範圍回答，應明示原因。
+9. **同一查詢範圍，同一份證據。** 地圖、圖表與 Agent 共用同一次操作讀取的已提交資料，以 `revision` 標示版本。日期、空間範圍與交易篩選一致。Agent 預設沿用頁面選取，若無法按指定範圍回答，應明示原因。離線分析用 pin／build 的快照與 SHA-256 重現結果。
 
 ## 4. 里程碑
 
@@ -157,7 +157,7 @@ sequenceDiagram
 | # | 里程碑 | 驗收條件（exit criteria） | 狀態 |
 |---|---|---|---|
 | 01 | **Spatial Data Foundation**（DE / GIS） | 多個 release 可安全重跑；`int_transactions` 含清理旗標與車位拆分；geocode 附 precision（目前未實作）並 join 進 Silver；門牌覆蓋率門檻（待定）；release DQ 摘要；GeoParquet 匯出 | 🟡 買賣 15 季已回補（1.3M 列）、staging + dbt tests 完成；MOA 門牌定位 42,873／870,057（4.9%，17:01）；地號中心點 9,598／228,954（4.2%）暫停 |
-| 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n），能匯出靜態 HTML | 🟡 P0b 已驗證全臺地圖、村里選取、年度摘要和 HTML 匯出；位置搜尋及時間篩選待做 |
+| 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n）；互動地圖與摘要每次動作讀取同一版本 | 🟡 P0b 已驗證全臺地圖、村里選取、年度摘要與即時讀取；位置搜尋及時間篩選待做；可下載 HTML 報表已於 2026-12-03 移除 |
 | 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用）；逐點 regression kriging 內插 PoC 與 variogram 診斷（非 point-in-time，未取代 baseline） |
 | 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗） |
 | 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | ⬜ |
@@ -217,6 +217,8 @@ Session 結束時：
 | 2026-12-03 | P0b 村里年度中位數門檻由 n ≥ 10 改為 n ≥ 5（n 1–4 樣本不足），取代前一列的門檻；村里圖形排除宜蘭縣龜山島。 |
 | 2026-12-03 | [逐點 regression kriging 內插 PoC](../research/point_kriging_poc.md)（雙北住宅大樓 n=1,456，交易日 2022-08 至 2023-03，10-fold × 3，四種切法）：Ridge＋逐點 kriging 的 MAE 比行政區尺度低 25%–42%，但沒有明顯勝過含座標的 Extra Trees。橫斷面內插、非 point-in-time，不取代 baseline；待 geocoding 覆蓋後做往前時間回測。 |
 | 2026-12-03 | M01 改以門牌為主：locations 只跑門牌，地號中心點與 house-pricing-moa-history 服務暫停；門牌失敗列延後 300 秒、同列 3 次後標 unknown，取代全類別冷卻。 |
+| 2026-12-03 | P0a 開頁或提問、P0b 開頁、選里或提問時，直接讀取一次已提交的 MOA SQLite 定位。地圖、摘要與問答共用 `revision`。兩個服務移除 HTML 報表按鈕與 `/report.html`。 |
+| 2026-12-03 | MOA 寫入門牌定位時，同一交易以 `location_key` 和 NLSC SHA-256 記錄落里。P0b 按鍵讀取村里代碼，核對點位後使用。缺漏時以同一版界線判斷。見 [資料層](p0a-data.md)。 |
 
 Backlog（已想到、但不在目前焦點）：租賃與預售屋 ingestion、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
 

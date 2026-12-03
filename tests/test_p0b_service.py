@@ -1,81 +1,61 @@
-import hashlib
 import json
+import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 
-import app.p0a as p0a
-from app.p0a import MODEL, PI_PROVIDER
-from app.p0b import (
-    BOUNDARY_VERSION, INTENT_SCHEMA, PHRASES, IntentResult, SnapshotError, annual_label, ping_wan, classify_chat, create_app,
-    load_snapshot, main,
+pytest.importorskip("geopandas")
+pytest.importorskip("pyarrow")
+pytest.importorskip("pyproj")
+
+import app.p0a as p0a  # noqa: E402
+import app.p0b as p0b  # noqa: E402
+from app.p0a import MODEL, PI_PROVIDER  # noqa: E402
+from app.p0b import (  # noqa: E402
+    INTENT_SCHEMA, PHRASES, IntentResult, annual_label, classify_chat, create_app, live_source, main, ping_wan,
 )
+from scripts.p0b_data import BOUNDARY_VERSION, load_boundary  # noqa: E402
+from test_p0b_data import AS_OF, COLUMNS, P_V1, boundary, row, wgs  # noqa: E402
 
 ORIGIN = {"Origin": "http://127.0.0.1"}
-A = "6300010001"  # 臺北市中正區仁愛里
-B = "6300020001"  # 臺北市大同區仁愛里: same village name, different code
-TX_SCHEMA = {"source_release_id": pl.String, "source_row_id": pl.String, "county": pl.String, "town": pl.String,
-             "year": pl.Int32, "price": pl.Float64, "longitude": pl.Float64, "latitude": pl.Float64,
-             "village_code": pl.String, "status": pl.String}
-VILLAGE_SCHEMA = {"village_code": pl.String, "county": pl.String, "town": pl.String, "name": pl.String,
-                  "geojson": pl.String, "min_lon": pl.Float64, "min_lat": pl.Float64,
-                  "max_lon": pl.Float64, "max_lat": pl.Float64}
+A = "1000101001"  # 臺北市中正區 仁愛里
+PRICES = [100000 * (i + 1) for i in range(5)]  # 100k..500k; the fifth is pending until committed
 
 
-def tx_row(row_id, *, code=None, status="assigned", year=2024, price=100.0, lon=121.505, lat=25.035):
-    return {"source_release_id": "rel1", "source_row_id": row_id, "county": "臺北市", "town": "中正區",
-            "year": year, "price": float(price), "longitude": lon, "latitude": lat,
-            "village_code": code, "status": status}
-
-
-ROWS = [
-    *[tx_row(f"a23-{i}", code=A, year=2023, price=100 * (i + 1)) for i in range(4)],
-    *[tx_row(f"a24-{i}", code=A, year=2024, price=100 * (i + 1)) for i in range(5)],
-    tx_row("b24", code=B, year=2024, price=300, lon=121.555),
-    tx_row("u1", status="unlocated", year=2024, price=50, lon=None, lat=None),
-    tx_row("u2", status="unlocated", year=2025, price=60, lon=None, lat=None),
-    tx_row("m1", status="multiple", year=2024, price=70),
-    tx_row("n1", status="no_hit", year=2024, price=80, lon=121.6, lat=25.1),
-]
-
-
-def village(code, town, west):
-    east, north, south = west + 0.01, 25.04, 25.03
-    geojson = {"type": "Polygon", "coordinates": [[[west, south], [east, south], [east, north], [west, north], [west, south]]]}
-    return {"village_code": code, "county": "臺北市", "town": town, "name": "仁愛里",
-            "geojson": json.dumps(geojson, ensure_ascii=False, separators=(",", ":")),
-            "min_lon": west, "min_lat": south, "max_lon": east, "max_lat": north}
-
-
-VILLAGES = [village(A, "中正區", 121.50), village(B, "大同區", 121.55)]
-
-
-def sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def write_snapshot(root: Path, *, rows=ROWS, villages=VILLAGES, manifest=None) -> Path:
-    root.mkdir()
-    tx = pl.DataFrame(rows, schema=TX_SCHEMA)
-    vt = pl.DataFrame(villages, schema=VILLAGE_SCHEMA)
-    tx.write_parquet(root / "transactions.parquet")
-    vt.write_parquet(root / "villages.parquet")
-    body = {
-        "schema_version": 1, "as_of": "2026-12-03", "boundary_version": BOUNDARY_VERSION,
-        "boundary_sha256": "c" * 64, "releases": {"rel1": "d" * 64},
-        "quality": {"output_rows": tx.height, "villages": vt.height},
-        "files": {name: sha(root / name) for name in ("transactions.parquet", "villages.parquet")},
-    }
-    (root / "manifest.json").write_text(json.dumps(body | (manifest or {}), ensure_ascii=False), encoding="utf-8")
-    return root
+def live_world(tmp_path: Path, *, matched: int = 4):
+    boundary_path = boundary(tmp_path / "boundary")
+    directory = tmp_path / "releases" / "rel1"
+    directory.mkdir(parents=True)
+    main_path = directory / "main.parquet"
+    rows = [row("rel1", str(i + 1), roc="1131015", price=str(price)) for i, price in enumerate(PRICES)]
+    pl.DataFrame(rows, schema={c: pl.String for c in COLUMNS}).write_parquet(main_path)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    state = private / "state.sqlite3"
+    with closing(sqlite3.connect(state)) as db, db:
+        db.executescript("""
+            CREATE TABLE request_gate (id INTEGER PRIMARY KEY);
+            CREATE TABLE source_links (source_release_id TEXT, source_row_id TEXT, location_key TEXT,
+                PRIMARY KEY (source_release_id, source_row_id));
+            CREATE TABLE locations (location_key TEXT PRIMARY KEY, method TEXT, status TEXT,
+                longitude REAL, latitude REAL, checked_epoch REAL);
+        """)
+        for i in range(len(PRICES)):
+            done = i < matched
+            lon, lat = wgs(*P_V1) if done else (None, None)
+            db.execute("INSERT INTO locations VALUES (?, 'address', ?, ?, ?, 1)",
+                       (f"k{i + 1}", "matched" if done else "pending", lon, lat))
+            db.execute("INSERT INTO source_links VALUES ('rel1', ?, ?)", (str(i + 1), f"k{i + 1}"))
+    return boundary_path, main_path, state
 
 
 @pytest.fixture
-def source(tmp_path):
-    return load_snapshot(write_snapshot(tmp_path / "snapshot"))
+def clock(monkeypatch):
+    monkeypatch.setattr(p0b, "taipei_today", lambda: AS_OF)
 
 
 def assistant(text):
@@ -109,101 +89,89 @@ class FakePi:
         return subprocess.CompletedProcess(args, 0, stdout=self.stdout)
 
 
-def test_manifest_and_file_hashes_fail_closed(tmp_path):
-    root = write_snapshot(tmp_path / "ok")
-    assert load_snapshot(root).id == hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest()
-    with pytest.raises(SnapshotError, match="does not exist|missing"):
-        load_snapshot(tmp_path / "absent")
-    tampered = write_snapshot(tmp_path / "tampered")
-    (tampered / "villages.parquet").write_bytes(b"not parquet")
-    with pytest.raises(SnapshotError, match="hash"):
-        load_snapshot(tampered)
-    with pytest.raises(SnapshotError, match="schema"):
-        load_snapshot(write_snapshot(tmp_path / "version", manifest={"schema_version": 2}))
-    with pytest.raises(SnapshotError, match="schema"):
-        load_snapshot(write_snapshot(tmp_path / "boundary", manifest={"boundary_version": "2025-01-01"}))
-    with pytest.raises(SnapshotError, match="row counts"):
-        load_snapshot(write_snapshot(tmp_path / "counts", manifest={"quality": {"output_rows": 1, "villages": 2}}))
+def annual(scope_body):
+    return {row["year"]: row for row in scope_body["annual"]}
 
 
-def test_counts_medians_and_table_share_one_backend(source):
-    sid = source.id
-    fake = FakeClassifier()
-    with TestClient(create_app(source, fake), base_url=ORIGIN["Origin"]) as browser:
-        overview = browser.get("/api/overview").json()
-        assert overview["count"] == 10 and overview["snapshot"] == sid
-        assert overview["boundary_version"] == BOUNDARY_VERSION
-        assert all(feature["properties"] == {} for feature in overview["points"]["features"])
-
-        scope_a = browser.get(f"/api/scope?village_code={A}&snapshot={sid}").json()
-        assert scope_a["village"] == {"code": A, "county": "臺北市", "town": "中正區", "name": "仁愛里"}
-        annual = {row["year"]: row for row in scope_a["annual"]}
-        assert annual[2022] == {"year": 2022, "n": 0, "median": None, "ping_wan": None}
-        assert annual[2023] == {"year": 2023, "n": 4, "median": None, "ping_wan": None}
-        assert annual[2024] == {"year": 2024, "n": 5, "median": 300.0, "ping_wan": "0.1"}
-        assert annual[2025]["n"] == 0 and annual[2026]["n"] == 0
-        assert scope_a["located"] == 9 and len(scope_a["points"]["features"]) == 9
-
-        scope_b = browser.get(f"/api/scope?village_code={B}&snapshot={sid}").json()
-        assert scope_b["village"]["name"] == "仁愛里" and scope_b["village"]["code"] == B
-        assert scope_b["located"] == 1
-        assert {row["year"]: row["n"] for row in scope_b["annual"]} == {2022: 0, 2023: 0, 2024: 1, 2025: 0, 2026: 0}
-
-        count = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "snapshot": sid, "question_id": "count"}).json()
-        median = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "snapshot": sid, "question_id": "annual_median"}).json()
-        assert "已定位成交 9 筆" in count["answer"] and count["snapshot"] == sid and count["village_code"] == A
-        assert "2024 年 300 元/m²（n=5）" in median["answer"]
-        assert "2023 年 樣本不足（n=4）" in median["answer"] and "2022 年 無已定位成交（n=0）" in median["answer"]
-
-        report = browser.get(f"/report.html?village_code={A}&snapshot={sid}")
-        assert report.status_code == 200 and sid in report.text
-        assert report.headers["content-disposition"] == 'attachment; filename="p0b-6300010001.html"'
-        assert report.headers["cache-control"] == "no-store"
-        assert "<td>0.1</td>" in report.text and "中位數（萬元/坪）" in report.text and "元/m²" not in report.text and "樣本不足" in report.text and "無已定位成交" in report.text
-        assert "仁愛里" in report.text and "<script" not in report.text and "121.5" not in report.text
-        assert "2026-12-03" in report.text and "2022–2026" in report.text
-    assert fake.calls == ["count", "annual_median"]
-
-
-def test_annual_labels_follow_the_threshold():
+def test_annual_labels_and_ping_conversion():
     assert annual_label({"n": 0, "median": None}) == "無已定位成交"
-    assert annual_label({"n": 1, "median": None}) == "樣本不足"
     assert annual_label({"n": 4, "median": None}) == "樣本不足"
-    assert annual_label({"n": 5, "median": 300.0}) == "300 元/m²"
-    assert annual_label({"n": 12, "median": 199378.5}) == "199,378.5 元/m²"
-
-
-def test_per_ping_conversion_rounds_half_up():
+    assert annual_label({"n": 5, "median": 300000.0}) == "300,000 元/m²"
     assert ping_wan(None) is None
+    assert ping_wan(300000.0) == "99.2"
     assert ping_wan(151.25) == "0.1"  # exactly 0.05 萬/坪
-    assert ping_wan(161108.5) == "53.3"
-    assert ping_wan(302500.0) == "100.0"
 
 
-def test_bbox_is_ordered_finite_and_limited(source):
-    with TestClient(create_app(source), base_url=ORIGIN["Origin"]) as browser:
-        only_a = browser.get("/api/villages", params={"west": 121.49, "south": 25.02, "east": 121.52, "north": 25.05}).json()
+def test_live_overview_scope_and_chat_follow_committed_rows(tmp_path, clock):
+    boundary_path, main_path, state = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
+    fake = FakeClassifier()
+    with TestClient(create_app(live_source(boundary, [main_path], state), boundary, fake),
+                    base_url=ORIGIN["Origin"]) as browser:
+        overview = browser.get("/api/overview").json()
+        assert overview["count"] == 4 and overview["boundary_version"] == BOUNDARY_VERSION
+        old = overview["revision"]
+        assert len(overview["points"]["features"]) == 4
+        scope = browser.get(f"/api/scope?village_code={A}&revision={old}").json()
+        assert scope["revision"] == old and "overview" not in scope
+        assert scope["located"] == 4 and annual(scope)[2024] == {"year": 2024, "n": 4, "median": None, "ping_wan": None}
+        assert browser.get(f"/api/scope?village_code={A}&revision=0000").status_code == 200  # old revision: no 409
+
+        # An uncommitted pending→matched write is invisible to the live read.
+        with closing(sqlite3.connect(state)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE locations SET status='matched', longitude=?, latitude=? WHERE location_key='k5'", wgs(*P_V1))
+            assert browser.get("/api/overview").json()["count"] == 4
+            writer.rollback()
+
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("UPDATE locations SET status='matched', longitude=?, latitude=? WHERE location_key='k5'", wgs(*P_V1))
+
+        updated = browser.get(f"/api/scope?village_code={A}&revision={old}").json()
+        assert updated["revision"] != old and updated["overview"]["revision"] == updated["revision"]
+        assert updated["overview"]["count"] == 5 and len(updated["overview"]["points"]["features"]) == 5
+        assert annual(updated)[2024] == {"year": 2024, "n": 5, "median": 300000.0, "ping_wan": "99.2"}
+        same = browser.get(f"/api/scope?village_code={A}&revision={updated['revision']}").json()
+        assert "overview" not in same
+
+        count = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "question_id": "count",
+                                                               "revision": old}).json()
+        assert count["revision"] == updated["revision"] and count["village_code"] == A
+        assert "已定位成交 5 筆" in count["answer"] and count["overview"]["count"] == 5
+        assert count["scope"]["located"] == 5
+        median = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "question_id": "annual_median",
+                                                                "revision": count["revision"]}).json()
+        assert "overview" not in median and "2024 年 300,000 元/m²（n=5）" in median["answer"]
+        assert "2023 年 無已定位成交（n=0）" in median["answer"]
+
+        assert browser.get("/report.html").status_code == 404
+        assert "download" not in browser.get("/").text
+        assert fake.calls == ["count", "annual_median"]
+
+
+def test_bbox_is_static_and_limited(tmp_path, clock):
+    boundary_path, main_path, state = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
+    west, south = wgs(250000, 2770000)
+    east, north = wgs(250100, 2770100)
+    box = {"west": west - 0.0002, "south": south - 0.0002, "east": east + 0.0002, "north": north + 0.0002}
+    with TestClient(create_app(live_source(boundary, [main_path], state), boundary), base_url=ORIGIN["Origin"]) as browser:
+        only_a = browser.get("/api/villages", params=box).json()
         assert [f["id"] for f in only_a["features"]] == [A]
         assert set(only_a["features"][0]["properties"]) == {"village_code", "county", "town", "name"}
-        assert only_a["features"][0]["properties"]["village_code"] == A
-        both = browser.get("/api/villages", params={"west": 121.49, "south": 25.02, "east": 121.6, "north": 25.05}).json()
-        assert {f["id"] for f in both["features"]} == {A, B}
         for query in ("west=nan&south=25&east=122&north=26", "west=122&south=25&east=121&north=26",
                       "west=-181&south=25&east=122&north=26", "west=120&south=25&east=124&north=26",
                       "west=121&south=25&east=122"):
             assert browser.get(f"/api/villages?{query}").status_code == 422
 
 
-def test_unknown_stale_and_bad_requests_are_explicit(source):
-    sid = source.id
-    stale = "0" * 64
-    with TestClient(create_app(source, FakeClassifier()), base_url=ORIGIN["Origin"]) as browser:
-        assert browser.get("/api/scope?village_code=9999999999&snapshot=" + sid).status_code == 404
-        assert browser.get(f"/api/scope?village_code={A}&snapshot={stale}").status_code == 409
-        assert browser.get(f"/report.html?village_code={A}&snapshot={stale}").status_code == 409
-        assert browser.get(f"/report.html?village_code=9999999999&snapshot={sid}").status_code == 404
-        chat = {"village_code": A, "snapshot": sid, "question_id": "count"}
-        assert browser.post("/api/chat", headers=ORIGIN, json=chat | {"snapshot": stale}).status_code == 409
+def test_unknown_village_and_bad_requests_are_explicit(tmp_path, clock):
+    boundary_path, main_path, state = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
+    chat = {"village_code": A, "question_id": "count"}
+    with TestClient(create_app(live_source(boundary, [main_path], state), boundary, FakeClassifier()),
+                    base_url=ORIGIN["Origin"]) as browser:
+        assert browser.get("/api/scope?village_code=9999999999").status_code == 404
         assert browser.post("/api/chat", headers=ORIGIN, json=chat | {"village_code": "9999999999"}).status_code == 404
         for malformed in ({"question_id": "count"}, chat | {"question_id": "其他"}, chat | {"prompt": "secret"}):
             assert browser.post("/api/chat", headers=ORIGIN, json=malformed).status_code == 422
@@ -214,41 +182,57 @@ def test_unknown_stale_and_bad_requests_are_explicit(source):
         assert browser.get("/api/overview", headers={"Host": "evil.invalid"}).status_code == 400
 
 
-def test_chat_sends_only_fixed_phrases_to_pi(source, monkeypatch):
+def test_missing_state_fails_closed_without_paths(tmp_path, clock):
+    boundary_path, main_path, _ = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
+    missing = tmp_path / "private" / "absent.sqlite3"
+    with TestClient(create_app(live_source(boundary, [main_path], missing), boundary), base_url=ORIGIN["Origin"]) as browser:
+        response = browser.get("/api/overview")
+        assert response.status_code == 503
+        assert str(missing) not in response.text and str(tmp_path) not in response.text
+
+
+def test_chat_sends_only_fixed_phrases_to_pi(tmp_path, clock, monkeypatch):
+    boundary_path, main_path, state = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
     fake = FakePi(pi_stdout("annual_median"))
     monkeypatch.setattr(p0a.subprocess, "run", fake)
-    with TestClient(create_app(source, classify_chat), base_url=ORIGIN["Origin"]) as browser:
-        response = browser.post("/api/chat", headers=ORIGIN,
-                                json={"village_code": A, "snapshot": source.id, "question_id": "annual_median"})
-        assert response.status_code == 200 and "300 元/m²" in response.json()["answer"]
+    with TestClient(create_app(live_source(boundary, [main_path], state), boundary, classify_chat),
+                    base_url=ORIGIN["Origin"]) as browser:
+        response = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "question_id": "annual_median"})
+        assert response.status_code == 200
+        assert "2024 年 樣本不足（n=4）" in response.json()["answer"]
     assert fake.args[-1] == PHRASES["annual_median"] + "\n" + INTENT_SCHEMA
     sent = " ".join(fake.args)
-    assert A not in sent and "仁愛里" not in sent and source.id not in sent and "臺北市" not in sent
+    assert A not in sent and "仁愛里" not in sent and "臺北市" not in sent
 
 
-def test_classifier_mismatch_and_missing_seam_fail_closed(source):
-    body = {"village_code": A, "snapshot": source.id, "question_id": "count"}
-    with TestClient(create_app(source, FakeClassifier(IntentResult(intent="annual_median"))),
+def test_classifier_mismatch_and_missing_seam_fail_closed(tmp_path, clock):
+    boundary_path, main_path, state = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
+    body = {"village_code": A, "question_id": "count"}
+    source = live_source(boundary, [main_path], state)
+    with TestClient(create_app(source, boundary, FakeClassifier(IntentResult(intent="annual_median"))),
                     base_url=ORIGIN["Origin"]) as browser:
         assert browser.post("/api/chat", headers=ORIGIN, json=body).status_code == 502
-    with TestClient(create_app(source), base_url=ORIGIN["Origin"]) as browser:
+    with TestClient(create_app(source, boundary), base_url=ORIGIN["Origin"]) as browser:
         assert browser.post("/api/chat", headers=ORIGIN, json=body).status_code == 503
 
 
-def test_page_and_headers_keep_private_defaults(source):
-    with TestClient(create_app(source), base_url=ORIGIN["Origin"]) as browser:
+def test_page_keeps_private_defaults(tmp_path, clock):
+    boundary_path, main_path, state = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
+    with TestClient(create_app(live_source(boundary, [main_path], state), boundary), base_url=ORIGIN["Origin"]) as browser:
         page = browser.get("/")
-        assert page.status_code == 200 and "放大後點選村里" in page.text and "121.5" not in page.text
+        assert page.status_code == 200 and "放大後點選村里" in page.text
         assert page.headers["cache-control"] == "no-store"
         assert "default-src 'none'" in page.headers["content-security-policy"]
         assert "https://tile.openstreetmap.org" in page.headers["content-security-policy"]
         assert page.headers["referrer-policy"] == "strict-origin-when-cross-origin"
-        report = browser.get(f"/report.html?village_code={A}&snapshot={source.id}")
-        assert report.headers["referrer-policy"] == "no-referrer"
-        assert "tile.openstreetmap" not in report.headers["content-security-policy"]
 
 
-def test_cli_rejects_bad_port_and_missing_snapshot(tmp_path):
+def test_cli_has_no_snapshot_option_and_rejects_bad_port():
     with pytest.raises(SystemExit):
-        main(["--snapshot", str(tmp_path), "--port", "0"])
-    assert main(["--snapshot", str(tmp_path / "absent")]) == 1
+        main(["--snapshot", "data/p0b/whatever", "--port", "8000"])
+    with pytest.raises(SystemExit):
+        main(["--port", "0"])
