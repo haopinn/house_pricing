@@ -66,9 +66,10 @@ flowchart TB
     direction LR
     T["Typed Tool API⬜（FastAPI + Pydantic）<br/>resolve_location · query_transactions · buffer_search<br/>price_trend · price_distribution · local_moran<br/>find_comparables · valuate · get_context<br/>check_coverage · check_sample_size<br/>create_map_layer · create_chart"]
     TL["GeoParquet / PMTiles⬜"]
+    P0["P0a 私人 FastAPI 服務🟡<br/>固定快照、HTML、固定問答"]
   end
 
-  subgraph AG["⑦ Agent Runtime（LangGraph）⬜"]
+  subgraph AG["⑦ Agent Runtime（LangGraph）🟡 P0a 固定問答；真模型待驗"]
     direction LR
     A1["Intent + 澄清<br/>（歧義路名反問）"] --> A2["AnalysisPlan<br/>Pydantic contract"]
     A2 --> A3["Tool 執行<br/>（agent 不自己算數字）"]
@@ -78,7 +79,7 @@ flowchart TB
 
   subgraph UI["⑧ 前端"]
     direction LR
-    U1["Exploration Mode⬜<br/>MapLibre 地圖 + 統計圖表"]
+    U1["Exploration Mode🟡<br/>P0b 全臺 MapLibre 成交群聚、村里年度摘要、HTML 匯出"]
     U2["Agent Mode⬜<br/>與地圖、圖表共用查詢範圍"]
     U3["Spec Renderer⬜<br/>白名單元件 + 固定圖層型別<br/>只呈現已驗證的結果"]
   end
@@ -99,6 +100,7 @@ flowchart TB
   T --> A3
   A5 --> U3
   TL --> U1
+  SV --> P0 --> U1
   U2 --> A1
   U3 --> U1
   U3 --> U2
@@ -155,8 +157,8 @@ sequenceDiagram
 | # | 里程碑 | 驗收條件（exit criteria） | 狀態 |
 |---|---|---|---|
 | 01 | **Spatial Data Foundation**（DE / GIS） | 多個 release 可安全重跑；`int_transactions` 含清理旗標與車位拆分；geocode 附 precision 並 join 進 Silver；release DQ 摘要；GeoParquet 匯出 | 🟡 買賣 15 季已回補（1.3M 列）、staging + dbt tests 完成；MOA geocoding 約 1% |
-| 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n），能匯出靜態 HTML | ⬜ |
-| 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用） |
+| 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n），能匯出靜態 HTML | 🟡 P0b 已驗證全臺地圖、村里選取、年度摘要和 HTML 匯出；位置搜尋及時間篩選待做 |
+| 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用）；逐點 regression kriging 內插 PoC 與 variogram 診斷（非 point-in-time，未取代 baseline） |
 | 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗） |
 | 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | ⬜ |
 | 06 | **Advanced Research & Agent Eval** | GNN／時空模型 ablation；約 100 題 spatial agent benchmark，比較不同 agent 設計 | ⏸ |
@@ -207,6 +209,13 @@ Session 結束時：
 | 2026-11-24 | 行政區尺度 kriging 未採用：variogram range 碰上界，且 MAE 不如行政區 Ridge／ExtraTrees（`research/spatial_valuation_poc.md`） |
 | 2026-11-28 | 確立本文件為 repo 北極星；Dagster 延後，先以 scripts + systemd 運作 |
 | 2026-11-29 | 地圖、圖表、Agent 共用查詢範圍與證據；以 [Phase Path](phase-path.md) 管理實作順序與驗收 |
+| 2026-12-01 | P0a 服務走 loopback／SSH；離線 HTML 只含彙總；兩題固定 Chat 只外送指令、問題和分類 schema |
+| 2026-12-02 | P0a 固定問答改由 LangGraph 呼叫 Pi JSON CLI，以既有 openai-codex 登入使用 GPT-6 Luna。 |
+| 2026-12-03 | P0a 預設同時載入已匯入的 2022–2026 年中山區成交。滿版地圖用數字群聚呈現成交密度，摘要與問答沿用同一啟動快照。 |
+| 2026-12-03 | [村里界接入 P0b 試算](../research/nlsc-village-boundaries.md) 核對中山區 347 筆已定位成交皆唯一落里，並驗證分里季度統計。 |
+| 2026-12-03 | P0b 第一個空間單位改用 NLSC 村里界（只計唯一落里的已定位成交），H3 延後；村里年度統計 n=0／1–9／≥10 分別顯示無已定位成交、樣本不足與中位數。見 [Phase Path](phase-path.md#p0b-village村里界取代-h3-作為第一個空間單位)。 |
+| 2026-12-03 | P0b 村里年度中位數門檻由 n ≥ 10 改為 n ≥ 5（n 1–4 樣本不足），取代前一列的門檻；村里圖形排除宜蘭縣龜山島。 |
+| 2026-12-03 | [逐點 regression kriging 內插 PoC](../research/point_kriging_poc.md)（雙北住宅大樓 n=1,456，交易日 2022-08 至 2023-03，10-fold × 3，四種切法）：Ridge＋逐點 kriging 的 MAE 比行政區尺度低 25%–42%，但沒有明顯勝過含座標的 Extra Trees。橫斷面內插、非 point-in-time，不取代 baseline；待 geocoding 覆蓋後做往前時間回測。 |
 
 Backlog（已想到、但不在目前焦點）：租賃與預售屋 ingestion、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率。
 
@@ -214,5 +223,5 @@ Backlog（已想到、但不在目前焦點）：租賃與預售屋 ingestion、
 
 - [開放資料深度探索與 infra 藍圖](../research/real-estate-open-data-deep-dive.md)
 - [時空估價研究](../research/taiwan-housing-spatiotemporal-valuation.md)
-- [空間估價 PoC](../research/spatial_valuation_poc.md) · [PyCaret baseline](../research/pycaret_ml_poc.md)
+- [空間估價 PoC](../research/spatial_valuation_poc.md) · [逐點 kriging PoC](../research/point_kriging_poc.md) · [PyCaret baseline](../research/pycaret_ml_poc.md)
 - [MOA geocoding 長跑](../research/overnight-address-geocoding.md) · [TGOS 試點](../research/tgos-geocoding-pilot.md) · [MOA 地號查核](../research/moa-parcel-pilot.md)
