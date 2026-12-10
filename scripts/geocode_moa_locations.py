@@ -32,6 +32,7 @@ from .moa_http_transport import ADDRESS_ENDPOINT, ENDPOINT, MAX_BODY, ArcGISHttp
 from .moa_villages import BOUNDARY, Boundary, BuildError, load_boundary
 
 RELEASES = Path(__file__).with_name("moa_location_releases.txt")
+RENT_RELEASES = Path(__file__).with_name("moa_rent_releases.txt")
 SOURCE_ROOT = ROOT / "data/parquet/moi_lvr"
 STATE = ROOT / "data/geocoding/moa-locations/state.sqlite3"
 LOGGER = logging.getLogger(__name__)
@@ -71,15 +72,20 @@ COUNTY = re.compile(rf"{HAN}{{1,3}}[縣市]")
 DISTRICT = re.compile(rf"{HAN}+[區鄉鎮市]")
 PARCEL = re.compile(rf"({HAN}+段)([0-9]{{1,4}}(?:-[0-9]{{1,4}})?)(地號|號)?")
 ROAD_SECTION = re.compile(r"(?:路|街|大道)[一二三四五六七八九十廿百0-9]+段$")
-HOUSE = re.compile(rf"{HAN}[\u3400-\u9fff0-9]*?[0-9]+(?:之[0-9]+)?號(?:之[0-9]+)?"
-                   r"(?:(?:地下)?[0-9一二三四五六七八九十百零〇]+[樓層](?:之[0-9]+)?)?")
+FLOOR = r"(?:地下)?[0-9一二三四五六七八九十百零〇]+[樓層](?:之[0-9]+)?"
+HOUSE = re.compile(rf"{HAN}[\u3400-\u9fff0-9]*?[0-9]+(?:之[0-9]+)?號(?:之[0-9]+)?(?:{FLOOR})?")
+
+
+def building(query: str) -> str:
+    # A digit floor right after 號之N is ambiguous (之1+10樓 vs 之11+0樓); leave such queries whole.
+    return re.sub(rf"(號(?:之[0-9]+(?![0-9]))?){FLOOR}$", r"\1", query)
 
 
 def classify(raw: str | None, area: str | None, district_name: str | None) -> tuple[str, str | None]:
     text = normalize_address(raw or "")
     if not text:
         return "excluded", None
-    county = normalize_address(area or "").removesuffix("不動產買賣")
+    county = normalize_address(area or "").removesuffix("不動產買賣").removesuffix("不動產租賃")
     district = normalize_address(district_name or "")
     if (len(text) > 100 or not text.isprintable() or not COUNTY.fullmatch(county)
             or not DISTRICT.fullmatch(district)):
@@ -100,12 +106,12 @@ def classify(raw: str | None, area: str | None, district_name: str | None) -> tu
         admin = text[:len(prefix)] if qualified else prefix
         return "parcel", admin + parcel[1] + parcel[2] + "號"
     if qualified and "地號" not in local and not re.search(r"[0-9][至到][0-9]", local) and HOUSE.fullmatch(local):
-        return "address", text
+        return "address", building(text)
     return "review", None
 
 
-def release_paths() -> list[Path]:
-    return [SOURCE_ROOT / line for line in RELEASES.read_text(encoding="utf-8").splitlines() if line]
+def release_paths(listing: Path = RELEASES) -> list[Path]:
+    return [SOURCE_ROOT / line for line in listing.read_text(encoding="utf-8").splitlines() if line]
 
 
 def classified_rows(paths: list[Path]):
@@ -154,7 +160,7 @@ class AddressReview(SourceError):
     """A recognized per-address outcome without trustworthy coordinates."""
 
 
-def parse_address(reply: HttpReply, address: str) -> tuple[str, float | None, float | None]:
+def parse_address(reply: HttpReply, address: str) -> tuple[str, float | None, float | None, str | None]:
     payload = None
     if len(reply.body) <= MAX_BODY:
         try:
@@ -166,7 +172,7 @@ def parse_address(reply: HttpReply, address: str) -> tuple[str, float | None, fl
     if not isinstance(payload, dict) or "error" in payload:
         raise SourceError("MOA address API returned an invalid JSON response")
     if payload.get("Status") == "查無資料" and payload.get("x") is None and payload.get("y") is None:
-        return "no_match", None, None
+        return "no_match", None, None, None
     detail = payload.get("ErrMsg")
     if (payload.get("Status") == "定位失敗" and isinstance(detail, str)
             and {"address", "wkid", "x", "y"}.isdisjoint(payload)):
@@ -192,19 +198,20 @@ def parse_address(reply: HttpReply, address: str) -> tuple[str, float | None, fl
         raise issue(f"MOA address API response failed coordinate validation "
                     f"(address_matches={address_matches}, wkid_ok={wkid_ok}, coordinates_ok={coords is not None})")
     if not address_matches:
-        return "review", None, None
-    return "matched", *coords
+        return "review", None, None, None
+    provider = payload["Method"] if isinstance(payload.get("Method"), str) else None
+    return "matched", *coords, provider
 
 
-def lookup(kind: str, address: str, address_fetch, parcel_fetch) -> tuple[str, float | None, float | None]:
+def lookup(kind: str, address: str, address_fetch, parcel_fetch) -> tuple[str, float | None, float | None, str | None]:
     if kind == "address":
         return parse_address(address_fetch({"address": address, "wkid": str(WKID), "f": "pjson"}), address)
     reply = parcel_fetch(parcel_fields(address, VERSION))
     payload = decode_result(reply.body, reply.status, reply.retry_after)
     if not payload["ReturnResult"]:
-        return "no_match", None, None
+        return "no_match", None, None, None
     status, longitude, latitude, _ = parse_geometry(payload, address)
-    return "parcel_center" if status == "matched" else status, longitude, latitude
+    return "parcel_center" if status == "matched" else status, longitude, latitude, None
 
 
 def check_state_directory(path: Path) -> None:
@@ -262,15 +269,26 @@ def prepare(db: sqlite3.Connection, paths: list[Path]) -> bool:
             CREATE TABLE daily_usage (day INTEGER PRIMARY KEY, attempts INTEGER NOT NULL);
         """)
         prepare_village_schema(db)
+        enqueue(db, paths)
+    return True
+
+
+def enqueue(db: sqlite3.Connection, paths: list[Path]) -> dict[str, int]:
+    """Add the classified rows of these releases; locations and links already present are left unchanged."""
+    counts = {"links": 0, "new_locations": 0}
+    # Inside prepare this commits the same transaction that created the schema, so both land or neither does.
+    with db:
         for release, row_id, kind, query in classified_rows(paths):
             key = None
             if query is not None:
                 key = location_key(kind, query)
-                db.execute("INSERT INTO locations(location_key, method, query) VALUES (?, ?, ?) "
-                           "ON CONFLICT(location_key) DO NOTHING", (key, kind, query))
-            db.execute("INSERT INTO source_links VALUES (?, ?, ?, ?)",
-                       (release, row_id, key, "queued" if key is not None else kind))
-    return True
+                counts["new_locations"] += db.execute(
+                    "INSERT INTO locations(location_key, method, query) VALUES (?, ?, ?) "
+                    "ON CONFLICT(location_key) DO NOTHING", (key, kind, query)).rowcount
+            counts["links"] += db.execute(
+                "INSERT INTO source_links VALUES (?, ?, ?, ?) ON CONFLICT(source_release_id, source_row_id) DO NOTHING",
+                (release, row_id, key, "queued" if key is not None else kind)).rowcount
+    return counts
 
 
 def prepare_village_schema(db: sqlite3.Connection) -> None:
@@ -284,6 +302,16 @@ def prepare_priority_schema(db: sqlite3.Connection) -> None:
     if "priority" not in {row[1] for row in db.execute("PRAGMA table_info(locations)")}:
         db.execute("ALTER TABLE locations ADD COLUMN priority INTEGER NOT NULL DEFAULT 1")
     db.execute("CREATE INDEX IF NOT EXISTS locations_queue ON locations(status, priority)")
+
+
+def prepare_column_schema(db: sqlite3.Connection) -> None:
+    """Additive, idempotent: retry counts, providers and queue priority. Call inside a caller-owned transaction."""
+    columns = {row[1] for row in db.execute("PRAGMA table_info(locations)")}
+    if "retries" not in columns:
+        db.execute("ALTER TABLE locations ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
+    if "provider" not in columns:
+        db.execute("ALTER TABLE locations ADD COLUMN provider TEXT")
+    prepare_priority_schema(db)
 
 
 def set_priorities(db: sqlite3.Connection, rows: list[tuple[str, str]]) -> dict[int, int]:
@@ -320,16 +348,39 @@ def prioritize_addresses() -> dict[int, int]:
         return set_priorities(db, rows)
 
 
+def district_places(villages: list[dict]) -> dict[str, tuple[str, str]]:
+    # Addresses and boundary names may spell 臺 as 台; compare one spelling.
+    return {village["code"]: (village["county"].replace("台", "臺"), village["town"].replace("台", "臺"))
+            for village in villages}
+
+
+def in_district(query: str, code: str | None, status: str, places: dict[str, tuple[str, str]]) -> bool:
+    if status != "assigned" or code not in places:
+        return False
+    county, town = places[code]
+    text = query.replace("台", "臺")
+    if text.startswith(county + town):
+        return True
+    # A 新竹市/嘉義市 address may omit its district; then the text after the county must not name another town.
+    towns = {name for other, name in places.values() if other == county}
+    return text.startswith(county) and not any(text[len(county):].startswith(name) for name in towns)
+
+
 class VillageWriter:
     """Assigns a matched address under one verified boundary; called inside the lookup's own transaction."""
 
     def __init__(self, boundary: Boundary) -> None:
         self.sha = boundary.sha
         self.assigner = boundary.assigner
+        self.places = district_places(boundary.villages)
 
     def __call__(self, db: sqlite3.Connection, key: str, longitude: float, latitude: float) -> None:
         ((code, status),) = self.assigner.assign_pairs([(longitude, latitude)])
         db.execute(VILLAGE_UPSERT, (key, self.sha, longitude, latitude, code, status))
+
+    def accepts(self, query: str, longitude: float, latitude: float) -> bool:
+        ((code, status),) = self.assigner.assign_pairs([(longitude, latitude)])
+        return in_district(query, code, status, self.places)
 
 
 def quota_day(epoch: float) -> int:
@@ -342,19 +393,18 @@ def used_today(db: sqlite3.Connection, day: int) -> int:
 
 
 def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait, clock=time.time, kinds=KINDS,
-              village=None) -> bool:
+              village=None, guard=None) -> bool:
     """Return True after draining the queue, or False after an orderly stop.
 
     `village(db, key, longitude, latitude)`, when given, runs in the same transaction as a matched address result.
+    `guard(address, longitude, latitude)`, when given, can turn a matched address into a review.
     """
     with db:
-        # Lazy migration: states prepared before per-method cooldowns or retry counts lack these columns.
+        # Lazy migration: states prepared before per-method cooldowns, retry counts or providers lack these columns.
         db.execute("CREATE TABLE IF NOT EXISTS kind_gate (method TEXT PRIMARY KEY CHECK (method IN ('address', 'parcel')), "
                    "resume_at REAL NOT NULL)")
         db.executemany("INSERT OR IGNORE INTO kind_gate VALUES (?, 0)", [(kind,) for kind in KINDS])
-        if "retries" not in {row[1] for row in db.execute("PRAGMA table_info(locations)")}:
-            db.execute("ALTER TABLE locations ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
-        prepare_priority_schema(db)
+        prepare_column_schema(db)
         if db.execute("UPDATE locations SET status='unknown', checked_epoch=? WHERE status='in_flight'",
                       (clock(),)).rowcount:
             db.execute("UPDATE request_gate SET resume_at=max(resume_at, ?)", (clock() + COOLDOWN,))
@@ -398,8 +448,10 @@ def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait,
             db.execute("UPDATE locations SET status='in_flight' WHERE location_key=?", (key,))
             db.execute("INSERT INTO daily_usage VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET attempts=attempts+1", (day,))
         issue = None
+        provider = None
         try:
-            status, longitude, latitude = query(kind, address)
+            status, longitude, latitude, *rest = query(kind, address)
+            provider = rest[0] if rest else None
         except (AddressReview, ParcelReview) as exc:
             status, longitude, latitude = "review", None, None
             reviews[kind] += 1
@@ -411,7 +463,12 @@ def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait,
                 status = "unknown"
             longitude = latitude = None
         else:
-            reviews[kind] = 0
+            if guard is not None and kind == "address" and status == "matched" and not guard(address, longitude, latitude):
+                status, longitude, latitude = "review", None, None
+                reviews[kind] += 1
+                LOGGER.warning("MOA address checkpoint=review: point outside the address district")
+            else:
+                reviews[kind] = 0
         now = clock()
         resume_at = now + interval
         kind_resume = None
@@ -428,8 +485,8 @@ def run_queue(db: sqlite3.Connection, query, *, cap: int, interval: float, wait,
             kind_resume = max(kind_resume or 0, now + COOLDOWN)
             reviews[kind] = 0
         with db:
-            db.execute("UPDATE locations SET status=?, longitude=?, latitude=?, checked_epoch=?, retries=retries+? "
-                       "WHERE location_key=?", (status, longitude, latitude, now, deferred, key))
+            db.execute("UPDATE locations SET status=?, longitude=?, latitude=?, checked_epoch=?, retries=retries+?, provider=? "
+                       "WHERE location_key=?", (status, longitude, latitude, now, deferred, provider, key))
             db.execute("UPDATE locations SET status='unknown' WHERE location_key=? AND status='pending' AND retries>=?",
                        (key, MAX_RETRIES))
             db.execute("UPDATE request_gate SET resume_at=?", (resume_at,))
@@ -575,6 +632,73 @@ def backfill_villages(path: Path = STATE, boundary_path: Path = BOUNDARY) -> dic
     return dict(counts)
 
 
+def demote_out_of_district(db: sqlite3.Connection, sha: str, places: dict[str, tuple[str, str]]) -> int:
+    """Local only: mark matched addresses outside their own district as review; idempotent."""
+    with db:
+        rows = db.execute(
+            "SELECT g.location_key, g.query, v.village_code, v.status "
+            "FROM locations g LEFT JOIN location_villages v ON v.location_key = g.location_key "
+            "AND v.boundary_sha256 = ? AND v.longitude = g.longitude AND v.latitude = g.latitude "
+            "WHERE g.method = 'address' AND g.status = 'matched'", (sha,)).fetchall()
+        if any(status is None for *_, status in rows):
+            raise PilotError("Village cache missing or stale for matched addresses; run --backfill-villages first")
+        demoted = [(key,) for key, query, code, status in rows if not in_district(query, code, status, places)]
+        db.executemany("UPDATE locations SET status='review', longitude=NULL, latitude=NULL WHERE location_key=?", demoted)
+    return len(demoted)
+
+
+def merge_floors(db: sqlite3.Connection) -> dict[str, int]:
+    """Local only: fold floor-level address rows into one row per building; idempotent."""
+    counts = {"floor_rows": 0, "bases_seeded": 0, "bases_pending": 0, "links_moved": 0}
+    upsert = """INSERT INTO locations (location_key, method, query, status, longitude, latitude, checked_epoch, retries, priority)
+        VALUES (?, 'address', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(location_key) DO UPDATE SET
+        status = excluded.status, longitude = excluded.longitude, latitude = excluded.latitude,
+        checked_epoch = excluded.checked_epoch, retries = excluded.retries, priority = excluded.priority"""
+    with db:
+        prepare_column_schema(db)
+        # Columns: key, query, status, longitude, latitude, checked_epoch, retries, priority, rowid.
+        rows = db.execute("SELECT location_key, query, status, longitude, latitude, checked_epoch, retries, priority, rowid "
+                          "FROM locations WHERE method = 'address'").fetchall()
+        plain = {}
+        floors: dict[str, tuple[str, list[tuple]]] = {}
+        for row in rows:
+            base = building(row[1])
+            if base == row[1]:
+                plain[row[0]] = row
+            else:
+                floors.setdefault(location_key("address", base), (base, []))[1].append(row)
+        upserts, moves, members = [], [], []
+        for base_key, (base, floor) in floors.items():
+            existing = plain.get(base_key)
+            # Floors never move coordinates, so the building keeps the earliest matched point.
+            priority = min([row[7] for row in floor] + ([existing[7]] if existing else []))
+            matched = [row for row in floor if row[2] == "matched"]
+            if existing and existing[2] == "matched":
+                state = existing[2:7]
+            elif matched:
+                chosen = min(matched, key=lambda row: (row[5], row[8]))
+                state = ("matched", chosen[3], chosen[4], chosen[5], 0)
+                counts["bases_seeded"] += 1
+            # A failed building query (unknown/review) must not swallow floors that were never tried.
+            elif existing and not (existing[2] in ("unknown", "review") and any(row[2] == "pending" for row in floor)):
+                state = existing[2:7]
+            else:
+                state = ("pending", None, None, None, 0)
+                counts["bases_pending"] += 1
+            upserts.append((base_key, base, *state, priority))
+            moves.extend((base_key, row[0]) for row in floor)
+            members.extend((row[0],) for row in floor)
+        counts["floor_rows"] = len(members)
+        if upserts:
+            db.executemany(upsert, upserts)
+        if moves:
+            counts["links_moved"] = db.executemany("UPDATE source_links SET location_key = ? WHERE location_key = ?",
+                                                   moves).rowcount
+            db.executemany("DELETE FROM location_villages WHERE location_key = ?", members)
+            db.executemany("DELETE FROM locations WHERE location_key = ?", members)
+    return counts
+
+
 def run_live() -> None:
     cap, interval, timeout, token = live_settings()
     stop = Event()
@@ -591,7 +715,8 @@ def run_live() -> None:
             parcel = ArcGISHttp(token, endpoint=ENDPOINT, timeout=timeout)
             LOGGER.info("MOA locations started; daily cap=%d, interval=%.1fs", cap, interval)
             drained = run_queue(db, lambda kind, text: lookup(kind, text, address.fetch, parcel.fetch),
-                                cap=cap, interval=interval, wait=stop.wait, kinds=LIVE_KINDS, village=village)
+                                cap=cap, interval=interval, wait=stop.wait, kinds=LIVE_KINDS, village=village,
+                                guard=village.accepts)
             if drained:
                 export_snapshot(STATE)
                 LOGGER.info("MOA location queue drained; Parquet snapshots exported")
@@ -612,6 +737,12 @@ def main(argv=None) -> int:
                       help="assign villages for matched addresses under the current NLSC boundary (offline, local)")
     mode.add_argument("--prioritize", action="store_true",
                       help="queue addresses behind eligible LVR transactions first (offline; stop the worker first)")
+    mode.add_argument("--merge-floors", action="store_true",
+                      help="merge floor-level address rows into one row per building (offline; stop the worker first)")
+    mode.add_argument("--demote-out-of-district", action="store_true",
+                      help="mark matched addresses outside their own district as review (offline; stop the worker first)")
+    mode.add_argument("--enqueue-rent", action="store_true",
+                      help="queue rent addresses from the pinned rent releases (offline; stop the worker first)")
     args = cli.parse_args(argv)
     try:
         if args.prepare:
@@ -624,6 +755,32 @@ def main(argv=None) -> int:
         elif args.prioritize:
             counts = prioritize_addresses()
             print(f"MOA address queue: priority 0 (first)={counts.get(0, 0):,}; priority 1 (later)={counts.get(1, 0):,} pending")
+        elif args.merge_floors:
+            if not STATE.is_file():
+                raise PilotError("MOA location queue not prepared; run --prepare")
+            with open_writer(STATE) as db:
+                if not is_prepared(db):
+                    raise PilotError("MOA location queue not prepared; run --prepare")
+                counts = merge_floors(db)
+            print("Floor merge: " + " ".join(f"{key}={value:,}" for key, value in counts.items()))
+        elif args.demote_out_of_district:
+            if not STATE.is_file():
+                raise PilotError("MOA location queue not prepared; run --prepare")
+            boundary = checked_boundary(BOUNDARY)
+            with open_writer(STATE) as db:
+                if not is_prepared(db):
+                    raise PilotError("MOA location queue not prepared; run --prepare")
+                demoted = demote_out_of_district(db, boundary.sha, district_places(boundary.villages))
+            print(f"District check: demoted={demoted:,}")
+        elif args.enqueue_rent:
+            if not STATE.is_file():
+                raise PilotError("MOA location queue not prepared; run --prepare")
+            paths = release_paths(RENT_RELEASES)
+            with open_writer(STATE) as db:
+                if not is_prepared(db):
+                    raise PilotError("MOA location queue not prepared; run --prepare")
+                counts = enqueue(db, paths)
+            print("Rent queue: " + " ".join(f"{key}={value:,}" for key, value in counts.items()))
         elif args.status:
             with read_snapshot(STATE) as db:
                 print(status_report(db, time.time()))

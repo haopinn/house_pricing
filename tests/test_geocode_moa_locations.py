@@ -17,6 +17,8 @@ from scripts import moa_http_transport as http
 AREA = "臺北市不動產買賣"
 DISTRICT = "中山區"
 ADDRESS = "臺北市中山區樣本路4號"
+SECOND = "臺北市中山區樣本路6號"
+THIRD = "臺北市中山區樣本路7號"
 PARCEL = "臺北市中山區樣本段三小段0006-0000號"
 
 
@@ -34,7 +36,7 @@ class SourceTests(unittest.TestCase):
     def test_only_single_known_house_numbers_or_explicit_parcels_are_queued(self):
         for raw, expected in (
             (" 臺北市 中山區樣本路４號 ", ("address", ADDRESS)),
-            (ADDRESS + "五樓之２", ("address", ADDRESS + "五樓之2")),
+            (ADDRESS + "五樓之２", ("address", ADDRESS)),
             ("臺北市中山區樣本路三段6號", ("address", "臺北市中山區樣本路三段6號")),
             ("樣本段三小段０００６-００００地號", ("parcel", PARCEL)),
             (PARCEL, ("parcel", PARCEL)),
@@ -91,9 +93,9 @@ class ParserTests(unittest.TestCase):
     def test_address_match_requires_exact_returned_identity_and_4326_axes(self):
         here = {"Status": "定位成功", "Method": "ESRI", "address": ADDRESS.replace("4", "４"),
                 "wkid": 4326, "x": 121.534197434, "y": 25.066311781}
-        self.assertEqual(moa.parse_address(reply(here), ADDRESS), ("matched", 121.534197434, 25.066311781))
-        self.assertEqual(moa.parse_address(reply(here), ADDRESS + "五樓"), ("review", None, None))
-        self.assertEqual(moa.parse_address(reply({"Status": "查無資料"}), ADDRESS), ("no_match", None, None))
+        self.assertEqual(moa.parse_address(reply(here), ADDRESS), ("matched", 121.534197434, 25.066311781, "ESRI"))
+        self.assertEqual(moa.parse_address(reply(here), ADDRESS + "五樓"), ("review", None, None, None))
+        self.assertEqual(moa.parse_address(reply({"Status": "查無資料"}), ADDRESS), ("no_match", None, None, None))
         for bad, reason in ((here | {"wkid": 3826}, "wkid_ok=False"),
                             (here | {"x": here["y"], "y": here["x"]}, "coordinates_ok=False"),
                             (here | {"x": float("nan")}, "coordinates_ok=False")):
@@ -129,18 +131,18 @@ class ParserTests(unittest.TestCase):
             return reply(parcel_match())
 
         self.assertEqual(moa.lookup("parcel", PARCEL, lambda _: self.fail("called address API"), parcel_fetch),
-                         ("parcel_center", 121.5, 25.0))
+                         ("parcel_center", 121.5, 25.0, None))
         with self.assertRaises(moa.ParcelReview):
             moa.lookup("parcel", PARCEL, None, lambda _: reply({"Status": False}))
         empty = {"Status": True, "ExceptionMessage": "", "ReturnDescription": "回傳查詢地籍", "ReturnResult": []}
-        self.assertEqual(moa.lookup("parcel", PARCEL, None, lambda _: reply(empty)), ("no_match", None, None))
+        self.assertEqual(moa.lookup("parcel", PARCEL, None, lambda _: reply(empty)), ("no_match", None, None, None))
 
         def address_fetch(fields):
             self.assertEqual(fields, {"address": ADDRESS, "wkid": "4326", "f": "pjson"})
             return reply({"Status": "查無資料"})
 
         self.assertEqual(moa.lookup("address", ADDRESS, address_fetch, lambda _: self.fail("called parcel fallback")),
-                         ("no_match", None, None))
+                         ("no_match", None, None, None))
 
     def test_parcel_contract_errors_do_not_echo_untrusted_labels_or_results(self):
         data = parcel_match() | {"ReturnDescription": "fixture-only: " + PARCEL}
@@ -200,7 +202,7 @@ class WorkerTests(unittest.TestCase):
         return moa.run_queue(db, lookup, cap=cap, interval=3, wait=wait or self.clock.wait, clock=self.clock, **kwargs)
 
     def test_attempt_cap_is_shared_between_methods_and_survives_restart(self):
-        self.prepare([ADDRESS, PARCEL, ADDRESS + "二樓"])
+        self.prepare([ADDRESS, PARCEL, SECOND])
         calls = []
 
         def lookup(kind, address):
@@ -215,7 +217,7 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(self.run_queue(db, lookup, cap=1))
             self.assertEqual(db.execute("SELECT attempts FROM daily_usage ORDER BY day").fetchall(), [(1,), (1,), (1,)])
         self.assertEqual(calls, [("address", ADDRESS, start), ("parcel", PARCEL, start + 60),
-                                 ("address", ADDRESS + "二樓", start + 60 + moa.SECONDS_PER_DAY)])
+                                 ("address", SECOND, start + 60 + moa.SECONDS_PER_DAY)])
 
     def test_ambiguous_parcel_is_reviewed_once_and_next_parcel_is_matched(self):
         second = PARCEL.replace("0006", "0007")
@@ -332,7 +334,7 @@ class WorkerTests(unittest.TestCase):
                              [("address", 0), ("parcel", 0)])
 
     def test_address_review_does_not_stop_queue_and_repeated_reviews_persist_cooldown(self):
-        addresses = (ADDRESS, ADDRESS + "二樓", ADDRESS + "三樓")
+        addresses = (ADDRESS, SECOND, THIRD)
         self.prepare(addresses)
         start = self.clock()
         calls = []
@@ -379,7 +381,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(calls, [("parcel", start), ("address", start + 600)])
 
     def test_known_address_transient_retries_but_timeout_does_not_retry_same_target(self):
-        self.prepare([ADDRESS, ADDRESS + "二樓"])
+        self.prepare([ADDRESS, SECOND])
         calls = []
 
         def lookup(_, address):
@@ -395,7 +397,7 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(self.run_queue(db, lookup))
             self.assertEqual(db.execute("SELECT status FROM locations ORDER BY rowid").fetchall(),
                              [("unknown",), ("matched",)])
-        self.assertEqual(calls, [(ADDRESS, start), (ADDRESS, start + 350), (ADDRESS + "二樓", start + 650)])
+        self.assertEqual(calls, [(ADDRESS, start), (ADDRESS, start + 350), (SECOND, start + 650)])
 
     def test_interrupted_reservation_is_not_replayed_and_remains_charged(self):
         self.prepare([PARCEL, ADDRESS])
@@ -454,7 +456,7 @@ class WorkerTests(unittest.TestCase):
             read_env.assert_not_called()
 
     def test_prioritized_addresses_run_first_and_unmatched_input_fails_closed(self):
-        second = ADDRESS + "二樓"
+        second = SECOND
         self.prepare([ADDRESS, PARCEL, second, second])
         release = "sha256-" + "a" * 64
         calls = []
@@ -495,7 +497,7 @@ class ServiceTests(unittest.TestCase):
         paths = [write_main(self.root, "a", [("01", ADDRESS), ("02", "樣本段三小段0006-0000地號"),
                                               ("03", ADDRESS + "等共有部分"), ("04", None)]),
                  write_main(self.root, "b", [("01", "臺北市中山區樣本路４號"), ("02", PARCEL),
-                                              ("03", other_address), ("04", ADDRESS + "二樓")])]
+                                              ("03", other_address), ("04", SECOND)])]
         calls = []
 
         def transport(token, *, endpoint, timeout):
@@ -524,7 +526,7 @@ class ServiceTests(unittest.TestCase):
         with (patch.object(moa, "release_paths", return_value=paths),
               patch.object(moa, "live_settings", return_value=(10, 3, 20, "fixture-only")),
               patch.object(moa, "ArcGISHttp", side_effect=transport), patch.object(moa, "run_queue", side_effect=run_part),
-              patch.object(moa, "checked_boundary", return_value=SimpleNamespace(sha="0" * 64, assigner=None)),
+              patch.object(moa, "checked_boundary", return_value=SimpleNamespace(sha="0" * 64, villages=[], assigner=None)),
               contextlib.redirect_stdout(io.StringIO()) as out):
             self.assertEqual(moa.main(["--dry-run"]), 0)
             self.assertFalse(self.state.exists())
@@ -538,7 +540,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(pl.read_parquet(parquet).filter(pl.col("status") == "pending").height, 3)
             self.assertEqual(moa.main(["--execute"]), 0)
         self.assertEqual(calls, [(http.ADDRESS_ENDPOINT, ADDRESS), (http.ENDPOINT, PARCEL),
-                                 (http.ADDRESS_ENDPOINT, other_address), (http.ADDRESS_ENDPOINT, ADDRESS + "二樓")])
+                                 (http.ADDRESS_ENDPOINT, other_address), (http.ADDRESS_ENDPOINT, SECOND)])
         self.assertNotIn(ADDRESS, out.getvalue())
         self.assertNotIn("fixture-only", out.getvalue())
         geocodes = pl.read_parquet(parquet)

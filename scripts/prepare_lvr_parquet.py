@@ -20,6 +20,8 @@ import polars as pl
 from scripts.download_lvr_sales import DEFAULT_OUTPUT_DIR, validate_archive
 
 DEFAULT_PARQUET_ROOT = Path("data/parquet/moi_lvr/sales")
+# Rent stays out of the sales tree: sales readers glob sales*/ and expect the four sales tables.
+DEFAULT_RENT_ROOT = Path("data/parquet/moi_lvr/rent")
 PARSER_VERSION = "0.1.0"
 TABLE_SCHEMA = {
     "main": "schema-main.csv",
@@ -28,6 +30,12 @@ TABLE_SCHEMA = {
     "park": "schema-park.csv",
 }
 TABLE_FILES = {"main": "main.parquet", "build": "build.parquet", "land": "land.parquet", "park": "park.parquet"}
+COHORTS = {
+    # Regular resale (買賣) files; presale (_b) and rent (_c) never match this pattern.
+    "sales": (r"[a-z]_lvr_land_a(?:_(?:build|land|park))?\.csv", TABLE_SCHEMA, TABLE_FILES),
+    # Rent (租賃) main table only.
+    "rent": (r"[a-z]_lvr_land_c\.csv", {"main": "schema-main-rent.csv"}, {"main": "main.parquet"}),
+}
 RESERVED_COLUMNS = {
     "source_release_id",
     "source_file",
@@ -55,13 +63,8 @@ def _table_type(filename: str) -> str:
     return "main"
 
 
-def _is_resale_file(filename: str) -> bool:
-    """Select only regular resale (`_lvr_land_a`) files, excluding presale/rent."""
-    return re.fullmatch(
-        r"[a-z]_lvr_land_a(?:_(?:build|land|park))?\.csv",
-        Path(filename).name,
-        flags=re.IGNORECASE,
-    ) is not None
+def _is_cohort_file(filename: str, file_regex: str) -> bool:
+    return re.fullmatch(file_regex, Path(filename).name, flags=re.IGNORECASE) is not None
 
 
 def _load_manifest(archive: zipfile.ZipFile) -> list[dict[str, str]]:
@@ -140,7 +143,7 @@ def _read_table_file(
     )
 
 
-def _verify_existing(output_dir: Path, source_sha256: str) -> dict[str, Any]:
+def _verify_existing(output_dir: Path, source_sha256: str, cohort: str) -> dict[str, Any]:
     manifest_path = output_dir / "manifest.json"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -148,6 +151,9 @@ def _verify_existing(output_dir: Path, source_sha256: str) -> dict[str, Any]:
         raise RuntimeError(f"existing Parquet release manifest is unreadable: {manifest_path}") from exc
     if manifest.get("source_sha256") != source_sha256:
         raise RuntimeError(f"existing Parquet release has a different source hash: {output_dir}")
+    # Releases written before the cohort field existed are all sales; one ZIP must not serve two cohorts.
+    if manifest.get("cohort", "sales") != cohort:
+        raise RuntimeError(f"existing Parquet release has a different cohort: {output_dir}")
     for table, record in manifest.get("tables", {}).items():
         parquet_path = output_dir / record["file"]
         if not parquet_path.is_file() or sha256_file(parquet_path) != record.get("sha256"):
@@ -157,17 +163,21 @@ def _verify_existing(output_dir: Path, source_sha256: str) -> dict[str, Any]:
 
 def convert_archive_to_parquet(
     archive_path: Path,
-    parquet_root: Path = DEFAULT_PARQUET_ROOT,
+    parquet_root: Path | None = None,
+    cohort: str = "sales",
 ) -> dict[str, Any]:
     """Validate the ZIP, convert each Manifest CSV to a typed-string Parquet table."""
+    if cohort not in COHORTS:
+        raise ValueError(f"unknown cohort {cohort!r}; expected one of {sorted(COHORTS)}")
+    file_regex, table_schema, table_files = COHORTS[cohort]
     archive_path = Path(archive_path)
     source_sha256 = sha256_file(archive_path)
     source_release_id = f"sha256-{source_sha256}"
-    parquet_root = Path(parquet_root)
+    parquet_root = Path(parquet_root or (DEFAULT_PARQUET_ROOT if cohort == "sales" else DEFAULT_RENT_ROOT))
     parquet_root.mkdir(parents=True, exist_ok=True)
     output_dir = parquet_root / source_release_id
     if output_dir.exists():
-        return _verify_existing(output_dir, source_sha256)
+        return _verify_existing(output_dir, source_sha256, cohort)
 
     with archive_path.open("rb") as archive_file:
         archive_summary = validate_archive(archive_file, regular_sales_only=True)
@@ -179,19 +189,19 @@ def convert_archive_to_parquet(
         table_sources: dict[str, list[str]] = defaultdict(list)
         with zipfile.ZipFile(archive_path) as archive:
             manifest_rows = _load_manifest(archive)
-            for table, schema_filename in TABLE_SCHEMA.items():
+            for table, schema_filename in table_schema.items():
                 schemas[table] = _load_schema_fields(archive, schema_filename)
 
             ingested_at_utc = datetime.now(timezone.utc).isoformat()
             for item in manifest_rows:
                 filename = item["name"]
-                if Path(filename).suffix.casefold() != ".csv" or not _is_resale_file(filename):
+                if Path(filename).suffix.casefold() != ".csv" or not _is_cohort_file(filename, file_regex):
                     continue
                 table = _table_type(filename)
-                expected_schema = TABLE_SCHEMA[table]
+                expected_schema = table_schema[table]
                 if item["schema"].casefold() != expected_schema.casefold():
                     raise ValueError(
-                        f"resale file {filename!r} references {item['schema']!r}; "
+                        f"{cohort} file {filename!r} references {item['schema']!r}; "
                         f"expected {expected_schema!r}"
                     )
                 frame = _read_table_file(
@@ -206,7 +216,7 @@ def convert_archive_to_parquet(
                 table_sources[table].append(filename)
 
         table_manifest: dict[str, Any] = {}
-        for table, parquet_filename in TABLE_FILES.items():
+        for table, parquet_filename in table_files.items():
             table_frames = frames.get(table, [])
             if not table_frames:
                 raise ValueError(f"no source CSV files found for required table {table!r}")
@@ -229,6 +239,7 @@ def convert_archive_to_parquet(
             "source_archive": archive_path.name,
             "source_sha256": source_sha256,
             "parser_version": PARSER_VERSION,
+            "cohort": cohort,
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "archive_validation": archive_summary,
             "tables": table_manifest,
@@ -249,7 +260,8 @@ def convert_archive_to_parquet(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, help="validated source ZIP; defaults to the newest local ZIP")
-    parser.add_argument("--parquet-root", type=Path, default=DEFAULT_PARQUET_ROOT)
+    parser.add_argument("--parquet-root", type=Path, help="defaults to the cohort's own root")
+    parser.add_argument("--cohort", choices=list(COHORTS), default="sales")
     args = parser.parse_args(argv)
     archive_path = args.archive
     if archive_path is None:
@@ -257,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         if not candidates:
             parser.error("no local source ZIP; run scripts/download_lvr_sales.py first or pass --archive")
         archive_path = candidates[-1]
-    result = convert_archive_to_parquet(archive_path, args.parquet_root)
+    result = convert_archive_to_parquet(archive_path, args.parquet_root, cohort=args.cohort)
     manifest = result["manifest"]
     print(f"status: {result['status']}")
     print(f"release: {manifest['source_release_id']}")
