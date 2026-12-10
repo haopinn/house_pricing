@@ -25,9 +25,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.live import Captured, LiveSource
 from app.p0a import ChatFailure, apply_private_headers, pi_classify, point_collection, require_same_origin_json, schema_json
+from app.pin_investigation import PinRequest, investigate, live_pin_query
 from scripts.geocode_moa_locations import STATE, release_paths
 from scripts.p0b_data import (BOUNDARY, BOUNDARY_VERSION, Boundary, BuildError, TransactionCohort, load_boundary,
                               read_located, taipei_today)
+from scripts.pin_valuation_data import raw_archives
 
 ASSETS = Path(__file__).resolve().parent
 YEARS = tuple(range(2022, 2027))
@@ -181,7 +183,8 @@ def live_source(boundary: Boundary, mains: list[Path], state: Path = STATE) -> L
 
 
 def create_app(source: LiveSource, boundary: Boundary,
-               classifier: Callable[[Question], IntentResult] | None = None) -> FastAPI:
+               classifier: Callable[[Question], IntentResult] | None = None, *,
+               pin_query: Callable[[PinRequest, date], dict] | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
@@ -234,6 +237,16 @@ def create_app(source: LiveSource, boundary: Boundary,
         captured = source.capture(village_code)
         return {"revision": captured.revision, **scope_view(names, captured.data, village_code)}
 
+    @app.post("/api/pin-investigation")
+    def pin_investigation(body: PinRequest, request: Request):
+        require_same_origin_json(request)
+        today = taipei_today()
+        try:
+            result = pin_query(body, today) if pin_query is not None else investigate(None, body, today)
+        except Exception:
+            raise HTTPException(503, "落釘調查資料暫時無法使用。") from None
+        return JSONResponse(result)
+
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):
         require_same_origin_json(request)
@@ -255,13 +268,21 @@ def create_app(source: LiveSource, boundary: Boundary,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve the P0b village explorer over loopback.")
     parser.add_argument("--port", type=int, default=8000)
+    pin_source = parser.add_mutually_exclusive_group()
+    pin_source.add_argument("--pin-model", type=Path, help="approved pin model JSON (file, no MLflow)")
+    pin_source.add_argument("--pin-registry", action="store_true",
+                            help="serve the champion of each market from data/mlflow; markets without one abstain")
+    parser.add_argument("--presale-points", type=Path, help="official presale point CSV")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     try:
         boundary = load_boundary(BOUNDARY)
-        source = live_source(boundary, release_paths(), STATE)
+        mains = release_paths()
+        source = live_source(boundary, mains, STATE)
         source.capture()
+        pin_query = live_pin_query(mains, raw_archives(), STATE, presale_points=args.presale_points,
+                                   model_path=args.pin_model, registry=args.pin_registry)
     except BuildError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -271,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         print(f"ERROR: P0b 資料無法載入（{type(error).__name__}）。", file=sys.stderr)
         return 1
-    uvicorn.run(create_app(source, boundary, classify_chat), host="127.0.0.1", port=args.port,
+    uvicorn.run(create_app(source, boundary, classify_chat, pin_query=pin_query), host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
     return 0
 

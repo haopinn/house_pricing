@@ -6,6 +6,7 @@ __pycache__/
 .ipynb_checkpoints/
 *.py[cod]
 data/
+/app/static/backtest-residuals.geojson
 *.duckdb
 target/
 dbt_packages/

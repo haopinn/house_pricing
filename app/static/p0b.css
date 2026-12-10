@@ -1,6 +1,18 @@
 #hint { font-weight: 700; }
+#residual-options { margin-block-start: .25rem; }
+#residual-model { max-inline-size: 100%; font: inherit; font-size: .85rem; }
+.residual-key { display: flex; flex-wrap: wrap; gap: .15rem .45rem; margin: .2rem 0; padding: 0; list-style: none; font-size: .72rem; }
+.residual-key li { display: flex; align-items: center; gap: .18rem; }
+.residual-key span { inline-size: .62rem; block-size: .62rem; border: 1px solid #31565255; }
+.residual-key li:nth-child(1) span { background: #d7efea; }
+.residual-key li:nth-child(2) span { background: #93cbbf; }
+.residual-key li:nth-child(3) span { background: #4d9c8d; }
+.residual-key li:nth-child(4) span { background: #14594e; }
+#residual-status { font-size: .78rem; }
+.residual-popup p { margin: .2rem 0; }
+.residual-popup table { white-space: nowrap; }
 #village-picker { margin-block-start: .4rem; max-inline-size: 100%; font: inherit; }
-#village {
+#village, #pin-panel {
   position: absolute;
   z-index: 1;
   inset-block-start: .75rem;
@@ -10,14 +22,27 @@
   overflow: auto;
   overscroll-behavior: contain;
 }
-#village[hidden] { display: none; }
+#village[hidden], #pin-panel[hidden] { display: none; }
+body.pin-on #village { display: none; }
+#pin-toggle, #pin-center, #pin-clear, #pin-submit { padding: .3rem .55rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .8rem; cursor: pointer; }
+#pin-toggle { margin-block-start: .4rem; }
+#pin-toggle[aria-pressed="true"], #pin-submit { background: #285d4f; color: #fff; }
+#pin-toggle:disabled, #pin-submit:disabled { opacity: .55; cursor: default; }
+#pin-form label { display: grid; gap: .2rem; margin-block: .45rem; font-size: .85rem; }
+#pin-form [hidden] { display: none; }
+#pin-form input, #pin-form select { font: inherit; inline-size: 100%; box-sizing: border-box; }
+#pin-panel .disclosure, #pin-panel figcaption { font-size: .8rem; }
+#pin-panel figure { margin-inline: 0; }
+#pin-chart { display: block; inline-size: 100%; block-size: 190px; }
+#pin-panel table { font-size: .8rem; }
+.investigation-marker { inline-size: 22px; block-size: 22px; border-radius: 50%; background: #1f5f9e; border: 3px solid #fff; box-shadow: 0 0 0 2px #1f5f9e; cursor: grab; }
 .village-head { display: flex; align-items: start; justify-content: space-between; gap: .5rem; }
 .village-head h2 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
 #clear-selection { flex: none; padding: .3rem .55rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .8rem; cursor: pointer; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #b8571f; outline-offset: 2px; }
 
 @media (max-width: 48rem) {
-  #village {
+  #village, #pin-panel {
     inset-block: auto 1.75rem;
     inset-inline: .75rem;
     inline-size: auto;

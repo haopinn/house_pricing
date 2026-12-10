@@ -28,6 +28,42 @@
 - **2026-12-03 即時版驗收：** 8000 的 P0b 在同一程序內從 23,196 增至 23,198 筆唯一落里的已定位成交（16 個 LVR 批次，2022–2026 年）。Chromium 核對選里、實際 Pi 回答與年度筆數，並確認舊報表路由回 404。兩個服務也以合成資料驗證第五筆定位提交後的地圖與摘要更新。
 - **2026-12-03 村里範圍讀取驗收（正式 MOA 狀態的私有副本，16 個 LVR 批次，約 5.1 萬列已定位連結）：** 3,969 個有成交的村里，村里讀取與全量讀取的年度 n、中位數、筆數 0 不一致，加總 23,643 筆與全量相同。村里一次讀取加彙總中位數 22 ms、p95 27 ms、最大 120 ms。全量讀取中位數（5 次）由 467 ms 降為 316 ms。新 index 建立 0.10 s、約 4.9 MB；回填每批 2,000 筆中位數 2.5 ms。Chromium 以本機 stub 分類器核對選里、問答、清除後重讀全臺點；實際 Pi 問答因 Codex 用量上限未通過驗收。正式環境套用後，8000 的 `/api/scope`（固定 10 村、3 輪共 30 次）中位數由 525 ms 降為 25 ms，最大由 974 ms 降為 32 ms，各村已定位筆數沒有少於套用前。
 
+### P0b 落釘調查（③–⑥、⑧）
+
+私有地圖可放置或拖曳圖釘，查詢雙北 1 公里內近五年的住宅大樓與華廈。成屋每次查詢以一次唯讀 SQLite 交易取得附近已提交的 MOA 點位，再關聯既有成交 Parquet。地圖彙總點、季度中位數及 95% 信賴區間共用同一查詢結果。預售價格沿用本機 ZIP，點位取自當次讀取的官方 CSV。服務啟動可選用經核准的模型參數。
+
+訓練資料包供離線重現與回測。重跑同一版資料時可傳入原資料包及新模型檔名。使用更新資料時先建置新包，再指定新模型檔。回測通過的鎖版參數可用 `--pin-model` 載入，呈現經校準的 80% 單戶預測區間。
+
+```sh
+uv run --locked --extra p0b python -m scripts.pin_valuation_data build --output data/pin-valuation-next
+uv run --locked --extra p0b --with 'scikit-learn==1.9.1' python -m scripts.pin_valuation_model --data data/pin-valuation-next --output data/pin-valuation-next/model.json
+uv run --locked --extra p0b python -m app.p0b --pin-model data/pin-valuation-next/model.json
+```
+
+#### 本機 MLflow 登錄與監測（M04 紀錄）
+
+使用 `--extra mlflow`（MLflow 與 scikit-learn）。追蹤與登錄存於 `data/mlflow/mlflow.db`，成品存於 `data/mlflow/artifacts`，與 MOA SQLite 分開。每個市場各一個 run，記錄資料 SHA-256、git commit、參數、診斷、holdout MAE、列數、覆蓋率與方差參數；失敗或不可用的建置也會留下 run（`--no-mlflow` 可略過）。只有 `published` 的模型會註冊為 `pin-valuation-resale` 或 `pin-valuation-presale`，成品是結構化 JSON，不使用 pickle。
+
+```sh
+# train: one run per market; the JSON output is unchanged
+uv run --locked --extra p0b --extra mlflow python -m scripts.pin_valuation_model --data data/pin-valuation-next --output data/pin-valuation-next/model.json
+# UI (loopback only): serve the champion of each market; a market without one abstains
+uv run --locked --extra p0b --extra mlflow python -m app.p0b --pin-registry
+# promote a qualified version to champion (rejects absent, unqualified or altered artifacts)
+uv run --locked --extra mlflow python -m scripts.pin_mlflow promote --market resale --version 3
+uv run --locked --extra mlflow python -m scripts.pin_mlflow status
+# rollback: restore the champion recorded in previous_champion
+uv run --locked --extra mlflow python -m scripts.pin_mlflow rollback --market resale
+# manual monitoring sync: logs completed days only; re-running logs nothing new
+uv run --locked --extra mlflow python -m scripts.pin_mlflow monitor-sync
+# MLflow UI, loopback only, run in the foreground and stop with Ctrl-C
+uv run --locked --extra mlflow mlflow ui --backend-store-uri sqlite:///$PWD/data/mlflow/mlflow.db --host 127.0.0.1 --port 5000
+```
+
+`--pin-registry` 與 `--pin-model` 互斥。監測只存當日每市場、模型版本、狀態的筆數、區間寬度總和與耗時總和，不含座標、識別碼或數值。這些數字只描述服務流量，不是實際準確度；實際準確度要等成交實際價格揭露後另行評估。
+
+取得可使用的官方含座標批次後，將點位標準化為 UTF-8 CSV。啟動服務和建置訓練資料包時皆可指定 `--presale-points`。欄位依序為 `county,record_id,trade_date,longitude,latitude,known_on,project_key`。座標採 WGS84，日期採 `YYYY-MM-DD`，`known_on` 為可驗證的點位可見日。同一建案沿用同一組 `project_key`。按縣市、案件編號和成交日精確配對。交易可見日以原始批次下載日保守認定。
+
 ## P1：先補分布，再擴 Visualization V0.1（⑥–⑧）
 
 先把季度表延伸成 **P50 線 + P25–P75 帶**，再以資料量足夠的屋型或地區加入 **Box Plot**。區間描述成交價格分布，不是信賴區間，也不是同一物件的漲幅。分組或跨期比較要顯示各組 `n`、單位與篩選，避免把成交組成差異解讀成價格變動。

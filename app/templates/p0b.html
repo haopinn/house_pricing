@@ -9,7 +9,9 @@
   <link rel="stylesheet" href="/static/p0a.css">
   <link rel="stylesheet" href="/static/p0b.css">
   <script src="/static/maplibre/maplibre-gl.js" defer></script>
+  <script src="/static/p0b-residuals.js" defer></script>
   <script src="/static/p0b.js" defer></script>
+  <script src="/static/p0b-pin.js" defer></script>
 </head>
 <body>
 <main>
@@ -20,12 +22,26 @@
       <p id="map-status" role="status">正在載入成交點…</p>
       <p id="hint">放大後點選村里</p>
       <select id="village-picker" aria-label="選擇村里" hidden></select>
+      <button type="button" id="pin-toggle" aria-pressed="false" aria-controls="pin-panel" disabled>落釘調查</button>
     </header>
     <fieldset id="map-layers" class="card" hidden>
       <legend>圖層</legend>
       <label><input type="checkbox" value="transactions" checked><span class="point-key" aria-hidden="true"></span>成交點</label>
       <label><input type="checkbox" value="density" aria-describedby="density-key" checked><span class="cluster-key" aria-hidden="true"></span>成交密度</label>
       <p id="density-key">圓圈數字是成交筆數。點擊可放大。</p>
+      <label><input type="checkbox" value="backtest-residuals" aria-controls="residual-options">2023 估價誤差</label>
+      <div id="residual-options" hidden>
+        <select id="residual-model" aria-label="估價誤差模型">
+          <option value="extra_trees">Extra Trees（含座標）</option>
+          <option value="kriging">Ridge＋Kriging</option>
+        </select>
+        <p>行政區 MAE（萬元／坪）</p>
+        <ul class="residual-key">
+          <li><span></span>&lt;5</li><li><span></span>5–&lt;10</li>
+          <li><span></span>10–&lt;20</li><li><span></span>≥20</li>
+        </ul>
+        <p id="residual-status" role="status"></p>
+      </div>
     </fieldset>
   </div>
   <section id="village" class="card" aria-labelledby="village-title" hidden>
@@ -47,6 +63,44 @@
       </div>
       <p id="answer" role="status"></p>
     </section>
+  </section>
+  <section id="pin-panel" class="card" aria-labelledby="pin-title" hidden>
+    <div class="village-head">
+      <h2 id="pin-title">落釘調查</h2>
+      <button type="button" id="pin-clear">清除</button>
+    </div>
+    <p>調查圖釘周圍 1 公里內近五年的成交。</p>
+    <button type="button" id="pin-center">用地圖中心</button>
+    <form id="pin-form" novalidate>
+      <label>交易類型
+        <select id="pin-market" name="market">
+          <option value="resale">成屋</option>
+          <option value="presale">預售屋</option>
+        </select>
+      </label>
+      <label>建物型態
+        <select id="pin-type" name="building_type">
+          <option value="highrise">住宅大樓（11 層含以上有電梯）</option>
+          <option value="midrise">華廈（10 層含以下有電梯）</option>
+        </select>
+      </label>
+      <label>扣車位面積（坪）<input id="pin-area" name="area_ping" type="number" min="0" step="any" value="40" required></label>
+      <label>房數<input id="pin-rooms" name="rooms" type="number" min="0" step="1" value="3" required></label>
+      <label id="pin-age-label">屋齡（年）<input id="pin-age" name="age_years" type="number" min="0" step="any" value="2" required></label>
+      <button type="submit" id="pin-submit">送出查詢</button>
+    </form>
+    <p id="pin-status" role="status" aria-live="polite"></p>
+    <figure>
+      <canvas id="pin-chart" width="640" height="320" role="img"
+              aria-label="落釘範圍季度中位數走勢與 95% 區間，今日估值與 80% 區間"></canvas>
+      <figcaption id="pin-legend">深色線為季度成交中位數，淺色帶為中位數的 95% 信賴區間。橘色點為今日估價與 80% 單戶預測區間。</figcaption>
+    </figure>
+    <table>
+      <caption>落釘範圍季度統計</caption>
+      <thead><tr><th scope="col">季度</th><th scope="col">n</th><th scope="col">位置數</th><th scope="col">中位數（萬元/坪）</th><th scope="col">95% 區間</th></tr></thead>
+      <tbody id="pin-quarters"></tbody>
+    </table>
+    <p class="disclosure">統計推估，非正式鑑價。</p>
   </section>
 </main>
 </body>
