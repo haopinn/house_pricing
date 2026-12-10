@@ -15,7 +15,21 @@ from app.analysis_chat import DEFAULT_QUERY, PATCH_SCHEMA, PROMPT, Patch, interp
 from app.p0a import MODEL, ChatFailure, pi_classify
 
 GOLDEN = Path(__file__).with_name("golden.json")
-REGUESS = PROMPT + "\n以下是整段對話。請輸出最後一句問題完整的查詢條件，包含前面已經說過而且仍然有效的條件。"
+def _swap(text: str, *pairs: tuple[str, str]) -> str:
+    for before, after in pairs:
+        if text.count(before) != 1:
+            raise ValueError("PROMPT changed: update the reguess wording")
+        text = text.replace(before, after)
+    return text
+
+
+# The same prompt with the "only what changed" instructions turned into "everything so far", so the comparison is fair.
+REGUESS = _swap(
+    PROMPT,
+    ("你只輸出這一句話要改的查詢條件", "訊息是到目前為止的整段對話。你輸出回答最後一句時，目前有效的完整查詢條件，包含前面說過而且沒有被改掉的條件"),
+    ("沒有提到的欄位一律回傳 null，代表沿用目前條件。", "整段對話都沒有提到的欄位才回傳 null，代表用預設值（60 個月、三種屋型、1000 公尺）。最後一句超出範圍時，intent 填 unsupported。"),
+    ("換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。", "填目前要問的事；最後一句只調整條件時，沿用前面問的事。"),
+)
 
 
 def reguess(history: list[str]) -> Patch:

@@ -166,9 +166,8 @@
     if (series.length > 1) svg.append(askLegend(series, pad));
     askAxes(svg, pad, ticks, yAt, askNum, '萬元/坪');
     const step = Math.max(1, Math.ceil(n / 5));
-    xs.forEach((label, i) => {
-      if (i % step === 0) svg.append(askSvgText(xAt(i), ASK_H - pad.b + 14, label, { 'text-anchor': 'middle' }));
-    });
+    askXLabels(svg, xs.map((label, i) => ({ x: xAt(i), text: label, shown: i % step === 0 || i === n - 1 }))
+      .filter((item) => item.shown), ASK_H - pad.b + 14);
 
     for (const item of series) {
       const color = askColor(item);
@@ -217,9 +216,7 @@
 
     const svg = askSvg(chart.title);
     askAxes(svg, pad, [0, 0.25, 0.5, 0.75, 1], yAt, percent, '累積占比');
-    for (const tick of xTicks) {
-      svg.append(askSvgText(xAt(tick), ASK_H - pad.b + 14, askNum(tick), { 'text-anchor': 'middle' }));
-    }
+    askXLabels(svg, xTicks.map((tick) => ({ x: xAt(tick), text: askNum(tick) })), ASK_H - pad.b + 14);
     svg.append(askSvgText(ASK_W - pad.r, ASK_H - 4, '萬元', { 'text-anchor': 'end' }));
 
     const d = points.map(([price, share], i) => `${i ? 'L' : 'M'}${xAt(price)} ${yAt(share)}`).join('');
@@ -228,20 +225,185 @@
 
     if (chart.budget_wan != null) {
       const x = xAt(chart.budget_wan);
-      const onRight = x > (pad.l + ASK_W - pad.r) / 2;
+      // Left of the line the curve is lower, so the label goes at the top; right of it the curve is higher, so the bottom.
+      const leftOfLine = x > (pad.l + ASK_W - pad.r) / 2;
       const share = chart.share == null ? '' : ` ${percent(chart.share)}`;
       svg.append(askSvgEl('line', { x1: x, x2: x, y1: pad.t, y2: ASK_H - pad.b, stroke: ASK_MUTED,
         'stroke-width': 1, 'stroke-dasharray': '4 3' }));
-      svg.append(askSvgText(onRight ? x - 4 : x + 4, pad.t + 12, `${askNum(chart.budget_wan)} 萬元以內${share}`,
-        { 'text-anchor': onRight ? 'end' : 'start', fill: ASK_INK }));
+      svg.append(askSvgText(leftOfLine ? x - 4 : x + 4, leftOfLine ? pad.t + 12 : ASK_H - pad.b - 6,
+        `${askNum(chart.budget_wan)} 萬元以內${share}`, { 'text-anchor': leftOfLine ? 'end' : 'start', fill: ASK_INK }));
     }
 
     const rows = points.map(([price, share]) => [askNum(price), percent(share)]);
     return [svg, askTable(['價格（萬元）', '累積占比'], rows)];
   }
 
+  // Width of a label in viewBox units: ASCII glyphs are about 6.5 wide at 11px, CJK about 11.
+  function askTextWidth(text) {
+    let width = 0;
+    for (const ch of String(text)) width += ch.charCodeAt(0) < 128 ? 6.5 : 11;
+    return width;
+  }
+
+  // Labels from left to right, each centred on its x. The last one is anchored to its end when it would pass
+  // the right edge, and left out when that would overlap the label before it.
+  function askXLabels(svg, labels, y) {
+    let right = -Infinity;
+    labels.forEach(({ x, text }, index) => {
+      const width = askTextWidth(text);
+      const edge = index === labels.length - 1 && x + width / 2 > ASK_W;
+      const left = edge ? x - width : x - width / 2;
+      if (left < right + 4) return;
+      svg.append(askSvgText(x, y, text, { 'text-anchor': edge ? 'end' : 'middle' }));
+      right = edge ? x : x + width / 2;
+    });
+  }
+
+  function askBoxChart(chart) {
+    const boxes = chart.boxes || [];
+    const color = askColor(chart);
+    const pad = askPadding(false);
+    const values = boxes.flatMap((box) => [box.p10, box.p90]).filter((v) => v != null);
+    const ticks = values.length ? askTicks(Math.min(...values), Math.max(...values)) : askTicks(0, 1);
+    const yAt = askLinear(ticks[0], ticks[ticks.length - 1], ASK_H - pad.b, pad.t);
+    const slot = (ASK_W - pad.l - pad.r) / Math.max(1, boxes.length);
+    const width = Math.min(24, slot * 0.5);
+    const labelY = ASK_H - pad.b + 14;
+
+    const svg = askSvg(chart.title);
+    askAxes(svg, pad, ticks, yAt, askNum, '萬元/坪');
+    boxes.forEach((box, i) => {
+      const cx = pad.l + slot * (i + 0.5);
+      if (box.median == null) {
+        svg.append(askSvgText(cx, (pad.t + ASK_H - pad.b) / 2, '樣本不足', { 'text-anchor': 'middle', 'font-size': 10 }));
+      } else {
+        const tip = `${box.label}：中位數 ${askNum(box.median)} 萬元/坪；中間一半 ${askNum(box.p25)}–${askNum(box.p75)}；` +
+          `10%–90% ${askNum(box.p10)}–${askNum(box.p90)}；n ${box.n}`;
+        svg.append(askTitled(askSvgEl('line', { x1: cx, x2: cx, y1: yAt(box.p90), y2: yAt(box.p10),
+          stroke: color, 'stroke-width': 1 }), tip));
+        svg.append(askTitled(askSvgEl('rect', { x: cx - width / 2, y: yAt(box.p75), width,
+          height: yAt(box.p25) - yAt(box.p75), fill: color, 'fill-opacity': 0.15, stroke: color,
+          'stroke-width': 2 }), tip));
+        svg.append(askTitled(askSvgEl('line', { x1: cx - width / 2, x2: cx + width / 2, y1: yAt(box.median),
+          y2: yAt(box.median), stroke: color, 'stroke-width': 2 }), tip));
+      }
+      svg.append(askSvgText(cx, labelY, box.label, { 'text-anchor': 'middle', fill: ASK_INK }));
+      svg.append(askSvgText(cx, labelY + 12, `n ${box.n}`, { 'text-anchor': 'middle' }));
+    });
+    const cell = (v) => (v == null ? '—' : askNum(v));
+    const rows = boxes.map((box) => [box.label, box.n, cell(box.p10), cell(box.p25), cell(box.median),
+      cell(box.p75), cell(box.p90)]);
+    return [svg, askEl('p', '盒子是中間一半的成交，線段是 10%–90%。', 'ask-note'),
+      askTable(['屋型', 'n', 'P10', 'P25', '中位數', 'P75', 'P90'], rows)];
+  }
+
+  function askHistChart(chart) {
+    const bins = chart.bins || [];
+    const pad = askPadding(false);
+    const ticks = askTicks(0, Math.max(1, ...bins.map((bin) => bin.n)));
+    const yAt = askLinear(ticks[0], ticks[ticks.length - 1], ASK_H - pad.b, pad.t);
+    const slot = (ASK_W - pad.l - pad.r) / Math.max(1, bins.length);
+    const color = askColor(chart);
+    const range = (bin) => (bin.to == null ? `${askNum(bin.from)} 萬元以上` : `${askNum(bin.from)}–${askNum(bin.to)} 萬元`);
+    const base = yAt(0);
+    const gap = 2;
+
+    const svg = askSvg(chart.title);
+    askAxes(svg, pad, ticks, yAt, askNum, '筆');
+    bins.forEach((bin, i) => {
+      const x0 = pad.l + slot * i + gap / 2;
+      const x1 = pad.l + slot * (i + 1) - gap / 2;
+      const top = yAt(bin.n);
+      // Rounded top corners, square on the baseline.
+      const radius = Math.min(4, (x1 - x0) / 2, base - top);
+      const d = `M${x0} ${base}V${top + radius}Q${x0} ${top} ${x0 + radius} ${top}H${x1 - radius}` +
+        `Q${x1} ${top} ${x1} ${top + radius}V${base}Z`;
+      svg.append(askTitled(askSvgEl('path', { d, fill: color }), `${range(bin)}：${askNum(bin.n)} 筆`));
+    });
+    const edges = bins.map((bin, i) => ({ x: pad.l + slot * i, bin, i })).filter(({ i }) => i % 2 === 0);
+    askXLabels(svg, edges.map(({ x, bin, i }) => ({
+      x, text: i === bins.length - 1 ? `${askNum(bin.from)}+` : askNum(bin.from),
+    })), ASK_H - pad.b + 14);
+    return [svg, askTable(['成交總價', 'n'], bins.map((bin) => [range(bin), bin.n]))];
+  }
+
+  function askBarsChart(chart) {
+    const groups = chart.groups || [];
+    const values = groups.flatMap((group) => group.bars.map((bar) => bar.value)).filter((v) => v != null);
+    const ticks = askTicks(Math.min(0, ...values), Math.max(0, ...values));
+    // Legend from the first group with two bars; one line per entry so long names do not collide.
+    const legend = (groups.find((group) => group.bars.length > 1) || { bars: [] }).bars;
+    const pad = { ...askPadding(false), t: 22 + 14 * legend.length };
+    const yAt = askLinear(ticks[0], ticks[ticks.length - 1], ASK_H - pad.b, pad.t);
+    const y0 = yAt(0);
+    const slot = (ASK_W - pad.l - pad.r) / Math.max(1, groups.length);
+    const labelY = ASK_H - pad.b + 14;
+
+    const svg = askSvg(chart.title);
+    legend.forEach((bar, i) => {
+      svg.append(askSvgEl('rect', { x: pad.l, y: 3 + 14 * i, width: 9, height: 9, fill: askColor(bar) }));
+      svg.append(askSvgText(pad.l + 13, 11 + 14 * i, bar.name, { fill: ASK_INK }));
+    });
+    askAxes(svg, pad, ticks, yAt, askNum, chart.unit);
+    svg.append(askSvgEl('line', { x1: pad.l, x2: ASK_W - pad.r, y1: y0, y2: y0, stroke: ASK_MUTED, 'stroke-width': 1 }));
+    groups.forEach((group, gi) => {
+      const k = group.bars.length;
+      const width = Math.min(24, Math.max(2, (slot * 0.7 - 2 * (k - 1)) / k));
+      const total = k * width + 2 * (k - 1);
+      const center = pad.l + slot * (gi + 0.5);
+      group.bars.forEach((bar, bi) => {
+        const x = center - total / 2 + bi * (width + 2);
+        const tip = `${bar.name}：${bar.value == null ? '樣本不足' : `${askNum(bar.value)} 萬元/坪`}，n ${bar.n}`;
+        if (bar.value == null) {
+          svg.append(askTitled(askSvgText(x + width / 2, y0 - 4, '樣本不足', { 'text-anchor': 'middle',
+            'font-size': 9 }), tip));
+          return;
+        }
+        const yv = yAt(bar.value);
+        svg.append(askTitled(askSvgEl('rect', { x, y: Math.min(y0, yv), width, height: Math.abs(yv - y0),
+          fill: askColor(bar) }), tip));
+        // The value sits at the tip: above a positive bar, below a negative one.
+        const above = bar.value >= 0;
+        svg.append(askSvgText(x + width / 2, above ? yv - 3 : yv + 10, askNum(bar.value),
+          { 'text-anchor': 'middle', fill: ASK_INK, 'font-size': 10 }));
+      });
+      const per = Math.max(2, Math.floor(slot / 11));
+      const lines = [];
+      for (let i = 0; i < group.label.length; i += per) lines.push(group.label.slice(i, i + per));
+      lines.slice(0, 2).forEach((line, li) => {
+        svg.append(askSvgText(center, labelY + 12 * li, line, { 'text-anchor': 'middle', fill: ASK_INK }));
+      });
+    });
+    const rows = groups.flatMap((group) => group.bars.map((bar) => [group.label, bar.name, bar.n,
+      bar.value == null ? '樣本不足' : askNum(bar.value)]));
+    return [svg, askTable(['分組', '長條', 'n', '萬元/坪'], rows)];
+  }
+
+  function askScatterChart(chart) {
+    const points = chart.points || [];
+    if (!points.length) return [askEl('p', '樣本不足', 'ask-note')];
+    const pad = askPadding(false);
+    const ages = askTicks(0, Math.max(...points.map(([age]) => age)));
+    const prices = askTicks(Math.min(...points.map(([, price]) => price)), Math.max(...points.map(([, price]) => price)));
+    const xAt = askLinear(ages[0], ages[ages.length - 1], pad.l, ASK_W - pad.r);
+    const yAt = askLinear(prices[0], prices[prices.length - 1], ASK_H - pad.b, pad.t);
+    const color = askColor(chart);
+
+    const svg = askSvg(chart.title);
+    askAxes(svg, pad, prices, yAt, askNum, chart.unit);
+    askXLabels(svg, ages.map((tick) => ({ x: xAt(tick), text: askNum(tick) })), ASK_H - pad.b + 14);
+    svg.append(askSvgText(ASK_W - pad.r, ASK_H - 4, chart.x_label, { 'text-anchor': 'end' }));
+    for (const [age, price] of points) {
+      svg.append(askTitled(askSvgEl('circle', { cx: xAt(age), cy: yAt(price), r: 3, fill: color, stroke: 'none',
+        'fill-opacity': 0.45 }), `${askNum(age)} 年，${askNum(price)} 萬元/坪`));
+    }
+    const rows = points.map(([age, price]) => [askNum(age), askNum(price)]);
+    return [svg, askTable(['屋齡（年）', '單價（萬元/坪）'], rows)];
+  }
+
   // Dispatch by chart kind. Add a kind by adding one entry here.
-  const ASK_CHARTS = { line: askLineChart, ecdf: askEcdfChart };
+  const ASK_CHARTS = { line: askLineChart, ecdf: askEcdfChart, box: askBoxChart, hist: askHistChart,
+    bars: askBarsChart, scatter: askScatterChart };
 
   function askChart(chart) {
     if (!chart || !Object.hasOwn(ASK_CHARTS, chart.kind)) return null;

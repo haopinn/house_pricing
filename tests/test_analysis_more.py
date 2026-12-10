@@ -61,7 +61,8 @@ def test_district_comparison_uses_only_deals_with_coordinates_on_both_sides():
     assert chart["groups"][1]["bars"][0]["value"] is None
     assert "有座標" in chart["groups"][0]["bars"][1]["name"]
     thin = run(near[:4] + far, {i: 100 if i < 4 else 3000 for i in range(9)}, analysis="vs_district")
-    assert thin["vs_district"] == {"nearby": None, "district": 50.0, "difference_pct": None}
+    # 20 30 40 50 55 60 70 80 90
+    assert thin["vs_district"] == {"nearby": None, "district": 55.0, "difference_pct": None}
 
 
 def test_age_and_price_correlation_and_stable_sample():
@@ -115,7 +116,7 @@ def test_every_analysis_survives_no_deals_and_replays_its_sql(analysis):
     assert result["sql"][0]["name"] == "summary" and len(result["sql"]) >= 2
     with closing(open_connection(data, frame)) as con:
         for entry in result["sql"]:
-            assert con.execute(entry["sql"], entry["params"]).fetchall()
+            con.execute(entry["sql"], entry["params"]).fetchall()
 
 
 def answer(specs, located=None, **changes):

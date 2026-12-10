@@ -51,11 +51,12 @@ ANALYSIS_NAMES = {"summary": "房價概況", "trend": "歷史走勢", "by_type":
                   "budget": "預算涵蓋", "vs_district": "與行政區比較", "age_price": "屋齡與單價",
                   "new_build": "新成屋上漲", "estimate": "合理價估算"}
 TYPE_NAMES = {"apartment": "公寓", "midrise": "華廈", "highrise": "住宅大樓"}
+ASK_TOPICS = "房價概況、歷史走勢、屋型價差、總價分布、預算能涵蓋多少成交、與行政區比較、屋齡與單價、新成屋影響、合理價估算"
 UNSUPPORTED = {
     "no_rent_data": "目前沒有租賃資料，無法比較租金。",
     "other_place": "請把圖釘移到想查的位置再問。",
     "forecast": "只提供歷史成交統計，不預測未來價格。",
-    "out_of_scope": "這個問題不在目前支援的分析範圍。目前可以問：房價概況、歷史走勢、預算能涵蓋多少成交。",
+    "out_of_scope": f"這個問題不在目前支援的分析範圍。目前可以問：{ASK_TOPICS}。",
 }
 OUTSIDE = "這個位置不在目前支援的範圍（雙北）。請把圖釘移到臺北市或新北市內再問。"
 
@@ -81,7 +82,7 @@ def merge(query: dict, patch: Patch) -> tuple[dict, list[str]]:
 
 def missing_text(query: dict) -> str | None:
     if query["analysis"] is None:
-        return "請問您想看哪一項分析？例如房價概況、歷史走勢或預算能涵蓋多少成交。"
+        return f"請問您想看哪一項分析？目前可以問：{ASK_TOPICS}。"
     if query["analysis"] == "budget" and query["budget_wan"] is None:
         return "請提供預算金額（萬元），例如 1500。"
     if query["analysis"] == "estimate":
@@ -112,7 +113,7 @@ def radius_text(radius_m: int) -> str:
 
 
 def scope_text(scope: dict, nearby: bool) -> str:
-    text = f"{scope['label']} {scope['n']} 筆" if nearby else f"{scope['label']}成交 {scope['n']} 筆"
+    text = f"{scope['label']} {fmt(scope['n'])} 筆" if nearby else f"{scope['label']}成交 {fmt(scope['n'])} 筆"
     if scope["median"] is not None:
         text += f"，單價中位數 {fmt(scope['median'])} 萬元/坪"
     if scope["flag"]:
@@ -149,31 +150,114 @@ def trend_answer(result: dict, query: dict) -> str:
 
 def share_text(scope: dict) -> str:
     share = scope["share_within_budget"]
-    return "樣本不足" if share is None else pct(share)
+    if share is None:
+        return "樣本不足"
+    return pct(share) + ("（樣本不足）" if scope["flag"] else "")
 
 
 def budget_answer(result: dict, query: dict) -> str:
     nearby, district = result["scopes"]["nearby"], result["scopes"]["district"]
     return (f"{fmt(query['budget_wan'])} 萬元以內的成交占比：{nearby['label']} {share_text(nearby)}，"
-            f"{district['label']} {share_text(district)}（{district['n']} 筆）。")
+            f"{district['label']} {share_text(district)}（{fmt(district['n'])} 筆）。")
 
 
-ANSWERS = {"summary": summary_answer, "trend": trend_answer, "budget": budget_answer}
+def total_text(scope: dict) -> str:
+    if scope["total_median"] is None:
+        return f"{scope['label']}樣本不足（{fmt(scope['n'])} 筆）"
+    head = scope["label"] if scope["label"].endswith("成交") else f"{scope['label']}成交"
+    return (f"{head}總價中位數 {fmt(scope['total_median'])} 萬元，中間一半落在 "
+            f"{fmt(scope['total_p25'])}–{fmt(scope['total_p75'])} 萬元（{fmt(scope['n'])} 筆）")
 
 
-def filter_rows(query: dict, changed: list[str], touched: list[str], patch: dict) -> list[dict]:
+def total_hist_answer(result: dict, query: dict) -> str:
+    scopes = result["scopes"]
+    return "；".join(total_text(scopes[name]) for name in ("nearby", "district")) + "。"
+
+
+def by_type_answer(result: dict, query: dict) -> str:
+    chart = result["chart"]
+    if chart["kind"] != "box":
+        return "這個範圍沒有成交，無法比較屋型。"
+    parts = []
+    for box in chart["boxes"]:
+        if box["median"] is None:
+            parts.append(f"{box['label']} 樣本不足")
+        else:
+            parts.append(f"{box['label']} {fmt(box['median'])} 萬元/坪")
+    label = result["scopes"][chart["scope"]]["label"]
+    text = f"{label}：{'、'.join(parts)}。"
+    medians = [box["median"] for box in chart["boxes"] if box["median"] is not None]
+    if len(medians) >= 2:
+        text += f"最高比最低多 {fmt(round((max(medians) / min(medians) - 1) * 100, 1))}%。"
+    return text
+
+
+def vs_district_answer(result: dict, query: dict) -> str:
+    vs = result["vs_district"]
+    tail = "兩邊都只算有座標的成交。"
+    if vs["nearby"] is None or vs["district"] is None:
+        return f"樣本不足，無法比較。{tail}"
+    district = result["scopes"]["district"]["label"]
+    diff = vs["difference_pct"]
+    direction = "高" if diff >= 0 else "低"
+    return (f"附近單價中位數 {fmt(vs['nearby'])} 萬元/坪，比{district}{direction} {fmt(abs(diff))}%"
+            f"（行政區 {fmt(vs['district'])} 萬元/坪）。{tail}")
+
+
+def age_price_answer(result: dict, query: dict) -> str:
+    ap = result["age_price"]
+    label = result["scopes"][ap["scope"]]["label"]
+    if ap["correlation"] is None:
+        return f"{label}樣本不足（{fmt(ap['n'])} 筆），不計相關係數。"
+    corr = ap["correlation"]
+    if corr <= -0.1:
+        shape = "屋齡越高，單價通常越低"
+    elif corr >= 0.1:
+        shape = "屋齡越高，單價通常越高"
+    else:
+        shape = "沒有明顯的線性關係"
+    return f"{label}的屋齡與單價相關係數為 {fmt(corr)}（{fmt(ap['n'])} 筆），{shape}。這是關聯，不代表因果。"
+
+
+def new_build_answer(result: dict, query: dict) -> str:
+    nb = result["new_build"]
+    district = result["scopes"]["district"]["label"]
+    excluded = (f"另有 {fmt(result['excluded_missing_age'])} 筆缺完工年月未納入，"
+                "推測多為新成屋，結果可能低估新成屋的影響。")
+    if nb["change"] is None:
+        return f"{district}近 {result['window_months']} 個月的樣本不足，無法拆解。{excluded}"
+    previous, recent = nb["previous"], nb["recent"]
+    text = (f"{district}近 12 個月平均單價 {fmt(recent['mean'])} 萬元/坪，前 12 個月 {fmt(previous['mean'])}，"
+            f"變動 {fmt(nb['change'])}。新成屋（屋齡 2 年內）占比從 {pct(previous['new_share'])} "
+            f"到 {pct(recent['new_share'])}。")
+    if nb["change"] <= 0:
+        text += "這段期間沒有上漲。"
+    elif nb["mix_effect"] > nb["price_effect"]:
+        text += f"上漲主要來自新成屋占比增加（{fmt(nb['mix_effect'])}），同類房價變動貢獻 {fmt(nb['price_effect'])}。"
+    else:
+        text += f"上漲主要不是來自新成屋占比（{fmt(nb['mix_effect'])}），同類房價變動貢獻 {fmt(nb['price_effect'])}。"
+    return text + excluded
+
+
+ANSWERS = {"summary": summary_answer, "trend": trend_answer, "budget": budget_answer,
+           "by_type": by_type_answer, "total_hist": total_hist_answer, "vs_district": vs_district_answer,
+           "age_price": age_price_answer, "new_build": new_build_answer}
+
+
+def filter_rows(query: dict, changed: list[str], touched: list[str], patch: dict, months: int) -> list[dict]:
     rows = [("分析", ANALYSIS_NAMES.get(query["analysis"], "未指定"), "analysis"),
-            ("期間", f"近 {query['months']} 個月", "months"),
+            ("期間", f"近 {months} 個月", "months"),
             ("屋型", "、".join(TYPE_NAMES[t] for t in query["building_types"]), "building_types"),
             ("半徑", radius_text(query["radius_m"]), "radius_m")]
-    if query["budget_wan"] is not None:
+    if query["analysis"] == "budget" and query["budget_wan"] is not None:
         rows.append(("預算", f"{fmt(query['budget_wan'])} 萬元", "budget_wan"))
-    if query["area_ping"] is not None:
-        rows.append(("坪數", f"{fmt(query['area_ping'])} 坪", "area_ping"))
-    if query["age_years"] is not None:
-        rows.append(("屋齡", f"{fmt(query['age_years'])} 年", "age_years"))
-    if query["rooms"] is not None:
-        rows.append(("房數", f"{query['rooms']} 房", "rooms"))
+    if query["analysis"] == "estimate":
+        if query["area_ping"] is not None:
+            rows.append(("坪數", f"{fmt(query['area_ping'])} 坪", "area_ping"))
+        if query["age_years"] is not None:
+            rows.append(("屋齡", f"{fmt(query['age_years'])} 年", "age_years"))
+        if query["rooms"] is not None:
+            rows.append(("房數", f"{query['rooms']} 房", "rooms"))
     return [{"label": label, "value": value,
              "origin": ("本輪修改" if field in changed else "本輪指定" if patch[field] is not None
                         else "沿用" if field in touched else "預設")}
@@ -187,6 +271,7 @@ def not_run() -> list[dict]:
 def evidence(state: dict, trace: list[dict]) -> list[dict]:
     query, result = state["current"], state.get("result")
     ran = result is not None
+    months = result["window_months"] if ran else query["months"]
     if ran:
         place, scopes = result["place"], result["scopes"]
         spatial = [
@@ -198,11 +283,11 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
             {"label": "查詢表", "value": "located_deals（內政部實價登錄成屋，雙北）"},
             {"label": "季包", "value": f"{result['releases']} 份"},
             {"label": "座標來源", "value": "MOA 門牌定位"}]
-        sample = [{"label": s["label"], "value": f"{s['n']} 筆" + (f"（{s['flag']}）" if s["flag"] else "")}
+        sample = [{"label": s["label"], "value": f"{fmt(s['n'])} 筆" + (f"（{s['flag']}）" if s["flag"] else "")}
                   for s in (scopes["nearby"], scopes["district"])]
         sample += [
             {"label": "行政區定位率", "value": pct(result["coverage"]) if result["coverage"] is not None else "無資料"},
-            {"label": "缺屋齡而未納入", "value": f"{result['excluded_missing_age']} 筆"}]
+            {"label": "缺屋齡而未納入", "value": f"{fmt(result['excluded_missing_age'])} 筆"}]
         freshness = [
             {"label": "最近成交日", "value": result["latest_trade_date"] or "無資料"},
             {"label": "季包下載日", "value": result["captured_on"] or "無資料"},
@@ -213,7 +298,8 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
         {"title": "Generated SQL", "sql": result["sql"] if ran else []},
         {"title": "Spatial Scope", "items": spatial},
         {"title": "Data Sources & Tables", "items": sources},
-        {"title": "Applied Filters", "items": filter_rows(query, state["changed"], state["touched"], state["patch"])},
+        {"title": "Applied Filters",
+         "items": filter_rows(query, state["changed"], state["touched"], state["patch"], months)},
         {"title": "Sample Size", "items": sample},
         {"title": "Data Freshness", "items": freshness},
         {"title": "Model Version", "items": [
