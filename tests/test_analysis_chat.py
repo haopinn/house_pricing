@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 import app.p0a as p0a
 import app.p0b as p0b
-from app.analysis_chat import DEFAULT_QUERY, PATCH_SCHEMA, Conversation, Patch, interpret_question, merge
+from app.analysis_chat import DEFAULT_QUERY, PATCH_SCHEMA, Conversation, Patch, interpret_question, merge, pct
 from app.analysis_query import analyze
 from app.p0a import MODEL, ChatFailure
 from scripts.moa_villages import load_boundary
@@ -169,6 +169,11 @@ def test_naming_a_default_value_is_not_shown_as_inherited():
     assert filters(first)["期間"] == ("近 60 個月", "本輪指定")
     second = chat.ask(first["thread_id"], "500 公尺", LON, LAT)
     assert filters(second)["期間"] == ("近 60 個月", "沿用") and filters(second)["半徑"] == ("500 公尺", "本輪修改")
+
+
+def test_percent_rounds_like_the_chart():
+    # JavaScript's Math.round rounds halves up; Python's round() would turn 24.5 into 24.
+    assert [pct(v) for v in (0.245, 0.255, 0.005, 0.0, 1.0)] == ["25%", "26%", "1%", "0%", "100%"]
 
 
 def test_merge_is_canonical():

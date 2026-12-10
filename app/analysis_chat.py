@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import time
 from typing import Annotated, Literal, TypedDict
 from uuid import uuid4
@@ -105,7 +106,8 @@ def fmt(value: float) -> str:
 
 
 def pct(value: float) -> str:
-    return f"{round(value * 100)}%"
+    # Halves round up, as Math.round does in the chart, so the answer and the chart show the same number.
+    return f"{math.floor(value * 100 + 0.5)}%"
 
 
 def radius_text(radius_m: int) -> str:
