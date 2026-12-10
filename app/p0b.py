@@ -53,12 +53,15 @@ class ChatRequest(BaseModel):
     question_id: Question
 
 
-class AskRequest(BaseModel):
+class PinPoint(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    thread_id: str | None = Field(default=None, max_length=64)
-    question: str
     longitude: float = Field(ge=-180, le=180, allow_inf_nan=False)
     latitude: float = Field(ge=-90, le=90, allow_inf_nan=False)
+
+
+class AskRequest(PinPoint):
+    thread_id: str | None = Field(default=None, max_length=64)
+    question: str
 
     @field_validator("question")
     @classmethod
@@ -204,7 +207,8 @@ def live_source(boundary: Boundary, mains: list[Path], state: Path = STATE) -> L
 def create_app(source: LiveSource, boundary: Boundary,
                classifier: Callable[[Question], IntentResult] | None = None, *,
                pin_query: Callable[[PinRequest, date], dict] | None = None,
-               conversation: Conversation | None = None) -> FastAPI:
+               conversation: Conversation | None = None,
+               pin_overview: Callable[[float, float, date], dict | None] | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
@@ -267,6 +271,17 @@ def create_app(source: LiveSource, boundary: Boundary,
             raise HTTPException(503, "落釘調查資料暫時無法使用。") from None
         return JSONResponse(result)
 
+    @app.post("/api/pin-overview")
+    def overview_of_pin(body: PinPoint, request: Request):
+        require_same_origin_json(request)
+        if pin_overview is None:
+            raise HTTPException(503, "尚未設定落釘摘要。")
+        try:
+            result = pin_overview(body.longitude, body.latitude, taipei_today())
+        except Exception:
+            raise HTTPException(503, "落釘摘要暫時無法使用。") from None
+        return {"status": "outside"} if result is None else {"status": "ok", **result}
+
     @app.post("/api/ask")
     def ask(body: AskRequest, request: Request):
         require_same_origin_json(request)
@@ -320,8 +335,8 @@ def main(argv: list[str] | None = None) -> int:
         model = load_hedonic(args.hedonic)
         if args.hedonic is not None and model is None:
             print("WARNING: 回歸模型無法使用，估價功能停用。", file=sys.stderr)
-        conversation = Conversation(interpret_question, LiveAnalysis(mains, archives, STATE, boundary, model=model),
-                                    taipei_today)
+        live = LiveAnalysis(mains, archives, STATE, boundary, model=model)
+        conversation = Conversation(interpret_question, live, taipei_today)
     except BuildError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -331,7 +346,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         print(f"ERROR: P0b 資料無法載入（{type(error).__name__}）。", file=sys.stderr)
         return 1
-    uvicorn.run(create_app(source, boundary, classify_chat, pin_query=pin_query, conversation=conversation),
+    uvicorn.run(create_app(source, boundary, classify_chat, pin_query=pin_query, conversation=conversation,
+                           pin_overview=live.overview),
                 host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
     return 0

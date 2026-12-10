@@ -17,6 +17,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
+from app.pin_investigation import RADIUS_M, overview, window_start
 from scripts.hedonic_model import predict_log
 from scripts.moa_villages import Boundary
 from scripts.pin_valuation_data import (
@@ -146,6 +147,13 @@ def open_connection(book: DealBook, points: pl.DataFrame) -> duckdb.DuckDBPyConn
     """)
     return con
 
+
+OVERVIEW = """SELECT trade_date, price_wan_ping, x, y
+FROM located_deals
+WHERE x IS NOT NULL
+  AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
+  AND trade_date BETWEEN $start AND $end
+ORDER BY deal_id"""
 
 # Both scopes in one CTE. Nearby ignores district; district includes deals without a point.
 SCOPED = """WITH scoped AS (
@@ -588,6 +596,19 @@ class LiveAnalysis:
             points_checked_at=_checked_at(epoch),
         )
         return result
+
+    def overview(self, longitude: float, latitude: float, today: date) -> dict | None:
+        """Shown when a pin is placed: five years of located deals within 1 km, the same deals the chat counts."""
+        place = locate_pin(self._boundary, longitude, latitude)
+        if place is None:
+            return None
+        points, _epoch = read_points(self._state)
+        with closing(open_connection(self._book(today), points)) as con:
+            found = con.execute(OVERVIEW, {"px": place["x"], "py": place["y"], "radius_m": RADIUS_M,
+                                           "start": window_start(today), "end": today}).fetchall()
+        rows = [{"trade_date": day, "price_wan_ping": price, "x": x, "y": y, "location_group": (round(x), round(y))}
+                for day, price, x, y in found]
+        return overview(rows, place["x"], place["y"], today)
 
 
 def _checked_at(epoch: float | None) -> str | None:

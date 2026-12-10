@@ -26,8 +26,11 @@ def page(tmp_path):
 def test_panel_markup(page):
     session, html = page
     panel = html[html.index('id="pin-panel"'):]
-    for removed in ("pin-form", "pin-center", "pin-chart", "pin-quarters", "用地圖中心", "近五年的成交"):
+    for removed in ("pin-form", "pin-center", "用地圖中心", "近五年的成交", "送出查詢"):
         assert removed not in html
+    overview = panel[panel.index('id="pin-overview"'):]     # shown by itself once a pin is placed
+    for kept in ('id="pin-summary"', 'id="pin-chart"', 'id="pin-quarters"', "落釘範圍季度統計"):
+        assert kept in overview
     assert re.search(r'<p[^>]*id="pin-status"[^>]*role="status"', panel) and "非正式鑑價" in panel
     textarea = re.search(r'<textarea[^>]*id="ask-input"[^>]*>', panel).group()
     assert 'maxlength="200"' in textarea and "required" in textarea

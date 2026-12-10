@@ -86,6 +86,18 @@
       <p id="ask-status" role="status" aria-live="polite"></p>
       <ol id="ask-log"></ol>
     </section>
+    <section id="pin-overview" aria-label="落釘範圍成交摘要" hidden>
+      <p id="pin-summary" role="status" aria-live="polite"></p>
+      <figure>
+        <canvas id="pin-chart" width="640" height="320" role="img" aria-label="落釘範圍季度中位數走勢與 95% 區間"></canvas>
+        <figcaption>深色線為季度成交中位數，淺色帶為中位數的 95% 信賴區間。</figcaption>
+      </figure>
+      <table>
+        <caption>落釘範圍季度統計</caption>
+        <thead><tr><th scope="col">季度</th><th scope="col">n</th><th scope="col">位置數</th><th scope="col">中位數（萬元/坪）</th><th scope="col">95% 區間</th></tr></thead>
+        <tbody id="pin-quarters"></tbody>
+      </table>
+    </section>
     <p class="disclosure">統計推估，非正式鑑價。</p>
   </section>
 </main>

@@ -179,6 +179,13 @@ def _range(x0: float, y0: float) -> dict:
          "geometry": {"type": "Polygon", "coordinates": [ring]}}]}
 
 
+def overview(rows: list[dict], x0: float, y0: float, today: date) -> dict:
+    """History around a pin without an estimate. Rows: trade_date, price_wan_ping, x, y, location_group."""
+    return {"n": len(rows), "sites": len({row["location_group"] for row in rows}),
+            "latest_trade_date": max((row["trade_date"] for row in rows)).isoformat() if rows else None,
+            "points": _points(rows), "range": _range(x0, y0), "quarters": _quarters(window_start(today), today, rows)}
+
+
 def _estimate(models: ApprovedModels, request: PinRequest, rows: list[dict], x0: float, y0: float,
               today: date) -> dict | None:
     model = models.markets.get(request.market)

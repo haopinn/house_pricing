@@ -66,7 +66,7 @@ uv run --locked --extra mlflow mlflow ui --backend-store-uri sqlite:///$PWD/data
 
 ### P0b 落釘多輪問答
 
-落釘後可用自然語言連續追問雙北成屋成交。模型（Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。落釘面板自 2026-12-10 起只留問答，原本的查詢表單與季度圖表已移除，`/api/pin-investigation` 保留。
+落釘後可用自然語言連續追問雙北成屋成交。模型（Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。落釘面板自 2026-12-10 起移除查詢表單，一落釘就顯示 1 公里內近五年成交的季度圖表（公寓、華廈、住宅大樓，與問答同一份資料，`/api/pin-overview`）。`/api/pin-investigation` 保留。
 
 ```sh
 # 訓練可解釋回歸（既有檔案不覆寫）
