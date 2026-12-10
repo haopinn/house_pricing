@@ -45,11 +45,13 @@ def test_panel_markup(page):
 
 def test_deal_details_are_wired_and_never_inject_markup(page):
     _, html = page
-    assert html.index("p0b-deals.js") < html.index("/static/p0b.js") and "雙擊" in html
+    assert html.index("p0b-deals.js") < html.index("/static/p0b.js") and "點一下看明細" in html and "雙擊" not in html
     script = (STATIC / "p0b-deals.js").read_text(encoding="utf-8")
     for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "setHTML", "document.write", "eval("):
         assert banned not in script
-    assert "/api/deals" in script and "dblclick" in script and "preventDefault" in script
+    assert "/api/deals" in script and "雙擊" not in script
+    for name in ("p0b-deals.js", "p0b.js", "p0b-pin.js"):     # one click opens the details, with no wait for a second
+        assert "dblclick" not in (STATIC / name).read_text(encoding="utf-8")
     if node := shutil.which("node"):
         for name in ("p0b-deals.js", "p0b.js"):
             assert subprocess.run([node, "--check", str(STATIC / name)], capture_output=True).returncode == 0

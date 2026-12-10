@@ -1,9 +1,9 @@
-// Hover a transaction dot for a short summary; double-click it for every deal at that spot. Dots carry no data of
-// their own, so both ask the server about the dot's coordinate.
+// Hover a transaction dot for a short summary; click it for every deal at that spot. Dots carry no data of their
+// own, so both ask the server about the dot's coordinate.
 (() => {
   const DOTS = 'transactions';
   const HOVER_MS = 150;
-  let last = { key: null, reply: null }; // the dot asked about most recently, so hover then double-click asks once
+  let last = { key: null, reply: null }; // the dot asked about most recently, so hover then click asks once
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -40,7 +40,7 @@
     }
     box.append(element('strong', `${data.n} 筆成交`));
     box.append(element('p', `最近 ${data.deals[0].date ?? '日期不明'}：${price(data.deals[0])}`));
-    box.append(element('p', '雙擊看明細', 'deal-hint'));
+    box.append(element('p', '點一下看明細', 'deal-hint'));
     return box;
   }
 
@@ -62,7 +62,8 @@
 
   function attach(map) {
     const hover = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 8 });
-    const opened = new maplibregl.Popup({ maxWidth: '330px', offset: 8 });
+    // Closed by hand below: closeOnClick would also close the details just opened by clicking another dot.
+    const opened = new maplibregl.Popup({ maxWidth: '330px', offset: 8, closeOnClick: false });
     let hoverKey = null;
     let hoverTimer = null;
     let openedKey = null;
@@ -95,14 +96,16 @@
           const data = await load(place);
           if (hoverKey === key) hover.setLngLat(place).setDOMContent(summary(data)).addTo(map);
         } catch {
-          // A failed hover stays quiet; double-clicking shows the reason.
+          // A failed hover stays quiet; clicking shows the reason.
         }
       }, HOVER_MS);
     });
     map.on('mouseleave', DOTS, endHover);
 
-    map.on('dblclick', DOTS, async (event) => {
-      event.preventDefault(); // no double-click zoom on a dot
+    map.on('click', (event) => {
+      if (!map.queryRenderedFeatures(event.point, { layers: [DOTS] }).length) opened.remove();
+    });
+    map.on('click', DOTS, async (event) => {
       const place = event.features[0].geometry.coordinates;
       const key = String(place);
       endHover();

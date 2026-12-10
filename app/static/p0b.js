@@ -29,13 +29,6 @@ let villageRequest = null;
 let scopeRequest = null;
 let chatRequest = null;
 let overviewRequest = null;
-let clickTimer = null;
-
-// Waits out a possible double-click, so opening a dot's details does not also pick a village or move the pin.
-function onSingleClick(run) {
-  clearTimeout(clickTimer);
-  clickTimer = setTimeout(run, 250);
-}
 
 function mapUnavailable(message) {
   statusNode.textContent = message;
@@ -325,7 +318,6 @@ function buildMap() {
       if (!density.checked) groupPoints();
       points.addEventListener('change', showPoints);
       density.addEventListener('change', groupPoints);
-      map.on('dblclick', () => clearTimeout(clickTimer));
       window.transactionDeals?.attach(map);
       window.pinInvestigation?.attach(map);
       window.backtestResiduals?.attach(map, showPoints);
@@ -342,9 +334,9 @@ function buildMap() {
       });
       map.on('click', 'village-fill', (event) => {
         if (window.pinInvestigation?.isActive() || window.backtestResiduals?.isActive()) return;
-        if (map.queryRenderedFeatures(event.point, { layers: ['clusters'] }).length) return;
+        if (map.queryRenderedFeatures(event.point, { layers: ['clusters', 'transactions'] }).length) return;
         const code = event.features?.[0]?.properties?.village_code;
-        if (typeof code === 'string') onSingleClick(() => selectVillage(code));
+        if (typeof code === 'string') selectVillage(code);
       });
       for (const layer of ['clusters', 'village-fill', 'transactions']) {
         map.on('mouseenter', layer, () => { map.getCanvas().style.cursor = 'pointer'; });

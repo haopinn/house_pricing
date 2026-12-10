@@ -236,7 +236,8 @@ window.pinInvestigation = {
       'circle-stroke-width': 0.8,
     } });
     map.on('click', (event) => {
-      if (pinOn) onSingleClick(() => { if (pinOn) placeMarker(event.lngLat); });
+      // A click on a transaction dot opens its details instead (p0b-deals.js).
+      if (pinOn && !map.queryRenderedFeatures(event.point, { layers: ['transactions'] }).length) placeMarker(event.lngLat);
     });
     // Keyboard users cannot click the map: Enter on the focused map drops the pin at its centre.
     map.getCanvas().addEventListener('keydown', (event) => {
