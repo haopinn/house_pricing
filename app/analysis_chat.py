@@ -216,7 +216,32 @@ def age_price_answer(result: dict, query: dict) -> str:
         shape = "屋齡越高，單價通常越高"
     else:
         shape = "沒有明顯的線性關係"
-    return f"{label}的屋齡與單價相關係數為 {fmt(corr)}（{fmt(ap['n'])} 筆），{shape}。這是關聯，不代表因果。"
+    text = f"{label}的屋齡與單價相關係數為 {fmt(corr)}（{fmt(ap['n'])} 筆），{shape}。"
+    effect = result.get("age_effect")
+    if effect is not None:
+        text += (f"控制行政區、屋型、坪數、房數和成交時間後，屋齡每多 1 年，單價約 {fmt(effect['pct'])}%"
+                 f"（95% 區間 {fmt(effect['low'])}% 到 {fmt(effect['high'])}%）。")
+    return text + "這是關聯，不代表因果。"
+
+
+def estimate_answer(result: dict, query: dict) -> str:
+    comparables, months = result["comparables"], result["window_months"]
+    if comparables["median"] is None:
+        comp = f"近 {months} 個月相似成交 {fmt(comparables['n'])} 筆，樣本不足。"
+    else:
+        comp = (f"近 {months} 個月相似成交 {fmt(comparables['n'])} 筆，單價中位數 {fmt(comparables['median'])} 萬元/坪"
+                f"（中間一半 {fmt(comparables['p25'])}–{fmt(comparables['p75'])}）。")
+    estimate = result["estimate"]
+    if estimate is None:
+        return "目前沒有可用的估價模型。" + comp
+    metrics = result["model_metrics"]
+    district = result["scopes"]["district"]["label"]
+    return (f"實驗性估計：{TYPE_NAMES[query['building_types'][0]]} {fmt(query['area_ping'])} 坪、"
+            f"屋齡 {fmt(query['age_years'])} 年、{fmt(query['rooms'])} 房，約 {fmt(estimate['price'])} 萬元/坪"
+            f"（{round(estimate['level'] * 100)}% 區間 {fmt(estimate['low'])}–{fmt(estimate['high'])}），"
+            f"總價約 {fmt(estimate['total'])} 萬元（{fmt(estimate['total_low'])}–{fmt(estimate['total_high'])} 萬元），"
+            f"不含車位。這是{district}的平均水準，未納入路段、樓層和屋況。{comp}"
+            f"回測平均誤差 {fmt(metrics['mae'])} 萬元/坪。統計推估，非正式鑑價。")
 
 
 def new_build_answer(result: dict, query: dict) -> str:
@@ -241,7 +266,7 @@ def new_build_answer(result: dict, query: dict) -> str:
 
 ANSWERS = {"summary": summary_answer, "trend": trend_answer, "budget": budget_answer,
            "by_type": by_type_answer, "total_hist": total_hist_answer, "vs_district": vs_district_answer,
-           "age_price": age_price_answer, "new_build": new_build_answer}
+           "age_price": age_price_answer, "new_build": new_build_answer, "estimate": estimate_answer}
 
 
 def filter_rows(query: dict, changed: list[str], touched: list[str], patch: dict, months: int) -> list[dict]:

@@ -85,6 +85,15 @@
     return Number(value).toLocaleString('zh-Hant-TW', { maximumFractionDigits: 2 });
   }
 
+  function askIsNum(value) {
+    return typeof value === 'number' && Number.isFinite(value);
+  }
+
+  // A bar with a numeric low and high gets a whisker between them.
+  function askHasRange(bar) {
+    return askIsNum(bar.low) && askIsNum(bar.high);
+  }
+
   function askSvg(title) {
     return askSvgEl('svg', { viewBox: `0 0 ${ASK_W} ${ASK_H}`, width: '100%', role: 'img', 'aria-label': title,
       class: 'ask-plot' });
@@ -327,24 +336,28 @@
     return [svg, askTable(['成交總價', 'n'], bins.map((bin) => [range(bin), bin.n]))];
   }
 
-  function askBarsChart(chart) {
-    const groups = chart.groups || [];
-    const values = groups.flatMap((group) => group.bars.map((bar) => bar.value)).filter((v) => v != null);
-    const ticks = askTicks(Math.min(0, ...values), Math.max(0, ...values));
-    // Legend from the first group with two bars; one line per entry so long names do not collide.
-    const legend = (groups.find((group) => group.bars.length > 1) || { bars: [] }).bars;
+  // Hover text for one bar; n and the range appear only when the bar has them.
+  function askBarTip(bar, unit) {
+    const value = bar.value == null ? '樣本不足' : `${askNum(bar.value)} ${unit}`;
+    const range = askHasRange(bar) ? `，區間 ${askNum(bar.low)}–${askNum(bar.high)}` : '';
+    const n = bar.n == null ? '' : `，n ${bar.n}`;
+    return `${bar.name}：${value}${range}${n}`;
+  }
+
+  // Vertical bars side by side in each group; used for up to four groups.
+  function askBarColumns(svg, chart, groups, legend, ticks) {
+    const unit = chart.unit || '';
     const pad = { ...askPadding(false), t: 22 + 14 * legend.length };
     const yAt = askLinear(ticks[0], ticks[ticks.length - 1], ASK_H - pad.b, pad.t);
     const y0 = yAt(0);
     const slot = (ASK_W - pad.l - pad.r) / Math.max(1, groups.length);
     const labelY = ASK_H - pad.b + 14;
 
-    const svg = askSvg(chart.title);
     legend.forEach((bar, i) => {
       svg.append(askSvgEl('rect', { x: pad.l, y: 3 + 14 * i, width: 9, height: 9, fill: askColor(bar) }));
       svg.append(askSvgText(pad.l + 13, 11 + 14 * i, bar.name, { fill: ASK_INK }));
     });
-    askAxes(svg, pad, ticks, yAt, askNum, chart.unit);
+    askAxes(svg, pad, ticks, yAt, askNum, unit);
     svg.append(askSvgEl('line', { x1: pad.l, x2: ASK_W - pad.r, y1: y0, y2: y0, stroke: ASK_MUTED, 'stroke-width': 1 }));
     groups.forEach((group, gi) => {
       const k = group.bars.length;
@@ -353,7 +366,7 @@
       const center = pad.l + slot * (gi + 0.5);
       group.bars.forEach((bar, bi) => {
         const x = center - total / 2 + bi * (width + 2);
-        const tip = `${bar.name}：${bar.value == null ? '樣本不足' : `${askNum(bar.value)} 萬元/坪`}，n ${bar.n}`;
+        const tip = askBarTip(bar, unit);
         if (bar.value == null) {
           svg.append(askTitled(askSvgText(x + width / 2, y0 - 4, '樣本不足', { 'text-anchor': 'middle',
             'font-size': 9 }), tip));
@@ -362,6 +375,10 @@
         const yv = yAt(bar.value);
         svg.append(askTitled(askSvgEl('rect', { x, y: Math.min(y0, yv), width, height: Math.abs(yv - y0),
           fill: askColor(bar) }), tip));
+        if (askHasRange(bar)) {
+          svg.append(askTitled(askSvgEl('line', { x1: x + width / 2, x2: x + width / 2, y1: yAt(bar.high),
+            y2: yAt(bar.low), stroke: ASK_MUTED, 'stroke-width': 1 }), tip));
+        }
         // The value sits at the tip: above a positive bar, below a negative one.
         const above = bar.value >= 0;
         svg.append(askSvgText(x + width / 2, above ? yv - 3 : yv + 10, askNum(bar.value),
@@ -374,9 +391,84 @@
         svg.append(askSvgText(center, labelY + 12 * li, line, { 'text-anchor': 'middle', fill: ASK_INK }));
       });
     });
-    const rows = groups.flatMap((group) => group.bars.map((bar) => [group.label, bar.name, bar.n,
-      bar.value == null ? '樣本不足' : askNum(bar.value)]));
-    return [svg, askTable(['分組', '長條', 'n', '萬元/坪'], rows)];
+  }
+
+  // Horizontal bars, one row per group: label column on the left, values in a column on the right.
+  // Used when there are more than four groups, so long labels never collide.
+  function askBarRows(svg, chart, groups, legend, ticks) {
+    const unit = chart.unit || '';
+    const pad = { l: 118, r: 46, t: 22 + 14 * legend.length, b: 24 };
+    const bottom = ASK_H - pad.b;
+    const xAt = askLinear(ticks[0], ticks[ticks.length - 1], pad.l, ASK_W - pad.r);
+    const x0 = xAt(0);
+    const rowH = (bottom - pad.t) / Math.max(1, groups.length);
+
+    legend.forEach((bar, i) => {
+      svg.append(askSvgEl('rect', { x: pad.l, y: 3 + 14 * i, width: 9, height: 9, fill: askColor(bar) }));
+      svg.append(askSvgText(pad.l + 13, 11 + 14 * i, bar.name, { fill: ASK_INK }));
+    });
+    svg.append(askSvgText(ASK_W, pad.t - 6, unit, { 'text-anchor': 'end' }));
+    for (const tick of ticks) {
+      const x = xAt(tick);
+      svg.append(askSvgEl('line', { x1: x, x2: x, y1: pad.t, y2: bottom, stroke: ASK_GRID, 'stroke-width': 1 }));
+      svg.append(askSvgText(x, bottom + 13, askNum(tick), { 'text-anchor': 'middle' }));
+    }
+    svg.append(askSvgEl('line', { x1: x0, x2: x0, y1: pad.t, y2: bottom, stroke: ASK_MUTED, 'stroke-width': 1 }));
+    groups.forEach((group, gi) => {
+      const k = group.bars.length;
+      const center = pad.t + rowH * (gi + 0.5);
+      const height = Math.min(12, Math.max(2, (rowH * 0.7 - 2 * (k - 1)) / k));
+      const total = k * height + 2 * (k - 1);
+      svg.append(askSvgText(4, center, group.label, { fill: ASK_INK, dy: '0.32em' }));
+      group.bars.forEach((bar, bi) => {
+        const y = center - total / 2 + bi * (height + 2);
+        const cy = y + height / 2;
+        const tip = askBarTip(bar, unit);
+        if (bar.value == null) {
+          svg.append(askTitled(askSvgText(x0 + 4, cy, '樣本不足', { 'font-size': 9, dy: '0.32em' }), tip));
+          svg.append(askSvgText(ASK_W - 2, cy, '—', { 'text-anchor': 'end', fill: ASK_INK, 'font-size': 10,
+            dy: '0.32em' }));
+          return;
+        }
+        const xv = xAt(bar.value);
+        svg.append(askTitled(askSvgEl('rect', { x: Math.min(x0, xv), y, width: Math.abs(xv - x0), height,
+          fill: askColor(bar) }), tip));
+        if (askHasRange(bar)) {
+          svg.append(askTitled(askSvgEl('line', { x1: xAt(bar.low), x2: xAt(bar.high), y1: cy, y2: cy,
+            stroke: ASK_MUTED, 'stroke-width': 1 }), tip));
+        }
+        svg.append(askSvgText(ASK_W - 2, cy, askNum(bar.value), { 'text-anchor': 'end', fill: ASK_INK,
+          'font-size': 10, dy: '0.32em' }));
+      });
+    });
+  }
+
+  function askBarsChart(chart) {
+    const groups = chart.groups || [];
+    const bars = groups.flatMap((group) => group.bars);
+    const hasRange = bars.some(askHasRange);
+    const hasN = bars.some((bar) => bar.n != null);
+    const values = bars.flatMap((bar) => [bar.value, bar.low, bar.high]).filter(askIsNum);
+    const ticks = askTicks(Math.min(0, ...values), Math.max(0, ...values));
+    // Legend from the first group with two bars; one line per entry so long names do not collide.
+    const legend = (groups.find((group) => group.bars.length > 1) || { bars: [] }).bars;
+
+    const svg = askSvg(chart.title);
+    if (groups.length > 4) askBarRows(svg, chart, groups, legend, ticks);
+    else askBarColumns(svg, chart, groups, legend, ticks);
+
+    const head = ['分組', '長條'];
+    if (hasN) head.push('n');
+    head.push(chart.unit || '值');
+    if (hasRange) head.push('低', '高');
+    const rows = groups.flatMap((group) => group.bars.map((bar) => {
+      const row = [group.label, bar.name];
+      if (hasN) row.push(bar.n ?? '—');
+      row.push(bar.value == null ? '樣本不足' : askNum(bar.value));
+      if (hasRange) row.push(askHasRange(bar) ? askNum(bar.low) : '—', askHasRange(bar) ? askNum(bar.high) : '—');
+      return row;
+    }));
+    return [svg, askTable(head, rows)];
   }
 
   function askScatterChart(chart) {

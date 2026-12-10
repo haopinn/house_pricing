@@ -29,6 +29,7 @@ from app.live import Captured, LiveSource
 from app.p0a import ChatFailure, apply_private_headers, pi_classify, point_collection, require_same_origin_json, schema_json
 from app.pin_investigation import PinRequest, investigate, live_pin_query
 from scripts.geocode_moa_locations import STATE, release_paths
+from scripts.hedonic_model import load_hedonic
 from scripts.p0b_data import (BOUNDARY, BOUNDARY_VERSION, Boundary, BuildError, TransactionCohort, load_boundary,
                               read_located, taipei_today)
 from scripts.pin_valuation_data import raw_archives
@@ -304,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     pin_source.add_argument("--pin-registry", action="store_true",
                             help="serve the champion of each market from data/mlflow; markets without one abstain")
     parser.add_argument("--presale-points", type=Path, help="official presale point CSV")
+    parser.add_argument("--hedonic", type=Path, help="explainable regression JSON from scripts.hedonic_model")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
@@ -315,7 +317,11 @@ def main(argv: list[str] | None = None) -> int:
         archives = raw_archives()
         pin_query = live_pin_query(mains, archives, STATE, presale_points=args.presale_points,
                                    model_path=args.pin_model, registry=args.pin_registry)
-        conversation = Conversation(interpret_question, LiveAnalysis(mains, archives, STATE, boundary), taipei_today)
+        model = load_hedonic(args.hedonic)
+        if args.hedonic is not None and model is None:
+            print("WARNING: 回歸模型無法使用，估價功能停用。", file=sys.stderr)
+        conversation = Conversation(interpret_question, LiveAnalysis(mains, archives, STATE, boundary, model=model),
+                                    taipei_today)
     except BuildError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

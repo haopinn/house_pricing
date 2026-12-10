@@ -6,6 +6,7 @@ Every result carries the SQL and parameters that produced it, so the displayed n
 from __future__ import annotations
 
 import calendar
+import math
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
+from scripts.hedonic_model import predict_log
 from scripts.moa_villages import Boundary
 from scripts.pin_valuation_data import (
     BBOX,
@@ -147,14 +149,14 @@ def open_connection(book: DealBook, points: pl.DataFrame) -> duckdb.DuckDBPyConn
 
 # Both scopes in one CTE. Nearby ignores district; district includes deals without a point.
 SCOPED = """WITH scoped AS (
-    SELECT 'nearby' AS scope, deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, TRUE AS located
+    SELECT 'nearby' AS scope, deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, area_ping, TRUE AS located
     FROM located_deals
     WHERE x IS NOT NULL
       AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
       AND list_contains($types, building_type)
     UNION ALL
-    SELECT 'district', deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, x IS NOT NULL
+    SELECT 'district', deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, area_ping, x IS NOT NULL
     FROM located_deals
     WHERE county = $county AND town = $town
       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
@@ -275,6 +277,21 @@ SELECT prev_n, recent_n,
 FROM effects"""
 
 
+# Estimate comparables: district scope, area within 30% and age within 5 years of the query, both inclusive.
+# The area test is multiplied out so the boundaries are exact for whole-number inputs.
+COMPARABLES = f"""SELECT count(*) AS n,
+    CASE WHEN count(*) >= {MIN_MEDIAN_N} THEN round(quantile_cont(price_wan_ping, 0.25), 1) END AS p25,
+    CASE WHEN count(*) >= {MIN_MEDIAN_N} THEN round(quantile_cont(price_wan_ping, 0.5), 1) END AS median,
+    CASE WHEN count(*) >= {MIN_MEDIAN_N} THEN round(quantile_cont(price_wan_ping, 0.75), 1) END AS p75
+FROM scoped
+WHERE scope = 'district'
+  AND 100 * abs(area_ping - $area) <= 30 * $area
+  AND abs(age_years - $age) <= 5"""
+
+ESTIMATE_LEVEL = 0.8  # the model's half width is the 80% quantile of calibration errors
+AGE_EFFECT = "屋齡多 1 年"
+
+
 def _months_before(day: date, months: int) -> date:
     year, month0 = divmod(day.year * 12 + day.month - 1 - months, 12)
     month = month0 + 1
@@ -303,11 +320,11 @@ def _run(con, name: str, select: str, params: dict) -> tuple[list[tuple], dict]:
     return con.execute(sql, params).fetchall(), {"name": name, "sql": sql, "params": params}
 
 
-def _summary(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dict]]:
+def _summary(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     return {"kind": "none"}, []
 
 
-def _trend(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dict]]:
+def _trend(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     rows, entry = _run(con, "trend", TREND, dict(base))
     found = {(scope, label): (n, median) for scope, label, n, median in rows}
     quarters = _quarters(date.fromisoformat(base["start"]), date.fromisoformat(base["end"]))
@@ -324,7 +341,7 @@ def _trend(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dic
     return chart, [entry]
 
 
-def _budget(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dict]]:
+def _budget(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     if query.get("budget_wan") is None:
         raise ValueError("budget analysis needs budget_wan")
     rows, entry = _run(con, "budget", BUDGET, {**base, "budget_wan": float(query["budget_wan"])})
@@ -342,7 +359,7 @@ def _budget(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[di
     return chart, [entry]
 
 
-def _by_type(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dict]]:
+def _by_type(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     rows, entry = _run(con, "by_type", BY_TYPE, dict(base))
     found = {(row[0], row[1]): row[2:] for row in rows}
     if scopes[chart_scope]["n"] == 0:
@@ -360,7 +377,7 @@ def _by_type(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[d
     return chart, [entry]
 
 
-def _total_hist(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dict]]:
+def _total_hist(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     rows, entry = _run(con, "total_hist", TOTAL_HIST, dict(base))
     if scopes[chart_scope]["n"] == 0:
         return {"kind": "none"}, [entry]
@@ -372,7 +389,7 @@ def _total_hist(con, base, query, scopes, chart_scope, extra) -> tuple[dict, lis
     return chart, [entry]
 
 
-def _vs_district(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dict]]:
+def _vs_district(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     rows, overall_entry = _run(con, "vs_district", VS_OVERALL, dict(base))
     type_rows, types_entry = _run(con, "vs_district_by_type", VS_TYPES, dict(base))
     nearby_n, district_n, nearby_median, district_median, difference = rows[0]
@@ -397,7 +414,7 @@ def _vs_district(con, base, query, scopes, chart_scope, extra) -> tuple[dict, li
     return chart, [overall_entry, types_entry]
 
 
-def _age_price(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dict]]:
+def _age_price(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     params = {**base, "chart_scope": chart_scope}
     rows, corr_entry = _run(con, "age_price", AGE_CORR, params)
     n, correlation = rows[0]
@@ -406,6 +423,10 @@ def _age_price(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list
     extra["age_price"] = {"correlation": correlation, "n": n, "scope": chart_scope}
     if n == 0:
         return {"kind": "none"}, [corr_entry]
+    effect = _age_effect(model, base)
+    if effect is not None:
+        extra["age_effect"] = effect
+        extra.update(_used(model))
     point_rows, points_entry = _run(con, "age_points", AGE_POINTS, params)
     label = scopes[chart_scope]["label"]
     chart = {"kind": "scatter", "scope": chart_scope, "title": f"{label}：屋齡與單價", "unit": "萬元/坪",
@@ -413,7 +434,7 @@ def _age_price(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list
     return chart, [corr_entry, points_entry]
 
 
-def _new_build(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list[dict]]:
+def _new_build(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     split = _months_before(date.fromisoformat(base["end"]), NEW_BUILD_SPLIT_MONTHS)
     rows, entry = _run(con, "new_build", NEW_BUILD, {**base, "split": split.isoformat()})
     (prev_n, recent_n, prev_mean, recent_mean, prev_share, recent_share,
@@ -436,12 +457,60 @@ def _new_build(con, base, query, scopes, chart_scope, extra) -> tuple[dict, list
     return chart, [entry]
 
 
+def _used(model: dict) -> dict:
+    return {"model_version": f"回歸 {model['version']}（{model['as_of']}）", "model_metrics": model["metrics"]}
+
+
+def _age_effect(model: dict | None, base: dict) -> dict | None:
+    """The controlled age effect, only when the loaded model was fitted on the pin's district."""
+    if model is None or f"{base['county']}{base['town']}" not in model["model"]["towns"]:
+        return None
+    for item in model["effects"]:
+        if item["name"] == AGE_EFFECT:
+            return {"pct": item["pct"], "low": item["low"], "high": item["high"]}
+    return None
+
+
+def _estimate(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
+    extra["estimate"] = None
+    area, age = query["area_ping"], query["age_years"]
+    if area is None or age is None:
+        extra["comparables"] = None
+        return {"kind": "none"}, []
+    rows, entry = _run(con, "comparables", COMPARABLES, {**base, "area": float(area), "age": float(age)})
+    n, p25, median, p75 = rows[0]
+    extra["comparables"] = {"n": n, "p25": p25, "median": median, "p75": p75}
+    if model is None or len(base["types"]) != 1:
+        return {"kind": "none"}, [entry]
+    target = {"county": base["county"], "town": base["town"], "building_type": base["types"][0],
+              "area_ping": float(area), "rooms": query["rooms"], "age_years": float(age),
+              "trade_date": date.fromisoformat(base["end"])}
+    try:
+        log_price = predict_log(model["model"], target)
+    except ValueError:
+        return {"kind": "none"}, [entry]
+    half = model["half_width_log"]
+    low, high = log_price - half, log_price + half
+    extra["estimate"] = {
+        "price": round(math.exp(log_price), 1), "low": round(math.exp(low), 1), "high": round(math.exp(high), 1),
+        "total": round(math.exp(log_price) * area, 1), "total_low": round(math.exp(low) * area, 1),
+        "total_high": round(math.exp(high) * area, 1), "level": ESTIMATE_LEVEL,
+    }
+    extra.update(_used(model))
+    groups = [{"label": item["name"], "bars": [{"scope": "district", "name": item["name"], "n": None,
+                                               "value": item["pct"], "low": item["low"], "high": item["high"]}]}
+              for item in model["effects"]]
+    chart = {"kind": "bars", "title": "各變數對單價的影響（其他條件相同）", "unit": "%", "groups": groups}
+    return chart, [entry]
+
+
 ANALYSES = {"summary": _summary, "trend": _trend, "budget": _budget, "by_type": _by_type,
             "total_hist": _total_hist, "vs_district": _vs_district, "age_price": _age_price,
-            "new_build": _new_build}
+            "new_build": _new_build, "estimate": _estimate}
 
 
-def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, today: date) -> dict:
+def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, today: date,
+            model: dict | None = None) -> dict:
     analysis = query["analysis"]
     if analysis not in ANALYSES:
         raise ValueError(f"unknown analysis: {analysis}")
@@ -465,7 +534,7 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
                 latest.append(last)
         chart_scope = "nearby" if scopes["nearby"]["n"] >= MIN_SAMPLE_N else "district"
         extra: dict[str, Any] = {}  # analysis-specific keys, merged into the result below
-        chart, entries = ANALYSES[analysis](con, base, query, scopes, chart_scope, extra)
+        chart, entries = ANALYSES[analysis](con, base, query, scopes, chart_scope, extra, model)
 
     district = scopes["district"]
     excluded = book.dropped.filter(
@@ -482,6 +551,8 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
         "latest_trade_date": max(latest).isoformat() if latest else None,
         "chart": chart,
         "sql": [summary_entry, *entries],
+        "model_version": None,
+        "model_metrics": None,
         **extra,
     }
 
@@ -489,11 +560,12 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
 class LiveAnalysis:
     """Per-request analysis over pinned releases and the live MOA points. One DealBook per `today`."""
 
-    def __init__(self, mains, archives, state, boundary):
+    def __init__(self, mains, archives, state, boundary, model=None):
         self._mains = list(mains)
         self._archives = list(archives)
         self._state = Path(state)
         self._boundary = boundary
+        self._model = model
         self._books: dict[date, DealBook] = {}
 
     def _book(self, today: date) -> DealBook:
@@ -507,7 +579,7 @@ class LiveAnalysis:
             return None
         book = self._book(today)
         points, epoch = read_points(self._state)
-        result = analyze(book, points, query, place, today)
+        result = analyze(book, points, query, place, today, self._model)
         result.update(
             place={"county": place["county"], "town": place["town"], "longitude": longitude,
                    "latitude": latitude, "x": place["x"], "y": place["y"], "radius_m": int(query["radius_m"])},
