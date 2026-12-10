@@ -115,7 +115,7 @@ def test_saved_model_is_verified_and_never_overwritten(tmp_path):
 MODEL = {"status": "experimental", "version": "abcdef123456", "as_of": "2026-12-10", "half_width_log": math.log(1.25),
          "model": {"towns": ["臺北市信義區"],
                    "ridge": {"mean": [0.0] * 7, "scale": [1.0] * 7, "coef": [0.0] * 7, "intercept": math.log(50)}},
-         "metrics": {"mae": 10.7, "median_mae": 13.1, "extra_trees_mae": 9.8, "coverage": 0.8, "n_test": 6123},
+         "metrics": {"mae": 10.7049, "median_mae": 13.1, "extra_trees_mae": 9.8, "coverage": 0.8, "n_test": 6123},
          "effects": [{"name": "屋齡多 1 年", "pct": -0.8, "low": -0.9, "high": -0.7},
                      {"name": "坪數多 10%", "pct": 0.1, "low": -0.1, "high": 0.3}]}
 WANTED = {"analysis": "estimate", "months": 24, "building_types": ["highrise"], "area_ping": 25.0, "age_years": 20.0, "rooms": 2}
@@ -164,7 +164,7 @@ def ask(model, deals=DEALS, **changes):
 
 def test_estimate_answer_is_labelled_and_bounded():
     reply = ask(MODEL, **WANTED)
-    for fragment in ("實驗性", "50 萬元/坪", "40–62.5", "1,250 萬元", "5 筆", "非正式鑑價", "不含車位", "10.7"):
+    for fragment in ("實驗性", "50 萬元/坪", "40–62.5", "1,250 萬元", "5 筆", "非正式鑑價", "不含車位", "10.7 萬元"):
         assert fragment in reply["answer"], fragment
     assert section(reply, "Model Version")["items"][1]["value"].endswith("abcdef123456（2026-12-10）")
     reply = ask(None, **WANTED)

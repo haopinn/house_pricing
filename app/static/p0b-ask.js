@@ -214,10 +214,12 @@
   }
 
   function askEcdfChart(chart) {
-    const points = chart.points || [];
-    if (!points.length) return [askEl('p', '樣本不足', 'ask-note')];
+    const all = chart.points || [];
+    if (!all.length) return [askEl('p', '樣本不足', 'ask-note')];
     const pad = askPadding(false);
-    const xMax = Math.max(1, chart.budget_wan ?? 0, ...points.map(([price]) => price));
+    // A few very expensive deals would squash the curve, so the drawing stops at 96%. The table keeps every point.
+    const xMax = Math.max(1, chart.budget_wan ?? 0, ...all.filter(([, share]) => share <= 0.96).map(([price]) => price));
+    const points = all.filter(([price]) => price <= xMax);
     const xTicks = askTicks(0, xMax);
     const xAt = askLinear(xTicks[0], xTicks[xTicks.length - 1], pad.l, ASK_W - pad.r);
     const yAt = askLinear(0, 1, ASK_H - pad.b, pad.t);
@@ -243,8 +245,10 @@
         `${askNum(chart.budget_wan)} 萬元以內${share}`, { 'text-anchor': leftOfLine ? 'end' : 'start', fill: ASK_INK }));
     }
 
-    const rows = points.map(([price, share]) => [askNum(price), percent(share)]);
-    return [svg, askTable(['價格（萬元）', '累積占比'], rows)];
+    const rows = all.map(([price, share]) => [askNum(price), percent(share)]);
+    const parts = [svg, askTable(['價格（萬元）', '累積占比'], rows)];
+    if (points.length < all.length) parts.splice(1, 0, askEl('p', '最高價的少數成交未畫出，見圖表資料。', 'ask-note'));
+    return parts;
   }
 
   // Width of a label in viewBox units: ASCII glyphs are about 6.5 wide at 11px, CJK about 11.

@@ -241,7 +241,7 @@ def estimate_answer(result: dict, query: dict) -> str:
             f"（{round(estimate['level'] * 100)}% 區間 {fmt(estimate['low'])}–{fmt(estimate['high'])}），"
             f"總價約 {fmt(estimate['total'])} 萬元（{fmt(estimate['total_low'])}–{fmt(estimate['total_high'])} 萬元），"
             f"不含車位。這是{district}的平均水準，未納入路段、樓層和屋況。{comp}"
-            f"回測平均誤差 {fmt(metrics['mae'])} 萬元/坪。統計推估，非正式鑑價。")
+            f"回測平均誤差 {fmt(round(metrics['mae'], 1))} 萬元/坪。統計推估，非正式鑑價。")
 
 
 def new_build_answer(result: dict, query: dict) -> str:
@@ -253,7 +253,7 @@ def new_build_answer(result: dict, query: dict) -> str:
         return f"{district}近 {result['window_months']} 個月的樣本不足，無法拆解。{excluded}"
     previous, recent = nb["previous"], nb["recent"]
     text = (f"{district}近 12 個月平均單價 {fmt(recent['mean'])} 萬元/坪，前 12 個月 {fmt(previous['mean'])}，"
-            f"變動 {fmt(nb['change'])}。新成屋（屋齡 2 年內）占比從 {pct(previous['new_share'])} "
+            f"變動約 {fmt(nb['change'])}。新成屋（屋齡 2 年內）占比從 {pct(previous['new_share'])} "
             f"到 {pct(recent['new_share'])}。")
     if nb["change"] <= 0:
         text += "這段期間沒有上漲。"

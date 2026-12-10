@@ -64,6 +64,24 @@ uv run --locked --extra mlflow mlflow ui --backend-store-uri sqlite:///$PWD/data
 
 取得可使用的官方含座標批次後，將點位標準化為 UTF-8 CSV。啟動服務和建置訓練資料包時皆可指定 `--presale-points`。欄位依序為 `county,record_id,trade_date,longitude,latitude,known_on,project_key`。座標採 WGS84，日期採 `YYYY-MM-DD`，`known_on` 為可驗證的點位可見日。同一建案沿用同一組 `project_key`。按縣市、案件編號和成交日精確配對。交易可見日以原始批次下載日保守認定。
 
+### P0b 落釘多輪問答
+
+落釘後可用自然語言連續追問雙北成屋成交。模型（Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。
+
+```sh
+# 訓練可解釋回歸（既有檔案不覆寫）
+uv run --locked --extra p0b --extra mlflow python -m scripts.hedonic_model --output data/hedonic/model.json
+# 啟動；不給 --hedonic 時，估價只列相似成交
+uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic data/hedonic/model.json
+# 用真實模型評測題庫（問題會送到 OpenAI）
+uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.json
+```
+
+- **分析：** 概況、走勢、屋型價差、總價分布、預算涵蓋、與行政區比較、屋齡與單價、新成屋影響、合理價估算。租金、預測與圖釘以外的地點會拒答。
+- **範圍：** 附近是圖釘 1 公里（或 500 公尺）內有座標的成交，行政區是圖釘所在區的全部成交，兩者並列。`n<5` 不給中位數，`n<20` 標樣本不足。座標補齊進度因年份而異，附近筆數不稱為成交量。
+- **Analysis Evidence：** 每個答案可展開 SQL 與參數、空間範圍、資料來源、套用條件（本輪修改／指定／沿用／預設）、樣本數、資料新鮮度、模型版本與執行軌跡。
+- **評測：** 見 [題庫結果](../evals/text_to_sql/RESULTS.md)。
+
 ## P1：先補分布，再擴 Visualization V0.1（⑥–⑧）
 
 先把季度表延伸成 **P50 線 + P25–P75 帶**，再以資料量足夠的屋型或地區加入 **Box Plot**。區間描述成交價格分布，不是信賴區間，也不是同一物件的漲幅。分組或跨期比較要顯示各組 `n`、單位與篩選，避免把成交組成差異解讀成價格變動。

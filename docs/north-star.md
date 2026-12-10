@@ -80,11 +80,11 @@ flowchart TB
   subgraph UI["⑧ 前端"]
     direction LR
     U1["Exploration Mode🟡<br/>P0b 全臺 MapLibre 成交群聚、村里年度摘要、雙北落釘調查"]
-    U2["Agent Mode⬜<br/>與地圖、圖表共用查詢範圍"]
+    U2["Agent Mode🟡<br/>落釘多輪問答與 Analysis Evidence<br/>與地圖、圖表共用查詢範圍"]
     U3["Spec Renderer⬜<br/>白名單元件 + 固定圖層型別<br/>只呈現已驗證的結果"]
   end
 
-  subgraph EVAL["⑨ Agent Eval⬜"]
+  subgraph EVAL["⑨ Agent Eval🟡"]
     E1["~100 題 NL benchmark<br/>golden SQL / spatial scope / metrics / spec<br/>intent · location · 時空精度 · grounding · abstention"]
   end
 
@@ -160,7 +160,7 @@ sequenceDiagram
 | 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n）；互動地圖與摘要每次動作讀取同一版本 | 🟡 P0b 已驗證全臺地圖、村里選取、年度摘要與即時讀取；位置搜尋及時間篩選待做；可下載 HTML 報表已於 2026-12-03 移除 |
 | 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用）；逐點 regression kriging 內插 PoC 與 variogram 診斷（非 point-in-time，未取代 baseline） |
 | 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗） |
-| 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | ⬜ |
+| 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | 🟡 落釘多輪問答、10 題 golden questions 與證據面板（見 [Phase Path](phase-path.md#p0b-落釘多輪問答)）；地名解析與完整 DashboardSpec 待做 |
 | 06 | **Advanced Research & Agent Eval** | GNN／時空模型 ablation；約 100 題 spatial agent benchmark，比較不同 agent 設計 | ⏸ |
 
 **目前焦點：M01 → M02 的 vertical slice。** 先做單一行政區的地圖、統計與限範圍的 LangGraph 問答，驗證 M05 所需的資料與證據契約，不提前展開完整 Agent Mode。實作順序與驗收見 [Phase Path](phase-path.md)；都會區 MVP 的範圍仍見 §7。
@@ -224,6 +224,8 @@ Session 結束時：
 | 2026-12-06 | P0b 加入雙北落釘調查。成屋以即時 MOA SQLite 關聯成交，預售以現有 ZIP 關聯官方點位。訓練資料獨立留供回測。先開放歷史調查，估價須通過回測與區間校準。見 [Phase Path](phase-path.md)。 |
 | 2026-12-06 | 04 AVM 的 MLflow 紀錄以本機 SQLite（`data/mlflow`，與 MOA 分開）實作：每市場一 run，只有 published 模型註冊為 `pin-valuation-resale`／`-presale`，champion 別名由人工 promote，serving 只讀結構化 JSON，不載入 pickle。監測為獨立 SQLite 彙總，只記流量而非準確度。見 [Phase Path](phase-path.md)。 |
 | 2026-12-10 | [全臺成屋時序回測](../research/national_resale_backtest.md) 使用 2022 訓練、2023 測試（16,793 筆、19 縣市），以成交日加 90 天近似歷史可用日。局部修正主門檻 5 地點（覆蓋率 62.4%），10／20 地點做敏感度比較。五方法共同測試列（10,473 筆）的 Extra Trees MAE 最低（54,654 元／坪）。4–12 月固定測試（10,962 筆）的 2 km 區塊診斷中，Extra Trees MAE 從 51,710 升至 61,866 元／坪。報告附洩漏檢查、測速、殘差分布與 P0b 行政區圖層。 |
+| 2026-12-10 | 落釘面板開放自由輸入與多輪追問（提前做 M05 的一部分）。問題文字與查詢條件經 Pi 送 OpenAI，座標與行政區不外送，取代 2026-12-01「只外送固定題目」對此面板的限制。模型只輸出要改的條件，SQL 由程式產生。 |
+| 2026-12-10 | 合理價改用可解釋的 Ridge＋行政區（M1）。雙北 2026-06-11 起的時序留出 n=3,005，MAE 11.0 萬元/坪；同批行政區×屋型中位數 13.2，Extra Trees 10.3；80% 區間涵蓋 78.7%。未做空間留出，只以「實驗性」顯示。 |
 
 Backlog（已想到、但不在目前焦點）：租賃 ingestion、預售屋納入共用資料管線、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
 
