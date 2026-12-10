@@ -1,0 +1,39 @@
+#ask-section { margin-block-end: .6rem; padding-block-end: .6rem; border-block-end: 1px solid #d6e0db; }
+#ask-section h3 { margin: .5rem 0 .3rem; font-size: .95rem; }
+#ask-form { display: grid; gap: .35rem; }
+#ask-form label { font-size: .85rem; }
+#ask-input { display: block; inline-size: 100%; box-sizing: border-box; min-inline-size: 0; font: inherit; font-size: .85rem; resize: vertical; }
+.ask-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
+#ask-submit, #ask-reset { padding: .3rem .55rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .8rem; cursor: pointer; }
+#ask-submit { background: #285d4f; color: #fff; }
+#ask-submit:disabled { opacity: .55; cursor: default; }
+#ask-section .disclosure { font-size: .8rem; margin: .35rem 0 0; }
+#ask-status { margin: .3rem 0 0; font-size: .8rem; color: #465853; overflow-wrap: anywhere; }
+#ask-status:empty { margin: 0; }
+#ask-log { list-style: none; margin: .4rem 0 0; padding: 0; min-inline-size: 0; }
+#ask-log > li { min-inline-size: 0; padding-block: .55rem; }
+#ask-log > li + li { border-block-start: 1px solid #d6e0db; }
+#ask-log > li > * { min-inline-size: 0; overflow-wrap: anywhere; }
+.ask-question { margin: 0; font-weight: 700; font-size: .85rem; }
+.ask-answer, .ask-changed { margin: .25rem 0 0; font-size: .85rem; }
+.ask-changed { color: #465853; font-size: .8rem; }
+.ask-note { margin: .3rem 0; font-size: .8rem; color: #465853; }
+.ask-chart { margin: .45rem 0 0; min-inline-size: 0; }
+.ask-chart figcaption { font-size: .8rem; font-weight: 700; color: #19382e; }
+.ask-plot { display: block; inline-size: 100%; block-size: auto; }
+.ask-plot text { font-family: inherit; }
+.ask-chart details { margin-block-start: .25rem; font-size: .75rem; }
+.ask-chart summary, .ask-evidence summary { cursor: pointer; }
+.ask-table { overflow-x: auto; }
+.ask-table table { font-size: .72rem; }
+.ask-table th, .ask-table td { padding: .2rem .15rem; overflow-wrap: anywhere; }
+.ask-evidence { margin-block-start: .45rem; font-size: .8rem; }
+.ask-evidence summary { font-weight: 700; }
+.ask-evidence h4 { margin: .6rem 0 .2rem; font-size: .8rem; color: #19382e; }
+.ask-evidence ol { margin: .2rem 0; padding-inline-start: 1.2rem; }
+.ask-evidence .ask-caption { margin: .4rem 0 .15rem; font-weight: 700; font-size: .75rem; }
+.ask-evidence pre { box-sizing: border-box; inline-size: 100%; margin: .15rem 0 .35rem; padding: .3rem .4rem; border-radius: .25rem; background: #f3f7f5; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-block-size: 14rem; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .7rem; line-height: 1.35; }
+.ask-evidence dl { margin: .2rem 0; font-size: .78rem; }
+.ask-evidence dt { font-weight: 700; color: #465853; }
+.ask-evidence dd { margin: 0 0 .2rem; padding-inline-start: .6rem; overflow-wrap: anywhere; }
+#ask-input:focus-visible { outline: 3px solid #b8571f; outline-offset: 2px; }

@@ -314,6 +314,7 @@ async function submitPin(event) {
 
 window.pinInvestigation = {
   isActive: () => pinOn,
+  pin: () => pinLngLat,
   attach(map) {
     pinMap = map;
     map.addSource('pin-points', { type: 'geojson', data: PIN_EMPTY });

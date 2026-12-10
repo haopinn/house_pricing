@@ -8,10 +8,12 @@
   <link rel="stylesheet" href="/static/maplibre/maplibre-gl.css">
   <link rel="stylesheet" href="/static/p0a.css">
   <link rel="stylesheet" href="/static/p0b.css">
+  <link rel="stylesheet" href="/static/p0b-ask.css">
   <script src="/static/maplibre/maplibre-gl.js" defer></script>
   <script src="/static/p0b-residuals.js" defer></script>
   <script src="/static/p0b.js" defer></script>
   <script src="/static/p0b-pin.js" defer></script>
+  <script src="/static/p0b-ask.js" defer></script>
 </head>
 <body>
 <main>
@@ -71,6 +73,20 @@
     </div>
     <p>調查圖釘周圍 1 公里內近五年的成交。</p>
     <button type="button" id="pin-center">用地圖中心</button>
+    <section id="ask-section" aria-labelledby="ask-title">
+      <h3 id="ask-title">問這附近</h3>
+      <form id="ask-form">
+        <label for="ask-input">問題</label>
+        <textarea id="ask-input" rows="2" maxlength="200" required placeholder="例如：這附近最近一年的房價和成交量是多少？"></textarea>
+        <div class="ask-actions">
+          <button type="submit" id="ask-submit">送出</button>
+          <button type="button" id="ask-reset">新對話</button>
+        </div>
+      </form>
+      <p class="disclosure">問題文字會送到 OpenAI 解析，座標不會外送。</p>
+      <p id="ask-status" role="status" aria-live="polite"></p>
+      <ol id="ask-log"></ol>
+    </section>
     <form id="pin-form" novalidate>
       <label>交易類型
         <select id="pin-market" name="market">
