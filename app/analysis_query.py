@@ -222,14 +222,17 @@ def _summary(con, base, query, scopes, chart_scope) -> tuple[dict, list[dict]]:
 def _trend(con, base, query, scopes, chart_scope) -> tuple[dict, list[dict]]:
     rows, entry = _run(con, "trend", TREND, dict(base))
     found = {(scope, label): (n, median) for scope, label, n, median in rows}
-    if scopes[chart_scope]["n"] == 0:
-        return {"kind": "none"}, [entry]
     quarters = _quarters(date.fromisoformat(base["start"]), date.fromisoformat(base["end"]))
-    cells = [found.get((chart_scope, q), (0, None)) for q in quarters]
-    chart = {"kind": "line", "scope": chart_scope,
-             "title": f"{scopes[chart_scope]['label']} 每季成交中位數",
-             "unit": "萬元/坪", "x": quarters, "values": [median for _n, median in cells],
-             "n": [n for n, _median in cells]}
+    series = []
+    for scope in ("nearby", "district"):  # nearby first; a scope with no deals is left out
+        if scopes[scope]["n"] == 0:
+            continue
+        cells = [found.get((scope, q), (0, None)) for q in quarters]
+        series.append({"scope": scope, "name": scopes[scope]["label"],
+                       "values": [median for _n, median in cells], "n": [n for n, _median in cells]})
+    if not series:
+        return {"kind": "none"}, [entry]
+    chart = {"kind": "line", "title": "每季成交單價中位數", "unit": "萬元/坪", "x": quarters, "series": series}
     return chart, [entry]
 
 

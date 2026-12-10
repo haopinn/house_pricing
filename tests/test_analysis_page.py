@@ -1,0 +1,49 @@
+"""Static contract of the multi-turn question panel. Rendering is checked in a real browser by the reviewer."""
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app.p0b as p0b
+from scripts.moa_villages import load_boundary
+from test_p0b_service import ORIGIN, live_world
+
+STATIC = Path(p0b.ASSETS) / "static"
+
+
+@pytest.fixture
+def page(tmp_path):
+    boundary_path, main_path, state = live_world(tmp_path)
+    prepared = load_boundary(boundary_path)
+    with TestClient(p0b.create_app(p0b.live_source(prepared, [main_path], state), prepared),
+                    base_url=ORIGIN["Origin"]) as session:
+        yield session, session.get("/").text
+
+
+def test_panel_markup(page):
+    session, html = page
+    panel = html[html.index('id="pin-panel"'):]
+    assert panel.index('id="ask-form"') < panel.index('id="pin-form"')
+    textarea = re.search(r'<textarea[^>]*id="ask-input"[^>]*>', panel).group()
+    assert 'maxlength="200"' in textarea and "required" in textarea
+    assert re.search(r'<label[^>]*for="ask-input"', panel)
+    assert re.search(r'<p[^>]*id="ask-status"[^>]*role="status"', panel)
+    assert re.search(r'<ol[^>]*id="ask-log"', panel) and 'id="ask-reset"' in panel
+    assert "OpenAI" in panel and "座標不會外送" in panel
+    for path in ("/static/p0b-ask.js", "/static/p0b-ask.css"):
+        assert path in html and session.get(path).status_code == 200
+    assert html.index("p0b-pin.js") < html.index("p0b-ask.js")
+
+
+def test_scripts_never_inject_markup_and_parse():
+    script = (STATIC / "p0b-ask.js").read_text(encoding="utf-8")
+    for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+        assert banned not in script
+    assert "/api/ask" in script and "pinInvestigation" in script
+    assert re.search(r"\bpin\s*:\s*\(\)\s*=>", (STATIC / "p0b-pin.js").read_text(encoding="utf-8"))
+    if node := shutil.which("node"):
+        for name in ("p0b-ask.js", "p0b-pin.js"):
+            assert subprocess.run([node, "--check", str(STATIC / name)], capture_output=True).returncode == 0

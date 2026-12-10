@@ -19,10 +19,12 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.analysis_chat import Conversation, interpret_question
+from app.analysis_query import LiveAnalysis
 from app.live import Captured, LiveSource
 from app.p0a import ChatFailure, apply_private_headers, pi_classify, point_collection, require_same_origin_json, schema_json
 from app.pin_investigation import PinRequest, investigate, live_pin_query
@@ -48,6 +50,22 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     village_code: str = Field(min_length=1, max_length=32)
     question_id: Question
+
+
+class AskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    thread_id: str | None = Field(default=None, max_length=64)
+    question: str
+    longitude: float = Field(ge=-180, le=180, allow_inf_nan=False)
+    latitude: float = Field(ge=-90, le=90, allow_inf_nan=False)
+
+    @field_validator("question")
+    @classmethod
+    def strip_question(cls, value: str) -> str:
+        value = value.strip()
+        if not 1 <= len(value) <= 200:
+            raise ValueError("問題需為 1 到 200 字。")
+        return value
 
 
 class IntentResult(BaseModel):
@@ -184,7 +202,8 @@ def live_source(boundary: Boundary, mains: list[Path], state: Path = STATE) -> L
 
 def create_app(source: LiveSource, boundary: Boundary,
                classifier: Callable[[Question], IntentResult] | None = None, *,
-               pin_query: Callable[[PinRequest, date], dict] | None = None) -> FastAPI:
+               pin_query: Callable[[PinRequest, date], dict] | None = None,
+               conversation: Conversation | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
@@ -247,6 +266,18 @@ def create_app(source: LiveSource, boundary: Boundary,
             raise HTTPException(503, "落釘調查資料暫時無法使用。") from None
         return JSONResponse(result)
 
+    @app.post("/api/ask")
+    def ask(body: AskRequest, request: Request):
+        require_same_origin_json(request)
+        if conversation is None:
+            raise HTTPException(503, "尚未設定問答。")
+        try:
+            return conversation.ask(body.thread_id, body.question, body.longitude, body.latitude)
+        except ChatFailure as error:
+            raise HTTPException(error.status, str(error)) from None
+        except Exception:
+            raise HTTPException(503, "查詢資料暫時無法使用。") from None
+
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):
         require_same_origin_json(request)
@@ -281,8 +312,10 @@ def main(argv: list[str] | None = None) -> int:
         mains = release_paths()
         source = live_source(boundary, mains, STATE)
         source.capture()
-        pin_query = live_pin_query(mains, raw_archives(), STATE, presale_points=args.presale_points,
+        archives = raw_archives()
+        pin_query = live_pin_query(mains, archives, STATE, presale_points=args.presale_points,
                                    model_path=args.pin_model, registry=args.pin_registry)
+        conversation = Conversation(interpret_question, LiveAnalysis(mains, archives, STATE, boundary), taipei_today)
     except BuildError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -292,7 +325,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         print(f"ERROR: P0b 資料無法載入（{type(error).__name__}）。", file=sys.stderr)
         return 1
-    uvicorn.run(create_app(source, boundary, classify_chat, pin_query=pin_query), host="127.0.0.1", port=args.port,
+    uvicorn.run(create_app(source, boundary, classify_chat, pin_query=pin_query, conversation=conversation),
+                host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
     return 0
 
