@@ -24,16 +24,14 @@
 }
 #village[hidden], #pin-panel[hidden] { display: none; }
 body.pin-on #village { display: none; }
-#pin-toggle, #pin-center, #pin-clear, #pin-submit { padding: .3rem .55rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .8rem; cursor: pointer; }
+#pin-toggle, #pin-clear { padding: .3rem .55rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .8rem; cursor: pointer; }
 #pin-toggle { margin-block-start: .4rem; }
-#pin-toggle[aria-pressed="true"], #pin-submit { background: #285d4f; color: #fff; }
-#pin-toggle:disabled, #pin-submit:disabled { opacity: .55; cursor: default; }
-#pin-form label { display: grid; gap: .2rem; margin-block: .45rem; font-size: .85rem; }
-#pin-form [hidden] { display: none; }
-#pin-form input, #pin-form select { font: inherit; inline-size: 100%; box-sizing: border-box; }
+#pin-toggle[aria-pressed="true"] { background: #285d4f; color: #fff; }
+#pin-toggle:disabled { opacity: .55; cursor: default; }
+#pin-status { margin: .3rem 0 0; font-size: .85rem; }
+#pin-status:empty { margin: 0; }
 #pin-panel .disclosure, #pin-panel figcaption { font-size: .8rem; }
 #pin-panel figure { margin-inline: 0; }
-#pin-chart { display: block; inline-size: 100%; block-size: 190px; }
 #pin-panel table { font-size: .8rem; }
 .investigation-marker { inline-size: 22px; block-size: 22px; border-radius: 50%; background: #1f5f9e; border: 3px solid #fff; box-shadow: 0 0 0 2px #1f5f9e; cursor: grab; }
 .village-head { display: flex; align-items: start; justify-content: space-between; gap: .5rem; }

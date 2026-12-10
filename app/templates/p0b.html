@@ -71,8 +71,7 @@
       <h2 id="pin-title">落釘調查</h2>
       <button type="button" id="pin-clear">清除</button>
     </div>
-    <p>調查圖釘周圍 1 公里內近五年的成交。</p>
-    <button type="button" id="pin-center">用地圖中心</button>
+    <p id="pin-status" role="status" aria-live="polite"></p>
     <section id="ask-section" aria-labelledby="ask-title">
       <h3 id="ask-title">問這附近</h3>
       <form id="ask-form">
@@ -87,35 +86,6 @@
       <p id="ask-status" role="status" aria-live="polite"></p>
       <ol id="ask-log"></ol>
     </section>
-    <form id="pin-form" novalidate>
-      <label>交易類型
-        <select id="pin-market" name="market">
-          <option value="resale">成屋</option>
-          <option value="presale">預售屋</option>
-        </select>
-      </label>
-      <label>建物型態
-        <select id="pin-type" name="building_type">
-          <option value="highrise">住宅大樓（11 層含以上有電梯）</option>
-          <option value="midrise">華廈（10 層含以下有電梯）</option>
-        </select>
-      </label>
-      <label>扣車位面積（坪）<input id="pin-area" name="area_ping" type="number" min="0" step="any" value="40" required></label>
-      <label>房數<input id="pin-rooms" name="rooms" type="number" min="0" step="1" value="3" required></label>
-      <label id="pin-age-label">屋齡（年）<input id="pin-age" name="age_years" type="number" min="0" step="any" value="2" required></label>
-      <button type="submit" id="pin-submit">送出查詢</button>
-    </form>
-    <p id="pin-status" role="status" aria-live="polite"></p>
-    <figure>
-      <canvas id="pin-chart" width="640" height="320" role="img"
-              aria-label="落釘範圍季度中位數走勢與 95% 區間，今日估值與 80% 區間"></canvas>
-      <figcaption id="pin-legend">深色線為季度成交中位數，淺色帶為中位數的 95% 信賴區間。橘色點為今日估價與 80% 單戶預測區間。</figcaption>
-    </figure>
-    <table>
-      <caption>落釘範圍季度統計</caption>
-      <thead><tr><th scope="col">季度</th><th scope="col">n</th><th scope="col">位置數</th><th scope="col">中位數（萬元/坪）</th><th scope="col">95% 區間</th></tr></thead>
-      <tbody id="pin-quarters"></tbody>
-    </table>
     <p class="disclosure">統計推估，非正式鑑價。</p>
   </section>
 </main>

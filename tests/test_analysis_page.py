@@ -26,7 +26,9 @@ def page(tmp_path):
 def test_panel_markup(page):
     session, html = page
     panel = html[html.index('id="pin-panel"'):]
-    assert panel.index('id="ask-form"') < panel.index('id="pin-form"')
+    for removed in ("pin-form", "pin-center", "pin-chart", "pin-quarters", "用地圖中心", "近五年的成交"):
+        assert removed not in html
+    assert re.search(r'<p[^>]*id="pin-status"[^>]*role="status"', panel) and "非正式鑑價" in panel
     textarea = re.search(r'<textarea[^>]*id="ask-input"[^>]*>', panel).group()
     assert 'maxlength="200"' in textarea and "required" in textarea
     assert re.search(r'<label[^>]*for="ask-input"', panel)
