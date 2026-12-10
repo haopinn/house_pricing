@@ -148,7 +148,7 @@ def test_answers_state_the_finding_and_its_limits():
     assert "-1" in text and "越低" in text and "不代表因果" in text
     reply = answer(period(PREVIOUS, 15, 50, 5, 100) + period(RECENT, 10, 50, 10, 100), analysis="new_build")
     assert "新成屋" in reply["answer"] and "12.5" in reply["answer"] and "主要來自新成屋占比" in reply["answer"]
-    assert "缺完工年月" in reply["answer"]
+    assert "另有 0 筆預售屋另計；0 筆缺完工年月，未納入屋齡分析。" in reply["answer"] and "推測" not in reply["answer"]
     values = {i["label"]: i["value"] for i in section(reply, "Applied Filters")["items"]}
     assert values["期間"] == "近 24 個月"
     reply = answer(period(PREVIOUS, 15, 50, 5, 100) + period(RECENT, 15, 55, 5, 110), analysis="new_build")
@@ -170,3 +170,27 @@ def test_large_counts_have_thousands_separators():
     reply = answer([("highrise", RECENT, 1000, 50, 5.0)] * 1200, analysis="summary")
     assert "1,200 筆" in reply["answer"]
     assert {i["label"]: i["value"] for i in section(reply, "Sample Size")["items"]}["臺北市信義區"] == "1,200 筆"
+
+
+def test_presale_is_explained_in_the_answer_and_the_evidence():
+    homes = period(PREVIOUS, 15, 50, 5, 100) + period(RECENT, 10, 50, 10, 100)
+    deals = [deal(i, "信義區", *spec) for i, spec in enumerate(homes)]
+    deals += [deal(100 + i, "信義區", "highrise", RECENT, 2000, 90, None, True) for i in range(1200)]
+    deals += [deal(5000 + i, "信義區", "highrise", RECENT, 1000, 50, None) for i in range(3)]
+    data = book(deals, ())
+
+    def run_query(q, longitude, latitude, today):
+        place = {"county": "臺北市", "town": "信義區", "longitude": longitude, "latitude": latitude, "x": X, "y": Y,
+                 "radius_m": q["radius_m"]}
+        return {**analyze(data, points([]), q, PLACE, today), "releases": 1, "captured_on": None,
+                "points_checked_at": None, "place": place}
+
+    chat, _ = talk(patch(analysis="new_build"), patch(analysis="trend"), query=run_query)
+    first = chat.ask(None, "？", LON, LAT)
+    assert "另有 1,200 筆預售屋另計；3 筆缺完工年月，未納入屋齡分析。" in first["answer"]
+    sample = {i["label"]: i["value"] for i in section(first, "Sample Size")["items"]}
+    assert sample["行政區預售屋（另計）"] == "1,200 筆" and sample["缺完工年月"] == "3 筆"
+    second = chat.ask(first["thread_id"], "走勢", LON, LAT)
+    assert "臺北市信義區預售屋" in second["answer"] and "預售屋以簽約日計，交屋後才列入，近兩年筆數偏少。" in second["answer"]
+    quiet = answer([("highrise", RECENT, 1000, 50, 5.0)] * 30, analysis="trend")
+    assert "預售屋" not in quiet["answer"]

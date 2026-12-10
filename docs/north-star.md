@@ -79,7 +79,7 @@ flowchart TB
 
   subgraph UI["⑧ 前端"]
     direction LR
-    U1["Exploration Mode🟡<br/>P0b 全臺 MapLibre 成交群聚、村里年度摘要、雙北落釘調查"]
+    U1["Exploration Mode🟡<br/>P0b 全臺 MapLibre 成交群聚、村里年度摘要、本島落釘調查"]
     U2["Agent Mode🟡<br/>落釘多輪問答與 Analysis Evidence<br/>與地圖、圖表共用查詢範圍"]
     U3["Spec Renderer⬜<br/>白名單元件 + 固定圖層型別<br/>只呈現已驗證的結果"]
   end
@@ -159,7 +159,7 @@ sequenceDiagram
 | 01 | **Spatial Data Foundation**（DE / GIS） | 多個 release 可安全重跑；`int_transactions` 含清理旗標與車位拆分；geocode 附 precision（目前未實作）並 join 進 Silver；門牌覆蓋率門檻（待定）；release DQ 摘要；GeoParquet 匯出 | 🟡 買賣 15 季已回補（1.3M 列）、staging + dbt tests 完成；MOA 門牌改以棟查詢：80,338／493,903 棟已定位（16.3%，含租賃，2026-12-10），買賣成交已定位 227,867 列；地號中心點 9,598／228,954（4.2%）暫停 |
 | 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n）；互動地圖與摘要每次動作讀取同一版本 | 🟡 P0b 已驗證全臺地圖、村里選取、年度摘要與即時讀取；位置搜尋及時間篩選待做；可下載 HTML 報表已於 2026-12-03 移除 |
 | 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用）；逐點 regression kriging 內插 PoC 與 variogram 診斷（非 point-in-time，未取代 baseline） |
-| 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗） |
+| 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗）；樹＋座標通過驗證並採用（MAE 6.29 萬元/坪，n=2,636） |
 | 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | 🟡 落釘多輪問答、10 題 golden questions 與證據面板（見 [Phase Path](phase-path.md#p0b-落釘多輪問答)）；地名解析與完整 DashboardSpec 待做 |
 | 06 | **Advanced Research & Agent Eval** | GNN／時空模型 ablation；約 100 題 spatial agent benchmark，比較不同 agent 設計 | ⏸ |
 
@@ -228,6 +228,11 @@ Session 結束時：
 | 2026-12-10 | 落釘面板開放自由輸入與多輪追問（提前做 M05 的一部分）。問題文字與查詢條件經 Pi 送 OpenAI，座標與行政區不外送，取代 2026-12-01「只外送固定題目」對此面板的限制。模型只輸出要改的條件，SQL 由程式產生。 |
 | 2026-12-10 | 合理價改用可解釋的 Ridge＋行政區（M1）。雙北 2026-06-11 起的時序留出 n=3,005，MAE 11.0 萬元/坪；同批行政區×屋型中位數 13.2，Extra Trees 10.3；80% 區間涵蓋 78.7%。未做空間留出，只以「實驗性」顯示。 |
 | 2026-12-10 | MOA 門牌以棟為單位查詢：去樓層、保留 `號之N`（`號之N` 後直接接阿拉伯數字樓層時有歧義，整串保留）。既有 629,017 個樓層列併入棟列，同棟取最早查到且在區內的點，備份在 `data/geocoding/moa-locations/backups/`。寫入時檢查點位須落在門牌的行政區，否則改 review。既有 917 個區外或無村里的點降為 review。租賃主表（15 季、544,336 列）建 Parquet 並入列。待查由 756,075 降至 408,191（含租賃），以 3 秒一筆計約 14 天。 |
+| 2026-12-10 | 落釘摘要與問答由雙北開放到臺灣本島 19 縣市（取代 2026-12-06 的雙北範圍）；離島仍不支援。新竹市、嘉義市的實價登錄不分區，行政區統計以全市計。估價回歸、訓練資料與 `/api/pin-investigation` 維持雙北，外縣市估價只列相似成交。 |
+| 2026-12-10 | 落釘統計把預售屋與成屋分開。完工日晚於交易日的成交是預售屋（281,496 筆），原先誤當「缺完工年月」丟掉；現以簽約日另畫一條線，不併入成屋中位數，因為交屋後才登錄，近年筆數會偏少。完工年月空白的 4,913 筆視為屋齡未知的成屋，只排除在屋齡相關分析之外。 |
+| 2026-12-10 | [樹模型估價評估](../research/tree_valuation.md)：樹＋座標在時間留出（n=4,980）MAE 6.19 萬元/坪，Ridge 8.48；空間與時空留出、雙北也都贏。80% 區間涵蓋率 85.3% 超出 75–85%，依事先訂的規則不換上線。加入預售屋訓練沒有幫助。 |
+| 2026-12-10 | 租金不併入房價模型。租金當變數或混進訓練，在 2025 兩個時間窗（有座標測試列 n=5,814、5,439）都沒有改善估價；整戶住宅租約 84% 是租金受限的社會住宅包租代管。租金另建模型。 |
+| 2026-12-10 | 合理價改用樹＋座標，涵蓋本島，取代同日的雙北 Ridge。修正區間校準後以 2026-06-11 起的成交驗證（n=2,636）：MAE 6.29 萬元/坪，Ridge 8.33，80% 區間涵蓋率 76.3%。測試不足 100 筆的縣市區間偏窄，回答會加註。「各變數影響」仍由 Ridge 產生。 |
 
 Backlog（已想到、但不在目前焦點）：租賃明細表、dbt 與租金分析、預售屋納入共用資料管線、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
 

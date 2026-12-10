@@ -59,7 +59,7 @@ UNSUPPORTED = {
     "forecast": "只提供歷史成交統計，不預測未來價格。",
     "out_of_scope": f"這個問題不在目前支援的分析範圍。目前可以問：{ASK_TOPICS}。",
 }
-OUTSIDE = "這個位置不在目前支援的範圍（雙北）。請把圖釘移到臺北市或新北市內再問。"
+OUTSIDE = "這個位置不在目前支援的範圍（臺灣本島）。請把圖釘移到本島陸地上再問。"
 
 
 def interpret_question(question: str, query: dict | None) -> Patch:
@@ -146,7 +146,10 @@ def trend_answer(result: dict, query: dict) -> str:
         else:
             parts.append(f"{name}的季度單價中位數從 {known[0][0]} 的 {fmt(known[0][1])} 到 "
                          f"{known[-1][0]} 的 {fmt(known[-1][1])} 萬元/坪")
-    lead = "；".join(parts) + "。資料約從 2023 年起才完整，最近一季仍在登錄中。" if parts else ""
+    note = "資料約從 2023 年起才完整，最近一季仍在登錄中。"
+    if any(series["scope"] == "presale" for series in chart.get("series", [])):
+        note += "預售屋以簽約日計，交屋後才列入，近兩年筆數偏少。"
+    lead = "；".join(parts) + "。" + note if parts else ""
     return lead + summary_text(result, query["months"])
 
 
@@ -238,19 +241,24 @@ def estimate_answer(result: dict, query: dict) -> str:
         return "目前沒有可用的估價模型。" + comp
     metrics = result["model_metrics"]
     district = result["scopes"]["district"]["label"]
+    if "thin" in metrics:
+        scope_note = "已納入圖釘位置，未納入樓層和屋況。"
+        if metrics["thin"]:
+            scope_note += "這個縣市的回測樣本不足 100 筆，區間可能偏窄。"
+    else:
+        scope_note = f"這是{district}的平均水準，未納入路段、樓層和屋況。"
     return (f"實驗性估計：{TYPE_NAMES[query['building_types'][0]]} {fmt(query['area_ping'])} 坪、"
             f"屋齡 {fmt(query['age_years'])} 年、{fmt(query['rooms'])} 房，約 {fmt(estimate['price'])} 萬元/坪"
             f"（{round(estimate['level'] * 100)}% 區間 {fmt(estimate['low'])}–{fmt(estimate['high'])}），"
             f"總價約 {fmt(estimate['total'])} 萬元（{fmt(estimate['total_low'])}–{fmt(estimate['total_high'])} 萬元），"
-            f"不含車位。這是{district}的平均水準，未納入路段、樓層和屋況。{comp}"
+            f"不含車位。{scope_note}{comp}"
             f"回測平均誤差 {fmt(round(metrics['mae'], 1))} 萬元/坪。統計推估，非正式鑑價。")
 
 
 def new_build_answer(result: dict, query: dict) -> str:
     nb = result["new_build"]
     district = result["scopes"]["district"]["label"]
-    excluded = (f"另有 {fmt(result['excluded_missing_age'])} 筆缺完工年月未納入，"
-                "推測多為新成屋，結果可能低估新成屋的影響。")
+    excluded = f"另有 {fmt(result['presale']['district']['n'])} 筆預售屋另計；{fmt(result['missing_age'])} 筆缺完工年月，未納入屋齡分析。"
     if nb["change"] is None:
         return f"{district}近 {result['window_months']} 個月的樣本不足，無法拆解。{excluded}"
     previous, recent = nb["previous"], nb["recent"]
@@ -304,17 +312,18 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
         spatial = [
             {"label": "圖釘", "value": f"{place['latitude']:.5f}, {place['longitude']:.5f}"},
             {"label": "半徑", "value": radius_text(query["radius_m"])},
-            {"label": "行政區", "value": f"{place['county']}{place['town']}"},
+            {"label": "行政區", "value": scopes["district"]["label"]},
             {"label": "座標系", "value": "EPSG:3826"}]
         sources = [
-            {"label": "查詢表", "value": "located_deals（內政部實價登錄成屋，雙北）"},
+            {"label": "查詢表", "value": "located_deals（內政部實價登錄成屋與預售屋，臺灣本島）"},
             {"label": "季包", "value": f"{result['releases']} 份"},
             {"label": "座標來源", "value": "MOA 門牌定位"}]
         sample = [{"label": s["label"], "value": f"{fmt(s['n'])} 筆" + (f"（{s['flag']}）" if s["flag"] else "")}
                   for s in (scopes["nearby"], scopes["district"])]
         sample += [
             {"label": "行政區定位率", "value": pct(result["coverage"]) if result["coverage"] is not None else "無資料"},
-            {"label": "缺屋齡而未納入", "value": f"{fmt(result['excluded_missing_age'])} 筆"}]
+            {"label": "行政區預售屋（另計）", "value": f"{fmt(result['presale']['district']['n'])} 筆"},
+            {"label": "缺完工年月", "value": f"{fmt(result['missing_age'])} 筆"}]
         freshness = [
             {"label": "最近成交日", "value": result["latest_trade_date"] or "無資料"},
             {"label": "季包下載日", "value": result["captured_on"] or "無資料"},

@@ -1,4 +1,4 @@
-"""Deterministic resale analytics around a pin in 臺北市 and 新北市.
+"""Deterministic resale analytics around a pin anywhere on the main island of Taiwan.
 
 Numbers come only from SQL run in an in-memory DuckDB over Polars frames. No model calls, no printing.
 Every result carries the SQL and parameters that produced it, so the displayed numbers can be reproduced.
@@ -18,12 +18,12 @@ import duckdb
 import polars as pl
 
 from app.pin_investigation import RADIUS_M, overview, window_start
-from scripts.hedonic_model import predict_log
+from scripts.hedonic_model import TREE_KIND, predict_log
 from scripts.moa_villages import Boundary
+from scripts.tree_model import predict_log as predict_tree_log
 from scripts.pin_valuation_data import (
-    BBOX,
+    ALL_COUNTIES,
     BUILDING_TYPES,
-    COUNTIES,
     TAIPEI,
     _TO_3826,
     _archive_index,
@@ -35,69 +35,65 @@ from scripts.pin_valuation_data import (
 TYPES = {**BUILDING_TYPES, "公寓(5樓含以下無電梯)": "apartment"}
 MIN_MEDIAN_N = 5
 MIN_SAMPLE_N = 20
+# 實價登錄 files every deal in these cities under the city name instead of the district.
+CITIES_WITHOUT_DISTRICTS = ("新竹市", "嘉義市")
 FRACTIONS = [round(i / 50, 2) for i in range(51)]  # 0.0, 0.02, ..., 1.0
 
 DEAL_SCHEMA = {
     "deal_id": pl.Int64, "county": pl.String, "town": pl.String, "building_type": pl.String,
     "trade_date": pl.Date, "total_wan": pl.Float64, "price_wan_ping": pl.Float64,
-    "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64,
+    "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64, "presale": pl.Boolean,
 }
 MEMBER_SCHEMA = {"deal_id": pl.Int64, "release": pl.String, "row_id": pl.String}
-DROPPED_SCHEMA = {"county": pl.String, "town": pl.String, "trade_date": pl.Date}
 POINT_SCHEMA = {"release": pl.String, "row_id": pl.String, "x": pl.Float64, "y": pl.Float64}
 
 
 @dataclass(frozen=True)
 class DealBook:
-    deals: pl.DataFrame    # deal_id, county, town, building_type, trade_date, total_wan, price_wan_ping, area_ping, rooms, age_years
+    deals: pl.DataFrame    # deal_id, county, town, building_type, trade_date, total_wan, price_wan_ping, area_ping, rooms, age_years, presale
     members: pl.DataFrame  # deal_id, release, row_id: every release occurrence of the deal
-    dropped: pl.DataFrame  # county, town, trade_date: deals left out only because the completion date is missing
     releases: int          # number of input releases
     captured_on: date | None  # latest archive capture date
 
 
-def load_book(mains, archives, today: date) -> DealBook:
+def load_book(mains, archives, today: date, counties: tuple[str, ...] = ALL_COUNTIES) -> DealBook:
     index = _archive_index(archives)
     released = {release: captured for release, (_path, captured) in index.items()}
     stats = {"resale": Counter()}
     rows: list[dict] = []
     for path in mains:
-        rows += _resale_candidates(Path(path), {}, released, today, stats, types=TYPES)
+        rows += _resale_candidates(Path(path), {}, released, today, stats, types=TYPES, counties=counties,
+                                   require_age=False)
     _select(rows)
 
     deal_rows = sorted((r for r in rows if r["reason"] is None), key=lambda r: (r["county"], r["record_id"]))
     deal_ids = {(r["county"], r["record_id"]): i for i, r in enumerate(deal_rows, start=1)}
     deals = [{"deal_id": i, "county": r["county"], "town": r["town"], "building_type": r["building_type"],
               "trade_date": r["trade_date"], "total_wan": r["total_wan"], "price_wan_ping": r["price_wan_ping"],
-              "area_ping": r["area_ping"], "rooms": r["rooms"], "age_years": r["age_years"]}
+              "area_ping": r["area_ping"], "rooms": r["rooms"], "age_years": r["age_years"],
+              "presale": r["presale"]}
              for i, r in enumerate(deal_rows, start=1)]
 
     members = []
-    dropped: dict[tuple[str, str], dict] = {}
     for r in rows:
         key = (r["county"], r["record_id"])
-        if key in deal_ids:
-            if r["reason"] in (None, "duplicate"):
-                members.append({"deal_id": deal_ids[key], "release": r["release"], "row_id": r["row_id"]})
-        elif r["reason"] == "invalid_age" and key not in dropped:
-            dropped[key] = {"county": r["county"], "town": r["town"], "trade_date": r["trade_date"]}
+        if key in deal_ids and r["reason"] in (None, "duplicate"):
+            members.append({"deal_id": deal_ids[key], "release": r["release"], "row_id": r["row_id"]})
 
     captured = [c for _path, c in index.values() if c is not None]
     return DealBook(
         deals=pl.DataFrame(deals, schema=DEAL_SCHEMA),
         members=pl.DataFrame(members, schema=MEMBER_SCHEMA),
-        dropped=pl.DataFrame(list(dropped.values()), schema=DROPPED_SCHEMA),
         releases=len(index),
         captured_on=max(captured) if captured else None,
     )
 
 
 def read_points(state: Path) -> tuple[pl.DataFrame, float | None]:
-    """Matched address points inside BBOX, projected to EPSG:3826 in one vectorised call."""
-    west, south, east, north = BBOX
+    """Matched address points, projected to EPSG:3826 in one vectorised call."""
     kept = []
     for (release, row_id), (longitude, latitude, epoch, _key) in _matched_links(state).items():
-        if longitude is None or latitude is None or not (west <= longitude <= east and south <= latitude <= north):
+        if longitude is None or latitude is None:
             continue
         kept.append((release, row_id, float(longitude), float(latitude), epoch))
     if not kept:
@@ -117,8 +113,8 @@ def locate_pin(boundary: Boundary, longitude: float, latitude: float) -> dict | 
     if match.height == 0:
         return None
     county, town = match.select("county", "town").row(0)
-    if county not in COUNTIES:
-        return None
+    if county in CITIES_WITHOUT_DISTRICTS:
+        town = county
     x, y = _TO_3826.transform(longitude, latitude)
     return {"x": float(x), "y": float(y), "county": county, "town": town}
 
@@ -127,7 +123,6 @@ def open_connection(book: DealBook, points: pl.DataFrame) -> duckdb.DuckDBPyConn
     con = duckdb.connect()
     con.register("deals", book.deals)
     con.register("members", book.members)
-    con.register("dropped", book.dropped)
     con.register("points", points)
     # A deal can have several release occurrences; only the first positioned one supplies its point.
     con.execute("""
@@ -148,7 +143,7 @@ def open_connection(book: DealBook, points: pl.DataFrame) -> duckdb.DuckDBPyConn
     return con
 
 
-OVERVIEW = """SELECT trade_date, price_wan_ping, x, y
+OVERVIEW = """SELECT trade_date, price_wan_ping, x, y, presale
 FROM located_deals
 WHERE x IS NOT NULL
   AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
@@ -156,19 +151,22 @@ WHERE x IS NOT NULL
 ORDER BY deal_id"""
 
 # Both scopes in one CTE. Nearby ignores district; district includes deals without a point.
-SCOPED = """WITH scoped AS (
-    SELECT 'nearby' AS scope, deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, area_ping, TRUE AS located
+# Presale deals stay in all_scoped only; `scoped` (existing homes) excludes them.
+SCOPED = """WITH all_scoped AS (
+    SELECT 'nearby' AS scope, deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, area_ping, TRUE AS located, presale
     FROM located_deals
     WHERE x IS NOT NULL
       AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
       AND list_contains($types, building_type)
     UNION ALL
-    SELECT 'district', deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, area_ping, x IS NOT NULL
+    SELECT 'district', deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, area_ping, x IS NOT NULL, presale
     FROM located_deals
     WHERE county = $county AND town = $town
       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
       AND list_contains($types, building_type)
+), scoped AS (
+    SELECT * FROM all_scoped WHERE NOT presale
 )"""
 
 SUMMARY = f"""SELECT s.scope,
@@ -191,6 +189,23 @@ TREND = f"""SELECT scope,
     CASE WHEN count(*) >= {MIN_MEDIAN_N} THEN round(quantile_cont(price_wan_ping, 0.5), 1) END AS median
 FROM scoped
 GROUP BY scope, label"""
+
+TREND_PRESALE = f"""SELECT
+    CAST(year(trade_date) AS VARCHAR) || '-Q' || CAST(quarter(trade_date) AS VARCHAR) AS label,
+    count(*) AS n,
+    CASE WHEN count(*) >= {MIN_MEDIAN_N} THEN round(quantile_cont(price_wan_ping, 0.5), 1) END AS median
+FROM all_scoped
+WHERE scope = 'district' AND presale
+GROUP BY label"""
+
+# One row per scope. missing_age is the same for both rows: existing district homes without a completion date.
+PRESALE = f"""SELECT s.scope,
+    count(k.scope) AS n,
+    CASE WHEN count(k.scope) >= {MIN_MEDIAN_N} THEN round(quantile_cont(k.price_wan_ping, 0.5), 1) END AS median,
+    (SELECT count(*) FROM scoped WHERE scope = 'district' AND age_years IS NULL) AS missing_age
+FROM (VALUES ('nearby'), ('district')) AS s(scope)
+LEFT JOIN all_scoped AS k ON k.scope = s.scope AND k.presale
+GROUP BY s.scope"""
 
 BUDGET = f"""SELECT scope, count(*) AS n,
     CASE WHEN count(*) >= {MIN_MEDIAN_N}
@@ -242,10 +257,10 @@ GROUP BY building_type"""
 AGE_CORR = f"""SELECT count(*) AS n,
     CASE WHEN count(*) >= {MIN_SAMPLE_N} THEN round(corr(age_years, price_wan_ping), 2) END AS correlation
 FROM scoped
-WHERE scope = $chart_scope"""
+WHERE scope = $chart_scope AND age_years IS NOT NULL"""
 AGE_POINTS = """SELECT age_years, price_wan_ping
 FROM scoped
-WHERE scope = $chart_scope
+WHERE scope = $chart_scope AND age_years IS NOT NULL
 ORDER BY hash(deal_id), deal_id
 LIMIT 300"""
 
@@ -263,7 +278,7 @@ NEW_BUILD = f""", periods AS (
         avg(price_wan_ping) FILTER (WHERE trade_date < CAST($split AS DATE) AND age_years > 2) AS prev_old,
         avg(price_wan_ping) FILTER (WHERE trade_date >= CAST($split AS DATE) AND age_years > 2) AS recent_old
     FROM scoped
-    WHERE scope = 'district'
+    WHERE scope = 'district' AND age_years IS NOT NULL
 ), effects AS (
     -- A group missing in one period takes the other period's mean (it then only moves the mix);
     -- missing in both, its mean is 0 and it contributes nothing.
@@ -334,6 +349,7 @@ def _summary(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict,
 
 def _trend(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
     rows, entry = _run(con, "trend", TREND, dict(base))
+    presale_rows, presale_entry = _run(con, "trend_presale", TREND_PRESALE, dict(base))
     found = {(scope, label): (n, median) for scope, label, n, median in rows}
     quarters = _quarters(date.fromisoformat(base["start"]), date.fromisoformat(base["end"]))
     series = []
@@ -343,10 +359,15 @@ def _trend(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, l
         cells = [found.get((scope, q), (0, None)) for q in quarters]
         series.append({"scope": scope, "name": scopes[scope]["label"],
                        "values": [median for _n, median in cells], "n": [n for n, _median in cells]})
+    if presale_rows:
+        found_presale = {label: (n, median) for label, n, median in presale_rows}
+        cells = [found_presale.get(q, (0, None)) for q in quarters]
+        series.append({"scope": "presale", "name": f"{scopes['district']['label']}預售屋",
+                       "values": [median for _n, median in cells], "n": [n for n, _median in cells]})
     if not series:
-        return {"kind": "none"}, [entry]
+        return {"kind": "none"}, [entry, presale_entry]
     chart = {"kind": "line", "title": "每季成交單價中位數", "unit": "萬元/坪", "x": quarters, "series": series}
-    return chart, [entry]
+    return chart, [entry, presale_entry]
 
 
 def _budget(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
@@ -434,7 +455,7 @@ def _age_price(con, base, query, scopes, chart_scope, extra, model) -> tuple[dic
     effect = _age_effect(model, base)
     if effect is not None:
         extra["age_effect"] = effect
-        extra.update(_used(model))
+        extra.update(_used(model, base["county"]))
     point_rows, points_entry = _run(con, "age_points", AGE_POINTS, params)
     label = scopes[chart_scope]["label"]
     chart = {"kind": "scatter", "scope": chart_scope, "title": f"{label}：屋齡與單價", "unit": "萬元/坪",
@@ -465,8 +486,15 @@ def _new_build(con, base, query, scopes, chart_scope, extra, model) -> tuple[dic
     return chart, [entry]
 
 
-def _used(model: dict) -> dict:
-    return {"model_version": f"回歸 {model['version']}（{model['as_of']}）", "model_metrics": model["metrics"]}
+def _used(model: dict, county: str) -> dict:
+    if model.get("kind") != TREE_KIND:
+        return {"model_version": f"回歸 {model['version']}（{model['as_of']}）", "model_metrics": model["metrics"]}
+    metrics = dict(model["metrics"])
+    counties = model["metrics"]["counties"]
+    if county in counties:
+        metrics["mae"] = counties[county]
+    metrics["thin"] = county not in counties
+    return {"model_version": f"樹模型 {model['version']}（{model['as_of']}）", "model_metrics": metrics}
 
 
 def _age_effect(model: dict | None, base: dict) -> dict | None:
@@ -493,22 +521,33 @@ def _estimate(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict
     target = {"county": base["county"], "town": base["town"], "building_type": base["types"][0],
               "area_ping": float(area), "rooms": query["rooms"], "age_years": float(age),
               "trade_date": date.fromisoformat(base["end"])}
+    tree = model.get("kind") == TREE_KIND
     try:
-        log_price = predict_log(model["model"], target)
+        if tree:
+            frame = pl.DataFrame({
+                "county": [base["county"]], "town": [base["town"]], "building_type": [base["types"][0]],
+                "trade_date": [target["trade_date"]], "area_ping": [float(area)], "rooms": [query["rooms"]],
+                "age_years": [float(age)], "x": [base["px"]], "y": [base["py"]], "presale": [False]})
+            log_price = float(predict_tree_log(model["model"], frame)[0])
+        else:
+            log_price = predict_log(model["model"], target)
     except ValueError:
         return {"kind": "none"}, [entry]
     half = model["half_width_log"]
+    if tree:
+        half = half["counties"].get(base["county"], half["default"])
     low, high = log_price - half, log_price + half
     extra["estimate"] = {
         "price": round(math.exp(log_price), 1), "low": round(math.exp(low), 1), "high": round(math.exp(high), 1),
         "total": round(math.exp(log_price) * area, 1), "total_low": round(math.exp(low) * area, 1),
         "total_high": round(math.exp(high) * area, 1), "level": ESTIMATE_LEVEL,
     }
-    extra.update(_used(model))
+    extra.update(_used(model, base["county"]))
+    title = "各變數對單價的影響（全臺回歸，其他條件相同）" if tree else "各變數對單價的影響（其他條件相同）"
     groups = [{"label": item["name"], "bars": [{"scope": "district", "name": item["name"], "n": None,
                                                "value": item["pct"], "low": item["low"], "high": item["high"]}]}
               for item in model["effects"]]
-    chart = {"kind": "bars", "title": "各變數對單價的影響（其他條件相同）", "unit": "%", "groups": groups}
+    chart = {"kind": "bars", "title": title, "unit": "%", "groups": groups}
     return chart, [entry]
 
 
@@ -528,7 +567,8 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
     base = {"start": start.isoformat(), "end": today.isoformat(), "types": list(query["building_types"]),
             "px": float(place["x"]), "py": float(place["y"]), "radius_m": radius,
             "county": place["county"], "town": place["town"]}
-    labels = {"nearby": _nearby_label(radius), "district": f"{place['county']}{place['town']}"}
+    labels = {"nearby": _nearby_label(radius),
+              "district": place["town"] if place["town"] == place["county"] else f"{place['county']}{place['town']}"}
 
     with closing(open_connection(book, points)) as con:
         rows, summary_entry = _run(con, "summary", SUMMARY, dict(base))
@@ -543,22 +583,21 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
         chart_scope = "nearby" if scopes["nearby"]["n"] >= MIN_SAMPLE_N else "district"
         extra: dict[str, Any] = {}  # analysis-specific keys, merged into the result below
         chart, entries = ANALYSES[analysis](con, base, query, scopes, chart_scope, extra, model)
+        presale_rows, presale_entry = _run(con, "presale", PRESALE, dict(base))
 
     district = scopes["district"]
-    excluded = book.dropped.filter(
-        (pl.col("county") == place["county"]) & (pl.col("town") == place["town"])
-        & (pl.col("trade_date") >= start) & (pl.col("trade_date") <= today)
-    ).height
+    presale = {scope: {"n": n, "median": median} for scope, n, median, _missing in presale_rows}
     return {
         "analysis": analysis,
         "window": {"start": start.isoformat(), "end": today.isoformat()},
         "window_months": months,
         "scopes": scopes,
         "coverage": district["located"] / district["n"] if district["n"] else None,
-        "excluded_missing_age": excluded,
+        "presale": presale,
+        "missing_age": presale_rows[0][3],
         "latest_trade_date": max(latest).isoformat() if latest else None,
         "chart": chart,
-        "sql": [summary_entry, *entries],
+        "sql": [summary_entry, *entries, presale_entry],
         "model_version": None,
         "model_metrics": None,
         **extra,
@@ -607,8 +646,10 @@ class LiveAnalysis:
             found = con.execute(OVERVIEW, {"px": place["x"], "py": place["y"], "radius_m": RADIUS_M,
                                            "start": window_start(today), "end": today}).fetchall()
         rows = [{"trade_date": day, "price_wan_ping": price, "x": x, "y": y, "location_group": (round(x), round(y))}
-                for day, price, x, y in found]
-        return overview(rows, place["x"], place["y"], today)
+                for day, price, x, y, presale in found if not presale]
+        presale = [{"trade_date": day, "price_wan_ping": price, "x": x, "y": y, "location_group": (round(x), round(y))}
+                   for day, price, x, y, is_presale in found if is_presale]
+        return overview(rows, place["x"], place["y"], today, presale)
 
 
 def _checked_at(epoch: float | None) -> str | None:

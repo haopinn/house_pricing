@@ -10,7 +10,7 @@
   const ASK_INK = '#192a2d';
   const ASK_MUTED = '#465853';
   const ASK_GRID = '#d6e0db';
-  const ASK_SCOPE_COLOR = { nearby: '#1f5f9e', district: '#8b4326' };
+  const ASK_SCOPE_COLOR = { nearby: '#1f5f9e', district: '#8b4326', presale: '#6a4c93' };
   const ASK_FIELD_NAMES = {
     analysis: '分析', months: '期間', building_types: '屋型', radius_m: '半徑', budget_wan: '預算',
     area_ping: '坪數', age_years: '屋齡', rooms: '房數', pin: '位置',
@@ -99,9 +99,9 @@
       class: 'ask-plot' });
   }
 
-  // Padding in viewBox units; the top leaves room for a legend and the unit label when needed.
-  function askPadding(legend) {
-    return { l: 44, r: 12, t: legend ? 36 : 22, b: 30 };
+  // Padding in viewBox units; the top leaves 14 per legend row above the unit label.
+  function askPadding(legendRows = 0) {
+    return { l: 44, r: 12, t: legendRows ? 22 + 14 * legendRows : 22, b: 30 };
   }
 
   // Linear scale from a data domain to a pixel range.
@@ -144,15 +144,42 @@
     return ASK_SCOPE_COLOR[item.scope] || ASK_MUTED;
   }
 
-  function askLegend(series, pad) {
-    const group = askSvgEl('g');
+  // Entries wrap to a new row before they would pass the right edge; a row is 14 units tall.
+  function askLegendLayout(series) {
+    const pad = askPadding();
+    const right = ASK_W - pad.r;
     let x = pad.l;
-    for (const item of series) {
-      group.append(askSvgEl('rect', { x, y: 4, width: 9, height: 9, fill: askColor(item) }));
-      group.append(askSvgText(x + 13, 12, item.name, { fill: ASK_INK }));
-      x += 13 + item.name.length * 12 + 16;
+    let row = 0;
+    const placed = series.map((item) => {
+      const width = 13 + askTextWidth(item.name);
+      if (x > pad.l && x + width > right) {
+        row += 1;
+        x = pad.l;
+      }
+      const entry = { item, x, y: 14 * row };
+      x += width + 16;
+      return entry;
+    });
+    return { placed, rows: row + 1 };
+  }
+
+  function askLegend({ placed }) {
+    const group = askSvgEl('g');
+    for (const { item, x, y } of placed) {
+      if (item.scope === 'presale') {
+        group.append(askSvgEl('line', { x1: x, x2: x + 9, y1: y + 8.5, y2: y + 8.5, stroke: askColor(item),
+          'stroke-width': 3, 'stroke-dasharray': '5 4' }));
+      } else {
+        group.append(askSvgEl('rect', { x, y: y + 4, width: 9, height: 9, fill: askColor(item) }));
+      }
+      group.append(askSvgText(x + 13, y + 12, item.name, { fill: ASK_INK }));
     }
     return group;
+  }
+
+  // Presale series are dashed; the other scopes are solid.
+  function askDash(item) {
+    return item.scope === 'presale' ? { 'stroke-dasharray': '5 4' } : {};
   }
 
   // ---- chart kinds ----
@@ -166,13 +193,14 @@
 
     const xs = chart.x || [];
     const n = xs.length;
-    const pad = askPadding(series.length > 1);
+    const legend = series.length > 1 ? askLegendLayout(series) : null;
+    const pad = askPadding(legend ? legend.rows : 0);
     const ticks = askTicks(Math.min(...all), Math.max(...all));
     const yAt = askLinear(ticks[0], ticks[ticks.length - 1], ASK_H - pad.b, pad.t);
     const xAt = (i) => (n > 1 ? pad.l + (i * (ASK_W - pad.l - pad.r)) / (n - 1) : (pad.l + ASK_W - pad.r) / 2);
 
     const svg = askSvg(chart.title);
-    if (series.length > 1) svg.append(askLegend(series, pad));
+    if (legend) svg.append(askLegend(legend));
     askAxes(svg, pad, ticks, yAt, askNum, '萬元/坪');
     const step = Math.max(1, Math.ceil(n / 5));
     askXLabels(svg, xs.map((label, i) => ({ x: xAt(i), text: label, shown: i % step === 0 || i === n - 1 }))
@@ -192,7 +220,8 @@
         open = true;
       });
       if (d) {
-        svg.append(askSvgEl('path', { d, fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linejoin': 'round' }));
+        svg.append(askSvgEl('path', { d, fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linejoin': 'round',
+          ...askDash(item) }));
       }
       item.values.forEach((v, i) => {
         if (v == null) return;

@@ -21,6 +21,7 @@ from scripts.pin_valuation_model import CAL_DAYS, COVERAGE, QUANTILE, TEST_DAYS,
 
 SCHEMA_VERSION = 1
 KIND = "hedonic_ridge"
+TREE_KIND = "tree_hgb"
 AVAILABLE_DAYS = 90
 BUILDING_TYPES = ("highrise", "midrise", "apartment")
 REQUIRED = ("county", "town", "building_type", "trade_date", "area_ping", "rooms", "age_years", "price_wan_ping")
@@ -230,7 +231,7 @@ def load_hedonic(path: Path | str | None) -> dict | None:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION or payload.get("kind") != KIND:
+    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION or payload.get("kind") not in (KIND, TREE_KIND):
         return None
     if payload.get("status") != "experimental" or payload.get("version") != _version(payload):
         return None
@@ -249,11 +250,11 @@ def main(argv: list[str] | None = None) -> int:
     from app.analysis_query import load_book
     from scripts.geocode_moa_locations import release_paths
     from scripts.p0b_data import taipei_today
-    from scripts.pin_valuation_data import raw_archives
+    from scripts.pin_valuation_data import COUNTIES, raw_archives
 
     as_of = args.as_of or taipei_today()
     try:
-        book = load_book(release_paths(), raw_archives(), as_of)
+        book = load_book(release_paths(), raw_archives(), as_of, COUNTIES)  # backtested on these only
         payload = build(book.deals.to_dicts(), as_of)
         save(payload, args.output)
     except FileExistsError:

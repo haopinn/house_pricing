@@ -30,7 +30,7 @@
 
 ### P0b 落釘調查（③–⑥、⑧）
 
-私有地圖可放置或拖曳圖釘，查詢雙北 1 公里內近五年的住宅大樓與華廈。成屋每次查詢以一次唯讀 SQLite 交易取得附近已提交的 MOA 點位，再關聯既有成交 Parquet。地圖彙總點、季度中位數及 95% 信賴區間共用同一查詢結果。預售價格沿用本機 ZIP，點位取自當次讀取的官方 CSV。服務啟動可選用經核准的模型參數。
+私有地圖可放置或拖曳圖釘。`/api/pin-investigation` 查詢雙北 1 公里內近五年的住宅大樓與華廈。成屋每次查詢以一次唯讀 SQLite 交易取得附近已提交的 MOA 點位，再關聯既有成交 Parquet。地圖彙總點、季度中位數及 95% 信賴區間共用同一查詢結果。預售價格沿用本機 ZIP，點位取自當次讀取的官方 CSV。服務啟動可選用經核准的模型參數。
 
 訓練資料包供離線重現與回測。重跑同一版資料時可傳入原資料包及新模型檔名。使用更新資料時先建置新包，再指定新模型檔。回測通過的鎖版參數可用 `--pin-model` 載入，呈現經校準的 80% 單戶預測區間。
 
@@ -66,13 +66,16 @@ uv run --locked --extra mlflow mlflow ui --backend-store-uri sqlite:///$PWD/data
 
 ### P0b 落釘多輪問答
 
-落釘後可用自然語言連續追問雙北成屋成交。模型（Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。落釘面板自 2026-12-10 起移除查詢表單，一落釘就顯示 1 公里內近五年成交的季度圖表（公寓、華廈、住宅大樓，與問答同一份資料，`/api/pin-overview`）。`/api/pin-investigation` 保留。
+落釘後可用自然語言連續追問臺灣本島的成屋成交（2026-12-10 起由雙北開放到本島 19 縣市）。模型（Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。落釘面板自 2026-12-10 起移除查詢表單，一落釘就顯示 1 公里內近五年成交的季度圖表（公寓、華廈、住宅大樓，與問答同一份資料，`/api/pin-overview`）。成屋畫實線，預售屋（完工日晚於交易日）以簽約日另畫虛線，筆數與中位數分開計。`/api/pin-investigation` 保留。
 
 ```sh
 # 訓練可解釋回歸（既有檔案不覆寫）
 uv run --locked --extra p0b --extra mlflow python -m scripts.hedonic_model --output data/hedonic/model.json
-# 啟動；不給 --hedonic 時，估價只列相似成交
-uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic data/hedonic/model.json
+# 訓練樹模型（全臺，需先通過 verify；見 research/tree_valuation.md）
+uv run --locked --extra p0b --extra mlflow python -m scripts.tree_model verify --output data/hedonic/VERIFICATION.json
+uv run --locked --extra p0b --extra mlflow python -m scripts.tree_model publish --verification data/hedonic/VERIFICATION.json --output data/hedonic/TREE.json
+# 啟動；不給 --hedonic 時，估價只列相似成交。回歸與樹模型的 JSON 都可以
+uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic data/hedonic/tree-2026-12-10.json
 # 用真實模型評測題庫（問題會送到 OpenAI）
 uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.json
 ```

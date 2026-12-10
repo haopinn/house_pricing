@@ -138,7 +138,7 @@ def test_missing_inputs_are_asked_for_by_the_program():
 def test_pin_outside_the_supported_area():
     chat, _ = talk(patch(analysis="summary"))
     reply = chat.ask(None, "這附近房價", 120.2, 23.0)
-    assert reply["status"] == "outside" and "雙北" in reply["answer"] and reply["chart"] == {"kind": "none"}
+    assert reply["status"] == "outside" and "臺灣本島" in reply["answer"] and reply["chart"] == {"kind": "none"}
 
 
 def test_evidence_has_eight_sections_in_order():
