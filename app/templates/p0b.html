@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/static/p0a.css">
   <link rel="stylesheet" href="/static/p0b.css">
   <script src="/static/maplibre/maplibre-gl.js" defer></script>
+  <script src="/static/p0b-residuals.js" defer></script>
   <script src="/static/p0b.js" defer></script>
 </head>
 <body>
@@ -26,6 +27,19 @@
       <label><input type="checkbox" value="transactions" checked><span class="point-key" aria-hidden="true"></span>成交點</label>
       <label><input type="checkbox" value="density" aria-describedby="density-key" checked><span class="cluster-key" aria-hidden="true"></span>成交密度</label>
       <p id="density-key">圓圈數字是成交筆數。點擊可放大。</p>
+      <label><input type="checkbox" value="backtest-residuals" aria-controls="residual-options">2023 估價誤差</label>
+      <div id="residual-options" hidden>
+        <select id="residual-model" aria-label="估價誤差模型">
+          <option value="extra_trees">Extra Trees（含座標）</option>
+          <option value="kriging">Ridge＋Kriging</option>
+        </select>
+        <p>行政區 MAE（萬元／坪）</p>
+        <ul class="residual-key">
+          <li><span></span>&lt;5</li><li><span></span>5–&lt;10</li>
+          <li><span></span>10–&lt;20</li><li><span></span>≥20</li>
+        </ul>
+        <p id="residual-status" role="status"></p>
+      </div>
     </fieldset>
   </div>
   <section id="village" class="card" aria-labelledby="village-title" hidden>

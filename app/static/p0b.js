@@ -4,6 +4,7 @@ const TAIWAN = [[119.2, 21.8], [122.1, 25.4]];
 const mapNode = document.querySelector('#map');
 const statusNode = document.querySelector('#map-status');
 const layerControls = document.querySelector('#map-layers');
+const hint = document.querySelector('#hint');
 const panel = document.querySelector('#village');
 const titleNode = document.querySelector('#village-title');
 const annualBody = document.querySelector('#annual-body');
@@ -297,14 +298,27 @@ function buildMap() {
     map.once('load', () => {
       const points = layerControls.querySelector('[value="transactions"]');
       const density = layerControls.querySelector('[value="density"]');
+      const densityKey = layerControls.querySelector('#density-key');
       const source = map.getSource('transactions');
       setPoints(latestPoints);
-      const showPoints = () => map.setLayoutProperty('transactions', 'visibility', points.checked ? 'visible' : 'none');
+      const showPoints = () => {
+        const overlay = Boolean(window.backtestResiduals?.isActive());
+        points.disabled = overlay;
+        density.disabled = overlay;
+        densityKey.hidden = overlay;
+        villagePicker.disabled = overlay;
+        hint.textContent = overlay ? '點選著色行政區查看誤差' : '放大後點選村里';
+        map.setLayoutProperty('transactions', 'visibility', points.checked && !overlay ? 'visible' : 'none');
+        for (const layer of ['clusters', 'cluster-count']) {
+          map.setLayoutProperty(layer, 'visibility', overlay ? 'none' : 'visible');
+        }
+      };
       const groupPoints = () => source.setClusterOptions({ cluster: density.checked });
       showPoints();
       if (!density.checked) groupPoints();
       points.addEventListener('change', showPoints);
       density.addEventListener('change', groupPoints);
+      window.backtestResiduals?.attach(map, showPoints);
       map.on('click', 'clusters', async (event) => {
         const cluster = event.features?.[0];
         if (!cluster) return;
@@ -316,6 +330,7 @@ function buildMap() {
         }
       });
       map.on('click', 'village-fill', (event) => {
+        if (window.pinInvestigation?.isActive() || window.backtestResiduals?.isActive()) return;
         if (map.queryRenderedFeatures(event.point, { layers: ['clusters'] }).length) return;
         const code = event.features?.[0]?.properties?.village_code;
         if (typeof code === 'string') selectVillage(code);
