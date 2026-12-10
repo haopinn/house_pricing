@@ -44,7 +44,7 @@ class LiveSource(Generic[T]):
         self._revision: str | None = None
         self._data: T | None = None
 
-    def capture(self, scope: str | None = None) -> Captured[T]:
+    def capture(self, scope: str | tuple | None = None) -> Captured[T]:
         with self._lock:
             try:
                 key = self._key()

@@ -43,6 +43,18 @@ def test_panel_markup(page):
     assert html.index("p0b-pin.js") < html.index("p0b-ask.js")
 
 
+def test_deal_details_are_wired_and_never_inject_markup(page):
+    _, html = page
+    assert html.index("p0b-deals.js") < html.index("/static/p0b.js") and "雙擊" in html
+    script = (STATIC / "p0b-deals.js").read_text(encoding="utf-8")
+    for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "setHTML", "document.write", "eval("):
+        assert banned not in script
+    assert "/api/deals" in script and "dblclick" in script and "preventDefault" in script
+    if node := shutil.which("node"):
+        for name in ("p0b-deals.js", "p0b.js"):
+            assert subprocess.run([node, "--check", str(STATIC / name)], capture_output=True).returncode == 0
+
+
 def test_scripts_never_inject_markup_and_parse():
     script = (STATIC / "p0b-ask.js").read_text(encoding="utf-8")
     for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):

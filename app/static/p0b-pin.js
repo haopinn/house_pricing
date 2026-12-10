@@ -236,7 +236,7 @@ window.pinInvestigation = {
       'circle-stroke-width': 0.8,
     } });
     map.on('click', (event) => {
-      if (pinOn) placeMarker(event.lngLat);
+      if (pinOn) onSingleClick(() => { if (pinOn) placeMarker(event.lngLat); });
     });
     // Keyboard users cannot click the map: Enter on the focused map drops the pin at its centre.
     map.getCanvas().addEventListener('keydown', (event) => {

@@ -37,6 +37,14 @@ body.pin-on #village { display: none; }
 #pin-quarters th { white-space: nowrap; }
 #pin-summary { margin: .3rem 0; font-size: .85rem; }
 .investigation-marker { inline-size: 22px; block-size: 22px; border-radius: 50%; background: #1f5f9e; border: 3px solid #fff; box-shadow: 0 0 0 2px #1f5f9e; cursor: grab; }
+.deal-hover p, .deal-popup p { margin: .15rem 0 0; }
+.deal-hint { color: #465853; font-size: .75rem; }
+.deal-popup { max-block-size: min(26rem, 50dvh); overflow: auto; overscroll-behavior: contain; padding-inline-end: .4rem; }
+.deal-popup h2 { margin: 0 1.2rem .3rem 0; }
+.deal-popup summary { padding-block: .25rem; cursor: pointer; font-weight: 700; }
+.deal-popup dl { display: grid; grid-template-columns: max-content 1fr; gap: .15rem .6rem; margin: .1rem 0 .5rem; }
+.deal-popup dt { color: #465853; }
+.deal-popup dd { margin: 0; overflow-wrap: anywhere; }
 .village-head { display: flex; align-items: start; justify-content: space-between; gap: .5rem; }
 .village-head h2 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
 #clear-selection { flex: none; padding: .3rem .55rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .8rem; cursor: pointer; }
