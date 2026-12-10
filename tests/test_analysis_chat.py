@@ -1,0 +1,250 @@
+"""Acceptance tests for app.analysis_chat and POST /api/ask."""
+import json
+import subprocess
+from datetime import date
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+import app.p0a as p0a
+import app.p0b as p0b
+from app.analysis_chat import DEFAULT_QUERY, PATCH_SCHEMA, Conversation, Patch, interpret_question, merge, pct
+from app.analysis_query import analyze
+from app.p0a import MODEL, ChatFailure
+from scripts.moa_villages import load_boundary
+from test_analysis_query import ALL, PLACE, book, points
+from test_p0b_service import ORIGIN, FakePi, assistant, live_world
+
+TODAY = date(2026, 12, 10)
+LON, LAT = 121.5671234, 25.0365678
+SECTIONS = ["Generated SQL", "Spatial Scope", "Data Sources & Tables", "Applied Filters", "Sample Size",
+            "Data Freshness", "Model Version", "Execution Trace"]
+
+
+def patch(**changes):
+    return Patch(**{"intent": "query", "reason": None, "analysis": None, "months": None, "building_types": None,
+                    "radius_m": None, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None,
+                    **changes})
+
+
+class Interpreter:
+    """Returns scripted patches (or raises a scripted error) and records what it was given."""
+
+    def __init__(self, *steps):
+        self.steps, self.calls = list(steps), []
+
+    def __call__(self, question, query):
+        self.calls.append((question, query))
+        step = self.steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+def run_query(query, longitude, latitude, today):
+    if longitude < 120.5:
+        return None   # outside the supported counties
+    result = analyze(book(), points(), query, PLACE, today)
+    return {**result, "releases": 2, "captured_on": "2026-11-24", "points_checked_at": "2026-12-10 15:27",
+            "place": {"county": "臺北市", "town": "信義區", "longitude": longitude, "latitude": latitude,
+                      "x": PLACE["x"], "y": PLACE["y"], "radius_m": query["radius_m"]}}
+
+
+def talk(*steps, query=run_query):
+    interpreter = Interpreter(*steps)
+    return Conversation(interpreter, query, lambda: TODAY), interpreter
+
+
+def section(reply, title):
+    return next(s for s in reply["evidence"] if s["title"] == title)
+
+
+def filters(reply):
+    return {item["label"]: (item["value"], item["origin"]) for item in section(reply, "Applied Filters")["items"]}
+
+
+def test_five_turns_change_only_the_named_field():
+    chat, interpreter = talk(patch(analysis="summary", months=12), patch(months=60), patch(building_types=["highrise"]),
+                             patch(), patch(analysis="budget", budget_wan=1500))
+    first = chat.ask(None, "這附近最近一年的房價和成交量是多少？", LON, LAT)
+    assert first["status"] == "answered" and first["turn"] == 1
+    assert first["query"] == {**DEFAULT_QUERY, "analysis": "summary", "months": 12}
+    for fragment in ("3 筆", "樣本不足", "信義區", "5 筆", "80", "60%"):
+        assert fragment in first["answer"]
+    assert "成交量" not in first["answer"]           # located counts are never called volume
+    previous = first
+    moved = (LON + 0.01, LAT)
+    for text, place, expected in (("過去五年呢？", (LON, LAT), {"months": 60}),
+                                  ("只看住宅大樓", (LON, LAT), {"building_types": ["highrise"]}),
+                                  ("那這裡呢？", moved, {}),
+                                  ("1,500 萬能涵蓋多少？", moved, {"analysis": "budget", "budget_wan": 1500})):
+        reply = chat.ask(first["thread_id"], text, *place)
+        assert reply["query"] == {**previous["query"], **expected}
+        assert set(reply["changed"]) == (set(expected) or {"pin"})
+        assert reply["turn"] == previous["turn"] + 1 and reply["status"] == "answered"
+        previous = reply
+    assert previous["chart"]["kind"] == "ecdf"
+    assert interpreter.calls[0][1] is None and interpreter.calls[1][1] == first["query"]
+
+
+def test_unsupported_turn_keeps_the_query_and_never_shows_old_results():
+    chat, _ = talk(patch(analysis="summary", months=12), patch(intent="unsupported", reason="no_rent_data"), patch(months=36))
+    first = chat.ask(None, "最近一年房價", LON, LAT)
+    rent = chat.ask(first["thread_id"], "租金呢？", LON, LAT)
+    assert rent["status"] == "unsupported" and "租" in rent["answer"]
+    assert rent["query"] == first["query"] and rent["changed"] == []
+    assert rent["chart"] == {"kind": "none"} and rent["scopes"] is None
+    assert section(rent, "Generated SQL")["sql"] == []
+    assert [step["node"] for step in section(rent, "Execution Trace")["steps"]] == ["interpret", "merge", "respond"]
+    after = chat.ask(first["thread_id"], "那近三年呢？", LON, LAT)
+    assert after["status"] == "answered" and after["query"] == {**first["query"], "months": 36}
+
+
+def test_failed_turn_keeps_the_query_for_the_next_one():
+    chat, _ = talk(patch(analysis="summary", months=12), ChatFailure(504, "模型回應逾時。"), patch(months=24))
+    first = chat.ask(None, "最近一年房價", LON, LAT)
+    with pytest.raises(ChatFailure):
+        chat.ask(first["thread_id"], "再問一次", LON, LAT)
+    after = chat.ask(first["thread_id"], "兩年呢", LON, LAT)
+    assert after["query"] == {**first["query"], "months": 24} and after["changed"] == ["months"]
+
+
+def test_threads_do_not_share_state():
+    chat, interpreter = talk(patch(analysis="summary", months=12), patch(analysis="trend"))
+    first = chat.ask(None, "一", LON, LAT)
+    second = chat.ask(None, "二", LON, LAT)
+    assert second["thread_id"] != first["thread_id"] and second["turn"] == 1
+    assert second["query"] == {**DEFAULT_QUERY, "analysis": "trend"} and interpreter.calls[1][1] is None
+
+
+def test_missing_inputs_are_asked_for_by_the_program():
+    ran = []
+    chat, _ = talk(patch(analysis="estimate", area_ping=25, age_years=20, building_types=["highrise"]), patch(rooms=2),
+                   query=lambda q, *rest: ran.append(q) or run_query({**q, "analysis": "summary"}, *rest))
+    first = chat.ask(None, "估算 25 坪、屋齡 20 年大樓", LON, LAT)
+    assert first["status"] == "clarify" and "幾房" in first["answer"] and not ran
+    second = chat.ask(first["thread_id"], "兩房", LON, LAT)
+    assert second["status"] == "answered" and ran[0]["rooms"] == 2 and ran[0]["area_ping"] == 25
+    for first_patch, hint in ((patch(), "想看"), (patch(analysis="budget"), "預算"),
+                              (patch(analysis="estimate", area_ping=25, age_years=20, rooms=2), "屋型"),
+                              (patch(analysis="estimate", age_years=20, rooms=2, building_types=["midrise"]), "坪"),
+                              (patch(analysis="estimate", area_ping=25, rooms=2, building_types=["midrise"]), "屋齡")):
+        chat, _ = talk(first_patch)
+        reply = chat.ask(None, "？", LON, LAT)
+        assert reply["status"] == "clarify" and hint in reply["answer"]
+
+
+def test_pin_outside_the_supported_area():
+    chat, _ = talk(patch(analysis="summary"))
+    reply = chat.ask(None, "這附近房價", 120.2, 23.0)
+    assert reply["status"] == "outside" and "雙北" in reply["answer"] and reply["chart"] == {"kind": "none"}
+
+
+def test_evidence_has_eight_sections_in_order():
+    chat, _ = talk(patch(analysis="summary", months=12), patch(building_types=["highrise"]))
+    first = chat.ask(None, "最近一年房價", LON, LAT)
+    second = chat.ask(first["thread_id"], "只看大樓", LON, LAT)
+    for reply in (first, second):
+        assert [s["title"] for s in reply["evidence"]] == SECTIONS
+        json.dumps(reply)
+    assert "located_deals" in section(second, "Generated SQL")["sql"][0]["sql"]
+    assert section(second, "Generated SQL")["sql"][0]["params"]["types"] == ["highrise"]
+    assert filters(first)["期間"] == ("近 12 個月", "本輪修改")
+    assert filters(second)["期間"] == ("近 12 個月", "沿用")
+    assert filters(second)["屋型"] == ("住宅大樓", "本輪修改")
+    assert filters(first)["屋型"] == ("公寓、華廈、住宅大樓", "預設")
+    assert filters(second)["半徑"] == ("1 公里", "預設")
+    trace = section(second, "Execution Trace")["steps"]
+    assert [step["node"] for step in trace] == ["interpret", "merge", "query", "respond"]
+    assert all(step["ms"] >= 0 and step["status"] == "ok" for step in trace)
+    text = json.dumps(first["evidence"], ensure_ascii=False)
+    for fragment in (MODEL, "未使用", "EPSG:3826", "2026-11-24", "2026-12-10 15:27", "2026-10-01", "60%"):
+        assert fragment in text
+
+
+def test_naming_a_default_value_is_not_shown_as_inherited():
+    chat, _ = talk(patch(analysis="summary", months=60), patch(radius_m=500))
+    first = chat.ask(None, "過去五年的房價", LON, LAT)
+    assert filters(first)["期間"] == ("近 60 個月", "本輪指定")
+    second = chat.ask(first["thread_id"], "500 公尺", LON, LAT)
+    assert filters(second)["期間"] == ("近 60 個月", "沿用") and filters(second)["半徑"] == ("500 公尺", "本輪修改")
+
+
+def test_percent_rounds_like_the_chart():
+    # JavaScript's Math.round rounds halves up; Python's round() would turn 24.5 into 24.
+    assert [pct(v) for v in (0.245, 0.255, 0.005, 0.0, 1.0)] == ["25%", "26%", "1%", "0%", "100%"]
+
+
+def test_merge_is_canonical():
+    query, changed = merge(DEFAULT_QUERY, patch(building_types=["highrise", "apartment", "midrise", "highrise"]))
+    assert query == DEFAULT_QUERY and changed == []     # same set in another order is not a change
+    query, changed = merge(DEFAULT_QUERY, patch(building_types=["highrise", "apartment"]))
+    assert query["building_types"] == ["apartment", "highrise"] and changed == ["building_types"]
+    assert DEFAULT_QUERY["building_types"] == ALL
+
+
+def test_patch_contract_is_strict_and_lists_every_field():
+    for bad in ({"months": 0}, {"months": 61}, {"building_types": []}, {"building_types": ["house"]},
+                {"radius_m": 800}, {"budget_wan": 0}, {"intent": "sql"}, {"sql": "SELECT 1"}):
+        with pytest.raises(ValidationError):
+            patch(**bad)
+    schema = json.loads(PATCH_SCHEMA)
+    assert set(schema["required"]) == set(schema["properties"]) and len(schema["properties"]) == 10
+
+
+def pi_reply():
+    body = json.dumps(patch(analysis="summary").model_dump())
+    events = [{"type": "agent_end", "messages": [assistant(body)]}, {"type": "agent_settled", "aborted": False}]
+    return "".join(json.dumps(event) + "\n" for event in events).encode()
+
+
+def client(tmp_path, conversation):
+    tmp_path.mkdir(exist_ok=True)
+    boundary_path, main_path, state = live_world(tmp_path)
+    prepared = load_boundary(boundary_path)
+    return TestClient(p0b.create_app(p0b.live_source(prepared, [main_path], state), prepared, conversation=conversation),
+                      base_url=ORIGIN["Origin"])
+
+
+def test_question_cannot_become_a_pi_argument_and_coordinates_stay_local(tmp_path, monkeypatch):
+    fake = FakePi(pi_reply())
+    monkeypatch.setattr(p0a.subprocess, "run", fake)
+    with client(tmp_path, Conversation(interpret_question, run_query, lambda: TODAY)) as session:
+        for question in ("@/etc/hostname", "--help"):
+            response = session.post("/api/ask", headers=ORIGIN, json={
+                "question": question, "longitude": LON, "latitude": LAT, "thread_id": None})
+            assert response.status_code == 200
+            assert fake.args[-1].startswith(f"問題：{question}")
+            sent = " ".join(fake.args)
+            assert "121.56" not in sent and "25.03" not in sent and "信義區" not in sent
+
+
+def test_current_query_is_sent_on_follow_up(monkeypatch):
+    fake = FakePi(pi_reply())
+    monkeypatch.setattr(p0a.subprocess, "run", fake)
+    interpret_question("只看大樓", {**DEFAULT_QUERY, "analysis": "trend", "months": 24})
+    assert '"months": 24' in fake.args[-1] and '"analysis": "trend"' in fake.args[-1]
+
+
+def test_ask_endpoint_rejects_bad_requests_and_hides_failures(tmp_path):
+    body = {"question": "最近一年房價", "longitude": LON, "latitude": LAT}
+
+    def broken(*_):
+        raise RuntimeError("/secret/path")
+
+    chat = Conversation(Interpreter(patch(analysis="summary"), ChatFailure(504, "模型回應逾時。"), patch(analysis="summary")),
+                        run_query, lambda: TODAY)
+    with client(tmp_path, chat) as session:
+        assert session.post("/api/ask", json=body).status_code == 403
+        for bad in ({"question": "   "}, {"question": "x" * 201}, {"longitude": 191}, {"sql": "SELECT 1"},
+                    {"thread_id": "x" * 65}):
+            assert session.post("/api/ask", headers=ORIGIN, json=body | bad).status_code == 422
+        assert session.post("/api/ask", headers=ORIGIN, json=body).json()["status"] == "answered"
+        assert session.post("/api/ask", headers=ORIGIN, json=body).status_code == 504
+    failing = Conversation(Interpreter(patch(analysis="summary")), broken, lambda: TODAY)
+    with client(tmp_path / "second", failing) as session:
+        response = session.post("/api/ask", headers=ORIGIN, json=body)
+        assert response.status_code == 503 and "secret" not in response.text
+    with client(tmp_path / "third", None) as session:
+        assert session.post("/api/ask", headers=ORIGIN, json=body).status_code == 503

@@ -318,8 +318,11 @@ function buildMap() {
       if (!density.checked) groupPoints();
       points.addEventListener('change', showPoints);
       density.addEventListener('change', groupPoints);
+      window.transactionDeals?.attach(map);
+      window.pinInvestigation?.attach(map);
       window.backtestResiduals?.attach(map, showPoints);
       map.on('click', 'clusters', async (event) => {
+        if (window.pinInvestigation?.isActive()) return;
         const cluster = event.features?.[0];
         if (!cluster) return;
         try {
@@ -331,13 +334,15 @@ function buildMap() {
       });
       map.on('click', 'village-fill', (event) => {
         if (window.pinInvestigation?.isActive() || window.backtestResiduals?.isActive()) return;
-        if (map.queryRenderedFeatures(event.point, { layers: ['clusters'] }).length) return;
+        if (map.queryRenderedFeatures(event.point, { layers: ['clusters', 'transactions'] }).length) return;
         const code = event.features?.[0]?.properties?.village_code;
         if (typeof code === 'string') selectVillage(code);
       });
-      for (const layer of ['clusters', 'village-fill']) {
+      for (const layer of ['clusters', 'village-fill', 'transactions']) {
         map.on('mouseenter', layer, () => { map.getCanvas().style.cursor = 'pointer'; });
-        map.on('mouseleave', layer, () => { map.getCanvas().style.cursor = ''; });
+        map.on('mouseleave', layer, () => {
+          map.getCanvas().style.cursor = window.pinInvestigation?.isActive() ? 'crosshair' : '';
+        });
       }
       map.on('moveend', refreshVillages);
       villagePicker.addEventListener('change', () => {

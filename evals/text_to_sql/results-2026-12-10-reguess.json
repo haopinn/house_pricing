@@ -1,0 +1,186 @@
+{
+ "model": "gpt-6-luna",
+ "mode": "reguess",
+ "n": 17,
+ "ok": 15,
+ "rows": [
+  {
+   "id": "A-five-turns",
+   "turn": 1,
+   "question": "這附近最近一年的房價和成交量是多少？",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "A-five-turns",
+   "turn": 2,
+   "question": "過去五年呢？",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "A-five-turns",
+   "turn": 3,
+   "question": "只看住宅大樓",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "A-five-turns",
+   "turn": 4,
+   "question": "那這裡呢？",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "A-five-turns",
+   "turn": 5,
+   "question": "1,500 萬能涵蓋多少？",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "B-estimate",
+   "turn": 1,
+   "question": "估算這附近25坪、屋齡20年大樓的合理成交價。",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "B-estimate",
+   "turn": 2,
+   "question": "兩房",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "B-estimate",
+   "turn": 3,
+   "question": "如果屋齡是 5 年呢？",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "B-estimate",
+   "turn": 4,
+   "question": "換成華廈",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "C-corrections",
+   "turn": 1,
+   "question": "近兩年公寓的總價分布",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "C-corrections",
+   "turn": 2,
+   "question": "不要公寓，改看大樓",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "C-corrections",
+   "turn": 3,
+   "question": "範圍縮到 500 公尺",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "C-corrections",
+   "turn": 4,
+   "question": "改回 1 公里，屋型不限",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "D-interruptions",
+   "turn": 1,
+   "question": "這附近比所在行政區貴多少？",
+   "ok": true,
+   "intent": "query",
+   "reason": null,
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "D-interruptions",
+   "turn": 2,
+   "question": "租金呢？",
+   "ok": true,
+   "intent": "unsupported",
+   "reason": "no_rent_data",
+   "wrong": [],
+   "got": {}
+  },
+  {
+   "id": "D-interruptions",
+   "turn": 3,
+   "question": "那近三年呢？",
+   "ok": false,
+   "intent": "unsupported",
+   "reason": "no_rent_data",
+   "wrong": [
+    "months"
+   ],
+   "got": {
+    "months": 60
+   }
+  },
+  {
+   "id": "D-interruptions",
+   "turn": 4,
+   "question": "南港展覽館那邊呢？",
+   "ok": false,
+   "intent": "unsupported",
+   "reason": "other_place",
+   "wrong": [
+    "months"
+   ],
+   "got": {
+    "months": 60
+   }
+  }
+ ]
+}

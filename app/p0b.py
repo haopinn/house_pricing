@@ -19,15 +19,20 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from app.analysis_chat import Conversation, interpret_question
+from app.analysis_query import LiveAnalysis
 from app.live import Captured, LiveSource
 from app.p0a import ChatFailure, apply_private_headers, pi_classify, point_collection, require_same_origin_json, schema_json
+from app.pin_investigation import PinRequest, investigate, live_pin_query
 from scripts.geocode_moa_locations import STATE, release_paths
+from scripts.hedonic_model import load_hedonic
 from scripts.p0b_data import (BOUNDARY, BOUNDARY_VERSION, Boundary, BuildError, TransactionCohort, load_boundary,
                               read_located, taipei_today)
+from scripts.pin_valuation_data import PING_SQM, _number, _text, age_years, raw_archives, roc_date
 
 ASSETS = Path(__file__).resolve().parent
 YEARS = tuple(range(2022, 2027))
@@ -35,6 +40,11 @@ MIN_MEDIAN_N = 5
 MAX_BBOX_SPAN = 3.0
 # Village display boxes come from polygons simplified by DISPLAY_TOLERANCE_M (20 m); pad ~100 m to keep every assigned point.
 BBOX_PAD_DEG = 0.001
+# A drawn dot is rounded to its map tile, so a click is matched to the nearest located deal within about 50 m.
+DEAL_REACH_DEG = 0.0005
+DEAL_COLUMNS = ("source_row_id", "土地位置建物門牌", "交易年月日", "總價元", "建物移轉總面積平方公尺", "土地移轉總面積平方公尺",
+                "建物型態", "移轉層次", "總樓層數", "建物現況格局-房", "建物現況格局-廳", "建物現況格局-衛",
+                "建築完成年月", "主要用途", "主要建材", "電梯", "有無管理組織", "備註")
 Question = Literal["count", "annual_median"]
 QUESTIONS: dict[Question, str] = {"count": "已定位成交有幾筆？", "annual_median": "各年申報單價中位數？"}
 PHRASES: dict[Question, str] = {"count": "這個範圍的已定位成交筆數？", "annual_median": "各年度申報單價中位數？"}
@@ -46,6 +56,25 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     village_code: str = Field(min_length=1, max_length=32)
     question_id: Question
+
+
+class PinPoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    longitude: float = Field(ge=-180, le=180, allow_inf_nan=False)
+    latitude: float = Field(ge=-90, le=90, allow_inf_nan=False)
+
+
+class AskRequest(PinPoint):
+    thread_id: str | None = Field(default=None, max_length=64)
+    question: str
+
+    @field_validator("question")
+    @classmethod
+    def strip_question(cls, value: str) -> str:
+        value = value.strip()
+        if not 1 <= len(value) <= 200:
+            raise ValueError("問題需為 1 到 200 字。")
+        return value
 
 
 class IntentResult(BaseModel):
@@ -177,11 +206,65 @@ def live_source(boundary: Boundary, mains: list[Path], state: Path = STATE) -> L
     return LiveSource(read=lambda: read_located(state, releases, boundary.sha), build=build,
                       key=lambda: taipei_today().isoformat(),
                       evidence=lambda rows: [row[:4] for row in rows],
-                      read_scope=lambda code: read_located(state, releases, boundary.sha, bounds[code]))
+                      read_scope=lambda scope: read_located(state, releases, boundary.sha,
+                                                            scope if isinstance(scope, tuple) else bounds[scope]))
+
+
+def _trimmed(value: float) -> str:
+    return f"{round(value, 1):,}".removesuffix(".0")
+
+
+def deal_view(row: dict) -> dict:
+    """One deal as the page shows it. Anything the source left blank is omitted."""
+    trade, built = roc_date(_text(row, "交易年月日")), roc_date(_text(row, "建築完成年月"))
+    total = _number(_text(row, "總價元"))
+    areas = {name: _number(_text(row, column)) for name, column in
+             (("建物面積", "建物移轉總面積平方公尺"), ("土地面積", "土地移轉總面積平方公尺"))}
+    counts = [(_text(row, f"建物現況格局-{unit}"), unit) for unit in "房廳衛"]
+    floor, floors = _text(row, "移轉層次"), _text(row, "總樓層數")
+    age = age_years(built, trade) if trade else None
+    items = [("門牌", _text(row, "土地位置建物門牌")),
+             *((name, f"{_trimmed(area / PING_SQM)} 坪" if area else "") for name, area in areas.items()),
+             ("屋型", _text(row, "建物型態")),
+             ("樓層", f"{floor}（共{floors}）" if floor and floors else floor),
+             ("格局", "".join(n + unit for n, unit in counts) if any(n not in ("", "0") for n, _ in counts) else ""),
+             ("屋齡", f"{age:.0f} 年（{built} 完工）" if age is not None else ""),
+             ("用途", _text(row, "主要用途")), ("建材", _text(row, "主要建材")), ("電梯", _text(row, "電梯")),
+             ("管理組織", _text(row, "有無管理組織")), ("備註", _text(row, "備註"))]
+    return {"date": trade.isoformat() if trade else None,
+            "total": f"{_trimmed(total / 10000)} 萬元" if total else None,
+            "unit": f"{ping_wan(row['price'])} 萬元/坪", "items": [[label, value] for label, value in items if value]}
+
+
+def deal_lookup(source: LiveSource, mains: list[Path]) -> Callable[[float, float], dict]:
+    """The deals drawn as one dot, newest first: every located deal at the coordinate nearest to the click."""
+    paths = {path.parent.name: path for path in mains}
+
+    def lookup(longitude: float, latitude: float) -> dict:
+        captured = source.capture((longitude - DEAL_REACH_DEG, latitude - DEAL_REACH_DEG,
+                                   longitude + DEAL_REACH_DEG, latitude + DEAL_REACH_DEG))
+        near = captured.data.assigned
+        distance = (pl.col("longitude") - longitude) ** 2 + (pl.col("latitude") - latitude) ** 2
+        spot = near.sort(distance).select("longitude", "latitude").head(1)
+        here = near.join(spot, on=["longitude", "latitude"])
+        rows = []
+        for (release,), group in here.group_by("source_release_id"):
+            details = (pl.scan_parquet(paths[release])
+                       .filter(pl.col("source_row_id").is_in(group["source_row_id"].to_list()))
+                       .select(DEAL_COLUMNS).collect())
+            rows += details.join(group.select("source_row_id", "price"), on="source_row_id").to_dicts()
+        deals = sorted((deal_view(row) for row in rows), key=lambda deal: deal["date"] or "", reverse=True)
+        return {"revision": captured.revision, "n": len(deals), "deals": deals}
+
+    return lookup
 
 
 def create_app(source: LiveSource, boundary: Boundary,
-               classifier: Callable[[Question], IntentResult] | None = None) -> FastAPI:
+               classifier: Callable[[Question], IntentResult] | None = None, *,
+               pin_query: Callable[[PinRequest, date], dict] | None = None,
+               conversation: Conversation | None = None,
+               pin_overview: Callable[[float, float, date], dict | None] | None = None,
+               deals: Callable[[float, float], dict] | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
@@ -234,6 +317,51 @@ def create_app(source: LiveSource, boundary: Boundary,
         captured = source.capture(village_code)
         return {"revision": captured.revision, **scope_view(names, captured.data, village_code)}
 
+    @app.post("/api/pin-investigation")
+    def pin_investigation(body: PinRequest, request: Request):
+        require_same_origin_json(request)
+        today = taipei_today()
+        try:
+            result = pin_query(body, today) if pin_query is not None else investigate(None, body, today)
+        except Exception:
+            raise HTTPException(503, "落釘調查資料暫時無法使用。") from None
+        return JSONResponse(result)
+
+    @app.post("/api/deals")
+    def deals_at_dot(body: PinPoint, request: Request):
+        require_same_origin_json(request)
+        if deals is None:
+            raise HTTPException(503, "尚未設定成交明細。")
+        try:
+            return deals(body.longitude, body.latitude)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(503, "成交明細暫時無法使用。") from None
+
+    @app.post("/api/pin-overview")
+    def overview_of_pin(body: PinPoint, request: Request):
+        require_same_origin_json(request)
+        if pin_overview is None:
+            raise HTTPException(503, "尚未設定落釘摘要。")
+        try:
+            result = pin_overview(body.longitude, body.latitude, taipei_today())
+        except Exception:
+            raise HTTPException(503, "落釘摘要暫時無法使用。") from None
+        return {"status": "outside"} if result is None else {"status": "ok", **result}
+
+    @app.post("/api/ask")
+    def ask(body: AskRequest, request: Request):
+        require_same_origin_json(request)
+        if conversation is None:
+            raise HTTPException(503, "尚未設定問答。")
+        try:
+            return conversation.ask(body.thread_id, body.question, body.longitude, body.latitude)
+        except ChatFailure as error:
+            raise HTTPException(error.status, str(error)) from None
+        except Exception:
+            raise HTTPException(503, "查詢資料暫時無法使用。") from None
+
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):
         require_same_origin_json(request)
@@ -255,13 +383,28 @@ def create_app(source: LiveSource, boundary: Boundary,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve the P0b village explorer over loopback.")
     parser.add_argument("--port", type=int, default=8000)
+    pin_source = parser.add_mutually_exclusive_group()
+    pin_source.add_argument("--pin-model", type=Path, help="approved pin model JSON (file, no MLflow)")
+    pin_source.add_argument("--pin-registry", action="store_true",
+                            help="serve the champion of each market from data/mlflow; markets without one abstain")
+    parser.add_argument("--presale-points", type=Path, help="official presale point CSV")
+    parser.add_argument("--hedonic", type=Path, help="explainable regression JSON from scripts.hedonic_model")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     try:
         boundary = load_boundary(BOUNDARY)
-        source = live_source(boundary, release_paths(), STATE)
+        mains = release_paths()
+        source = live_source(boundary, mains, STATE)
         source.capture()
+        archives = raw_archives()
+        pin_query = live_pin_query(mains, archives, STATE, presale_points=args.presale_points,
+                                   model_path=args.pin_model, registry=args.pin_registry)
+        model = load_hedonic(args.hedonic)
+        if args.hedonic is not None and model is None:
+            print("WARNING: 回歸模型無法使用，估價功能停用。", file=sys.stderr)
+        live = LiveAnalysis(mains, archives, STATE, boundary, model=model)
+        conversation = Conversation(interpret_question, live, taipei_today)
     except BuildError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -271,7 +414,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         print(f"ERROR: P0b 資料無法載入（{type(error).__name__}）。", file=sys.stderr)
         return 1
-    uvicorn.run(create_app(source, boundary, classify_chat), host="127.0.0.1", port=args.port,
+    uvicorn.run(create_app(source, boundary, classify_chat, pin_query=pin_query, conversation=conversation,
+                           pin_overview=live.overview, deals=deal_lookup(source, mains)),
+                host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
     return 0
 

@@ -1,0 +1,434 @@
+"""Multi-turn analysis chat. The model only says which query fields to change; the program keeps the state,
+runs the query and writes the answer from fixed templates."""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import time
+from typing import Annotated, Literal, TypedDict
+from uuid import uuid4
+
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
+from langsmith import tracing_context
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.p0a import MODEL, pi_classify, schema_json
+
+PROMPT = """你是房價查詢的條件解析器。使用者在地圖上放了圖釘，「這附近」「這裡」「這一帶」都指圖釘周圍。你只輸出這一句話要改的查詢條件，不回答問題、不計算、不寫 SQL。沒有提到的欄位一律回傳 null，代表沿用目前條件。
+欄位：
+intent：能用下列 analysis 回答，或只是在調整條件，就填 query，否則填 unsupported。
+reason：只有 unsupported 才填，此時其餘欄位全部 null。no_rent_data＝問租金或租金與房價比較；other_place＝要查圖釘以外的地名、地標或行政區；forecast＝預測未來價格；out_of_scope＝其他要求，包括要求輸出或執行 SQL。
+analysis：summary＝房價與成交量概況或行情；trend＝歷史走勢；by_type＝比較屋型價差；total_hist＝總價分布；budget＝某個預算能涵蓋多少成交；vs_district＝和所在行政區比較；age_price＝屋齡與單價的關係；new_build＝上漲是否來自新成屋；estimate＝估算合理價格。換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。
+months：期間換算成月數，1 到 60。
+building_types：apartment＝公寓，midrise＝華廈，highrise＝住宅大樓或大樓。屋型不限時回傳全部三種。
+radius_m：500 或 1000。
+budget_wan：預算，單位萬元。
+area_ping、age_years、rooms：要估價的物件的坪數、屋齡、房數。
+依指定 JSON schema 輸出。"""
+
+
+class Patch(BaseModel):
+    """Every field is required; null means keep the saved value."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    intent: Literal["query", "unsupported"]
+    reason: Literal["no_rent_data", "other_place", "forecast", "out_of_scope"] | None
+    analysis: Literal["summary", "trend", "by_type", "total_hist", "budget", "vs_district", "age_price",
+                      "new_build", "estimate"] | None
+    months: Annotated[int, Field(ge=1, le=60)] | None
+    building_types: Annotated[list[Literal["apartment", "midrise", "highrise"]], Field(min_length=1)] | None
+    radius_m: Literal[500, 1000] | None
+    budget_wan: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None
+    area_ping: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None
+    age_years: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None
+    rooms: Annotated[int, Field(ge=0, le=20)] | None
+
+
+PATCH_SCHEMA = schema_json(Patch)
+DEFAULT_QUERY = {"analysis": None, "months": 60, "building_types": ["apartment", "midrise", "highrise"],
+                 "radius_m": 1000, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None}
+ANALYSIS_NAMES = {"summary": "房價概況", "trend": "歷史走勢", "by_type": "屋型價差", "total_hist": "總價分布",
+                  "budget": "預算涵蓋", "vs_district": "與行政區比較", "age_price": "屋齡與單價",
+                  "new_build": "新成屋上漲", "estimate": "合理價估算"}
+TYPE_NAMES = {"apartment": "公寓", "midrise": "華廈", "highrise": "住宅大樓"}
+ASK_TOPICS = "房價概況、歷史走勢、屋型價差、總價分布、預算能涵蓋多少成交、與行政區比較、屋齡與單價、新成屋影響、合理價估算"
+UNSUPPORTED = {
+    "no_rent_data": "目前沒有租賃資料，無法比較租金。",
+    "other_place": "請把圖釘移到想查的位置再問。",
+    "forecast": "只提供歷史成交統計，不預測未來價格。",
+    "out_of_scope": f"這個問題不在目前支援的分析範圍。目前可以問：{ASK_TOPICS}。",
+}
+OUTSIDE = "這個位置不在目前支援的範圍（雙北）。請把圖釘移到臺北市或新北市內再問。"
+
+
+def interpret_question(question: str, query: dict | None) -> Patch:
+    current = json.dumps(query, ensure_ascii=False) if query is not None else "（尚無）"
+    # Pi reads an argument starting with @ as a file path, so the fixed 問題： prefix keeps the question first.
+    return pi_classify(PROMPT, f"問題：{question}\n目前條件：{current}\n{PATCH_SCHEMA}", Patch)
+
+
+def merge(query: dict, patch: Patch) -> tuple[dict, list[str]]:
+    current = copy.deepcopy(query)
+    values = patch.model_dump()
+    for field in DEFAULT_QUERY:
+        value = values[field]
+        if value is None:
+            continue
+        if field == "building_types":
+            value = [t for t in DEFAULT_QUERY["building_types"] if t in value]
+        current[field] = value
+    return current, [field for field in DEFAULT_QUERY if current[field] != query[field]]
+
+
+def missing_text(query: dict) -> str | None:
+    if query["analysis"] is None:
+        return f"請問您想看哪一項分析？目前可以問：{ASK_TOPICS}。"
+    if query["analysis"] == "budget" and query["budget_wan"] is None:
+        return "請提供預算金額（萬元），例如 1500。"
+    if query["analysis"] == "estimate":
+        missing = []
+        if len(query["building_types"]) != 1:
+            missing.append("屋型（只選一種）")
+        if query["area_ping"] is None:
+            missing.append("坪數")
+        if query["age_years"] is None:
+            missing.append("屋齡")
+        if query["rooms"] is None:
+            missing.append("幾房")
+        if missing:
+            return "估價還需要：" + "、".join(missing) + "。"
+    return None
+
+
+def fmt(value: float) -> str:
+    return f"{value:,}".removesuffix(".0")
+
+
+def pct(value: float) -> str:
+    # Halves round up, as Math.round does in the chart, so the answer and the chart show the same number.
+    return f"{math.floor(value * 100 + 0.5)}%"
+
+
+def radius_text(radius_m: int) -> str:
+    return f"{radius_m // 1000} 公里" if radius_m % 1000 == 0 else f"{radius_m} 公尺"
+
+
+def scope_text(scope: dict, nearby: bool) -> str:
+    text = f"{scope['label']} {fmt(scope['n'])} 筆" if nearby else f"{scope['label']}成交 {fmt(scope['n'])} 筆"
+    if scope["median"] is not None:
+        text += f"，單價中位數 {fmt(scope['median'])} 萬元/坪"
+    if scope["flag"]:
+        text += f"（{scope['flag']}）"
+    return text
+
+
+def summary_text(result: dict, months: int) -> str:
+    scopes, coverage = result["scopes"], result["coverage"]
+    tail = f"，其中 {pct(coverage)} 已有座標" if coverage is not None else ""
+    return f"近 {months} 個月，{scope_text(scopes['nearby'], True)}；{scope_text(scopes['district'], False)}{tail}。"
+
+
+def summary_answer(result: dict, query: dict) -> str:
+    return summary_text(result, query["months"])
+
+
+def trend_answer(result: dict, query: dict) -> str:
+    chart = result["chart"]
+    parts = []
+    for series in chart.get("series", []):
+        known = [(quarter, value) for quarter, value in zip(chart["x"], series["values"]) if value is not None]
+        name = series["name"]
+        if not known:
+            parts.append(f"{name}各季樣本不足，不計中位數")
+        elif len(known) == 1:
+            parts.append(f"{name}在 {known[0][0]} 為 {fmt(known[0][1])} 萬元/坪")
+        else:
+            parts.append(f"{name}的季度單價中位數從 {known[0][0]} 的 {fmt(known[0][1])} 到 "
+                         f"{known[-1][0]} 的 {fmt(known[-1][1])} 萬元/坪")
+    lead = "；".join(parts) + "。資料約從 2023 年起才完整，最近一季仍在登錄中。" if parts else ""
+    return lead + summary_text(result, query["months"])
+
+
+def share_text(scope: dict) -> str:
+    share = scope["share_within_budget"]
+    if share is None:
+        return "樣本不足"
+    return pct(share) + ("（樣本不足）" if scope["flag"] else "")
+
+
+def budget_answer(result: dict, query: dict) -> str:
+    nearby, district = result["scopes"]["nearby"], result["scopes"]["district"]
+    return (f"{fmt(query['budget_wan'])} 萬元以內的成交占比：{nearby['label']} {share_text(nearby)}，"
+            f"{district['label']} {share_text(district)}（{fmt(district['n'])} 筆）。")
+
+
+def total_text(scope: dict) -> str:
+    if scope["total_median"] is None:
+        return f"{scope['label']}樣本不足（{fmt(scope['n'])} 筆）"
+    head = scope["label"] if scope["label"].endswith("成交") else f"{scope['label']}成交"
+    return (f"{head}總價中位數 {fmt(scope['total_median'])} 萬元，中間一半落在 "
+            f"{fmt(scope['total_p25'])}–{fmt(scope['total_p75'])} 萬元（{fmt(scope['n'])} 筆）")
+
+
+def total_hist_answer(result: dict, query: dict) -> str:
+    scopes = result["scopes"]
+    return "；".join(total_text(scopes[name]) for name in ("nearby", "district")) + "。"
+
+
+def by_type_answer(result: dict, query: dict) -> str:
+    chart = result["chart"]
+    if chart["kind"] != "box":
+        return "這個範圍沒有成交，無法比較屋型。"
+    parts = []
+    for box in chart["boxes"]:
+        if box["median"] is None:
+            parts.append(f"{box['label']} 樣本不足")
+        else:
+            parts.append(f"{box['label']} {fmt(box['median'])} 萬元/坪")
+    label = result["scopes"][chart["scope"]]["label"]
+    text = f"{label}：{'、'.join(parts)}。"
+    medians = [box["median"] for box in chart["boxes"] if box["median"] is not None]
+    if len(medians) >= 2:
+        text += f"最高比最低多 {fmt(round((max(medians) / min(medians) - 1) * 100, 1))}%。"
+    return text
+
+
+def vs_district_answer(result: dict, query: dict) -> str:
+    vs = result["vs_district"]
+    tail = "兩邊都只算有座標的成交。"
+    if vs["nearby"] is None or vs["district"] is None:
+        return f"樣本不足，無法比較。{tail}"
+    district = result["scopes"]["district"]["label"]
+    diff = vs["difference_pct"]
+    direction = "高" if diff >= 0 else "低"
+    return (f"附近單價中位數 {fmt(vs['nearby'])} 萬元/坪，比{district}{direction} {fmt(abs(diff))}%"
+            f"（行政區 {fmt(vs['district'])} 萬元/坪）。{tail}")
+
+
+def age_price_answer(result: dict, query: dict) -> str:
+    ap = result["age_price"]
+    label = result["scopes"][ap["scope"]]["label"]
+    if ap["correlation"] is None:
+        return f"{label}樣本不足（{fmt(ap['n'])} 筆），不計相關係數。"
+    corr = ap["correlation"]
+    if corr <= -0.1:
+        shape = "屋齡越高，單價通常越低"
+    elif corr >= 0.1:
+        shape = "屋齡越高，單價通常越高"
+    else:
+        shape = "沒有明顯的線性關係"
+    text = f"{label}的屋齡與單價相關係數為 {fmt(corr)}（{fmt(ap['n'])} 筆），{shape}。"
+    effect = result.get("age_effect")
+    if effect is not None:
+        text += (f"控制行政區、屋型、坪數、房數和成交時間後，屋齡每多 1 年，單價約 {fmt(effect['pct'])}%"
+                 f"（95% 區間 {fmt(effect['low'])}% 到 {fmt(effect['high'])}%）。")
+    return text + "這是關聯，不代表因果。"
+
+
+def estimate_answer(result: dict, query: dict) -> str:
+    comparables, months = result["comparables"], result["window_months"]
+    if comparables["median"] is None:
+        comp = f"近 {months} 個月相似成交 {fmt(comparables['n'])} 筆，樣本不足。"
+    else:
+        comp = (f"近 {months} 個月相似成交 {fmt(comparables['n'])} 筆，單價中位數 {fmt(comparables['median'])} 萬元/坪"
+                f"（中間一半 {fmt(comparables['p25'])}–{fmt(comparables['p75'])}）。")
+    estimate = result["estimate"]
+    if estimate is None:
+        return "目前沒有可用的估價模型。" + comp
+    metrics = result["model_metrics"]
+    district = result["scopes"]["district"]["label"]
+    return (f"實驗性估計：{TYPE_NAMES[query['building_types'][0]]} {fmt(query['area_ping'])} 坪、"
+            f"屋齡 {fmt(query['age_years'])} 年、{fmt(query['rooms'])} 房，約 {fmt(estimate['price'])} 萬元/坪"
+            f"（{round(estimate['level'] * 100)}% 區間 {fmt(estimate['low'])}–{fmt(estimate['high'])}），"
+            f"總價約 {fmt(estimate['total'])} 萬元（{fmt(estimate['total_low'])}–{fmt(estimate['total_high'])} 萬元），"
+            f"不含車位。這是{district}的平均水準，未納入路段、樓層和屋況。{comp}"
+            f"回測平均誤差 {fmt(round(metrics['mae'], 1))} 萬元/坪。統計推估，非正式鑑價。")
+
+
+def new_build_answer(result: dict, query: dict) -> str:
+    nb = result["new_build"]
+    district = result["scopes"]["district"]["label"]
+    excluded = (f"另有 {fmt(result['excluded_missing_age'])} 筆缺完工年月未納入，"
+                "推測多為新成屋，結果可能低估新成屋的影響。")
+    if nb["change"] is None:
+        return f"{district}近 {result['window_months']} 個月的樣本不足，無法拆解。{excluded}"
+    previous, recent = nb["previous"], nb["recent"]
+    text = (f"{district}近 12 個月平均單價 {fmt(recent['mean'])} 萬元/坪，前 12 個月 {fmt(previous['mean'])}，"
+            f"變動約 {fmt(nb['change'])}。新成屋（屋齡 2 年內）占比從 {pct(previous['new_share'])} "
+            f"到 {pct(recent['new_share'])}。")
+    if nb["change"] <= 0:
+        text += "這段期間沒有上漲。"
+    elif nb["mix_effect"] > nb["price_effect"]:
+        text += f"上漲主要來自新成屋占比增加（{fmt(nb['mix_effect'])}），同類房價變動貢獻 {fmt(nb['price_effect'])}。"
+    else:
+        text += f"上漲主要不是來自新成屋占比（{fmt(nb['mix_effect'])}），同類房價變動貢獻 {fmt(nb['price_effect'])}。"
+    return text + excluded
+
+
+ANSWERS = {"summary": summary_answer, "trend": trend_answer, "budget": budget_answer,
+           "by_type": by_type_answer, "total_hist": total_hist_answer, "vs_district": vs_district_answer,
+           "age_price": age_price_answer, "new_build": new_build_answer, "estimate": estimate_answer}
+
+
+def filter_rows(query: dict, changed: list[str], touched: list[str], patch: dict, months: int) -> list[dict]:
+    rows = [("分析", ANALYSIS_NAMES.get(query["analysis"], "未指定"), "analysis"),
+            ("期間", f"近 {months} 個月", "months"),
+            ("屋型", "、".join(TYPE_NAMES[t] for t in query["building_types"]), "building_types"),
+            ("半徑", radius_text(query["radius_m"]), "radius_m")]
+    if query["analysis"] == "budget" and query["budget_wan"] is not None:
+        rows.append(("預算", f"{fmt(query['budget_wan'])} 萬元", "budget_wan"))
+    if query["analysis"] == "estimate":
+        if query["area_ping"] is not None:
+            rows.append(("坪數", f"{fmt(query['area_ping'])} 坪", "area_ping"))
+        if query["age_years"] is not None:
+            rows.append(("屋齡", f"{fmt(query['age_years'])} 年", "age_years"))
+        if query["rooms"] is not None:
+            rows.append(("房數", f"{query['rooms']} 房", "rooms"))
+    return [{"label": label, "value": value,
+             "origin": ("本輪修改" if field in changed else "本輪指定" if patch[field] is not None
+                        else "沿用" if field in touched else "預設")}
+            for label, value, field in rows]
+
+
+def not_run() -> list[dict]:
+    return [{"label": "狀態", "value": "本輪沒有執行查詢"}]
+
+
+def evidence(state: dict, trace: list[dict]) -> list[dict]:
+    query, result = state["current"], state.get("result")
+    ran = result is not None
+    months = result["window_months"] if ran else query["months"]
+    if ran:
+        place, scopes = result["place"], result["scopes"]
+        spatial = [
+            {"label": "圖釘", "value": f"{place['latitude']:.5f}, {place['longitude']:.5f}"},
+            {"label": "半徑", "value": radius_text(query["radius_m"])},
+            {"label": "行政區", "value": f"{place['county']}{place['town']}"},
+            {"label": "座標系", "value": "EPSG:3826"}]
+        sources = [
+            {"label": "查詢表", "value": "located_deals（內政部實價登錄成屋，雙北）"},
+            {"label": "季包", "value": f"{result['releases']} 份"},
+            {"label": "座標來源", "value": "MOA 門牌定位"}]
+        sample = [{"label": s["label"], "value": f"{fmt(s['n'])} 筆" + (f"（{s['flag']}）" if s["flag"] else "")}
+                  for s in (scopes["nearby"], scopes["district"])]
+        sample += [
+            {"label": "行政區定位率", "value": pct(result["coverage"]) if result["coverage"] is not None else "無資料"},
+            {"label": "缺屋齡而未納入", "value": f"{fmt(result['excluded_missing_age'])} 筆"}]
+        freshness = [
+            {"label": "最近成交日", "value": result["latest_trade_date"] or "無資料"},
+            {"label": "季包下載日", "value": result["captured_on"] or "無資料"},
+            {"label": "座標最後更新", "value": result["points_checked_at"] or "無資料"}]
+    else:
+        spatial, sources, sample, freshness = not_run(), not_run(), not_run(), not_run()
+    return [
+        {"title": "Generated SQL", "sql": result["sql"] if ran else []},
+        {"title": "Spatial Scope", "items": spatial},
+        {"title": "Data Sources & Tables", "items": sources},
+        {"title": "Applied Filters",
+         "items": filter_rows(query, state["changed"], state["touched"], state["patch"], months)},
+        {"title": "Sample Size", "items": sample},
+        {"title": "Data Freshness", "items": freshness},
+        {"title": "Model Version", "items": [
+            {"label": "語言模型", "value": MODEL},
+            {"label": "估價模型", "value": (result or {}).get("model_version") or "未使用"}]},
+        {"title": "Execution Trace", "steps": trace},
+    ]
+
+
+def route(state: dict) -> str:
+    return "respond" if state.get("status") in ("unsupported", "clarify") else "query"
+
+
+class State(TypedDict, total=False):
+    # The query is stored as `current`: LangGraph does not allow a node and a state key with the same name.
+    question: str
+    longitude: float
+    latitude: float
+    current: dict | None
+    pin: dict | None
+    touched: list[str]
+    turn: int
+    patch: dict | None
+    changed: list[str]
+    result: dict | None
+    status: str | None
+    answer: str | None
+
+
+class Conversation:
+    def __init__(self, interpret, run_query, today):
+        self.interpret = interpret
+        self.run_query = run_query
+        self.today = today
+        builder = StateGraph(State)
+        builder.add_node("interpret", self._interpret)
+        builder.add_node("merge", self._merge)
+        builder.add_node("query", self._query)
+        builder.add_node("respond", self._respond)
+        builder.add_edge(START, "interpret")
+        builder.add_edge("interpret", "merge")
+        builder.add_conditional_edges("merge", route, {"query": "query", "respond": "respond"})
+        builder.add_edge("query", "respond")
+        builder.add_edge("respond", END)
+        # shortcut: threads live in memory until restart, add a persistent checkpointer if conversations must survive it
+        self.graph = builder.compile(checkpointer=InMemorySaver())
+
+    def _interpret(self, state: State) -> dict:
+        return {"patch": self.interpret(state["question"], state.get("current")).model_dump()}
+
+    def _merge(self, state: State) -> dict:
+        patch = Patch.model_validate(state["patch"])
+        pin = {"longitude": state["longitude"], "latitude": state["latitude"]}
+        saved = state.get("current")
+        previous = DEFAULT_QUERY if saved is None else saved
+        touched = state.get("touched", [])
+        turn = state.get("turn", 0) + 1
+        if patch.intent == "unsupported":
+            return {"current": copy.deepcopy(previous), "changed": [], "touched": touched, "pin": pin,
+                    "turn": turn, "status": "unsupported"}
+        current, changed = merge(previous, patch)
+        values = patch.model_dump()
+        touched = sorted(set(touched) | {field for field in DEFAULT_QUERY if values[field] is not None})
+        previous_pin = state.get("pin")
+        if previous_pin is not None and previous_pin != pin:
+            changed.append("pin")
+        return {"current": current, "changed": changed, "touched": touched, "pin": pin, "turn": turn,
+                "status": "clarify" if missing_text(current) else None}
+
+    def _query(self, state: State) -> dict:
+        result = self.run_query(state["current"], state["longitude"], state["latitude"], self.today())
+        return {"result": result, "status": "outside" if result is None else "answered"}
+
+    def _respond(self, state: State) -> dict:
+        status, query = state["status"], state["current"]
+        if status == "answered":
+            text = ANSWERS[state["result"]["analysis"]](state["result"], query)
+        elif status == "outside":
+            text = OUTSIDE
+        elif status == "unsupported":
+            text = UNSUPPORTED[state["patch"]["reason"] or "out_of_scope"]
+        else:
+            text = missing_text(query)
+        return {"answer": text}
+
+    def ask(self, thread_id: str | None, question: str, longitude: float, latitude: float) -> dict:
+        thread_id = thread_id or uuid4().hex
+        config = {"configurable": {"thread_id": thread_id}}
+        # Per-turn keys are reset on every turn so nothing from the previous turn leaks into this one.
+        payload = {"question": question, "longitude": longitude, "latitude": latitude,
+                   "patch": None, "changed": [], "result": None, "status": None, "answer": None}
+        trace = []
+        with tracing_context(enabled=False):
+            started = time.perf_counter()
+            for chunk in self.graph.stream(payload, config, stream_mode="updates"):
+                now = time.perf_counter()
+                trace += [{"node": node, "ms": round((now - started) * 1000), "status": "ok"} for node in chunk]
+                started = now
+        state = self.graph.get_state(config).values
+        answered = state["status"] == "answered"
+        return {"thread_id": thread_id, "turn": state["turn"], "status": state["status"],
+                "answer": state["answer"], "changed": state["changed"], "query": state["current"],
+                "chart": state["result"]["chart"] if answered else {"kind": "none"},
+                "scopes": state["result"]["scopes"] if answered else None,
+                "evidence": evidence(state, trace)}

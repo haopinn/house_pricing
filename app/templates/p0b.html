@@ -8,9 +8,13 @@
   <link rel="stylesheet" href="/static/maplibre/maplibre-gl.css">
   <link rel="stylesheet" href="/static/p0a.css">
   <link rel="stylesheet" href="/static/p0b.css">
+  <link rel="stylesheet" href="/static/p0b-ask.css">
   <script src="/static/maplibre/maplibre-gl.js" defer></script>
   <script src="/static/p0b-residuals.js" defer></script>
+  <script src="/static/p0b-deals.js" defer></script>
   <script src="/static/p0b.js" defer></script>
+  <script src="/static/p0b-pin.js" defer></script>
+  <script src="/static/p0b-ask.js" defer></script>
 </head>
 <body>
 <main>
@@ -21,12 +25,13 @@
       <p id="map-status" role="status">正在載入成交點…</p>
       <p id="hint">放大後點選村里</p>
       <select id="village-picker" aria-label="選擇村里" hidden></select>
+      <button type="button" id="pin-toggle" aria-pressed="false" aria-controls="pin-panel" disabled>落釘調查</button>
     </header>
     <fieldset id="map-layers" class="card" hidden>
       <legend>圖層</legend>
       <label><input type="checkbox" value="transactions" checked><span class="point-key" aria-hidden="true"></span>成交點</label>
       <label><input type="checkbox" value="density" aria-describedby="density-key" checked><span class="cluster-key" aria-hidden="true"></span>成交密度</label>
-      <p id="density-key">圓圈數字是成交筆數。點擊可放大。</p>
+      <p id="density-key">圓圈數字是成交筆數，點擊可放大。滑過成交點看摘要，點一下看明細。</p>
       <label><input type="checkbox" value="backtest-residuals" aria-controls="residual-options">2023 估價誤差</label>
       <div id="residual-options" hidden>
         <select id="residual-model" aria-label="估價誤差模型">
@@ -61,6 +66,40 @@
       </div>
       <p id="answer" role="status"></p>
     </section>
+  </section>
+  <section id="pin-panel" class="card" aria-labelledby="pin-title" hidden>
+    <div class="village-head">
+      <h2 id="pin-title">落釘調查</h2>
+      <button type="button" id="pin-clear">清除</button>
+    </div>
+    <p id="pin-status" role="status" aria-live="polite"></p>
+    <section id="ask-section" aria-labelledby="ask-title">
+      <h3 id="ask-title">問這附近</h3>
+      <form id="ask-form">
+        <label for="ask-input">問題</label>
+        <textarea id="ask-input" rows="2" maxlength="200" required placeholder="例如：這附近最近一年的房價和成交量是多少？"></textarea>
+        <div class="ask-actions">
+          <button type="submit" id="ask-submit">送出</button>
+          <button type="button" id="ask-reset">新對話</button>
+        </div>
+      </form>
+      <p class="disclosure">問題文字會送到 OpenAI 解析，座標不會外送。</p>
+      <p id="ask-status" role="status" aria-live="polite"></p>
+      <ol id="ask-log"></ol>
+    </section>
+    <section id="pin-overview" aria-label="落釘範圍成交摘要" hidden>
+      <p id="pin-summary" role="status" aria-live="polite"></p>
+      <figure>
+        <canvas id="pin-chart" width="640" height="320" role="img" aria-label="落釘範圍季度中位數走勢與 95% 區間"></canvas>
+        <figcaption>深色線為季度成交中位數，淺色帶為中位數的 95% 信賴區間。</figcaption>
+      </figure>
+      <table>
+        <caption>落釘範圍季度統計</caption>
+        <thead><tr><th scope="col">季度</th><th scope="col">n</th><th scope="col">位置數</th><th scope="col">中位數（萬元/坪）</th><th scope="col">95% 區間</th></tr></thead>
+        <tbody id="pin-quarters"></tbody>
+      </table>
+    </section>
+    <p class="disclosure">統計推估，非正式鑑價。</p>
   </section>
 </main>
 </body>

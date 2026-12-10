@@ -22,11 +22,65 @@
 
 - **離線建置（保留）：** `scripts/p0b_data.py build` 讀取已釘選的 LVR release 與 MOA 定位狀態，輸出新目錄 `transactions.parquet`、`villages.parquet`、`manifest.json`（含兩檔與界線、release 的 SHA-256）。既有目錄不覆寫；界線 hash 不符即失敗。
 - **服務（2026-12-03 起）：** `uv run --locked --extra p0b python -m app.p0b [--port 8000]` 綁 `127.0.0.1`，啟動時驗證 NLSC 界線並準備幾何。每次開頁、清除選取、選里或問答都從 MOA SQLite 讀取一次已提交的定位結果。`/api/overview`（開頁、清除選取）讀全部定位，提供全台已定位點；`/api/scope` 與問答只讀所選村里外框（外擴約 100 m）內的定位，再依村里代碼精確過濾。`revision` 按查詢範圍計，選里期間地圖點可能比面板舊。`/api/villages` 依視窗載入村里多邊形（zoom ≥ 11）；`/api/scope` 與問答回傳同一套村里年度表（2022–2026；n=0 無已定位成交，n 1–4 樣本不足，n ≥ 5 才給中位數）。
-- **前端：** 全臺滿版地圖與群聚。選里後顯示逐年摘要（中位數以萬元/坪顯示，1 坪 = 400/121 m²）與兩題固定問答，HTML 報表已於 2026-12-03 移除；地圖只高亮所選村里，全臺成交點與群聚保持顯示。同名村里以代碼區分。清除選取會回到全臺地圖。
+- **前端：** 全臺滿版地圖與群聚。選里後顯示逐年摘要（中位數以萬元/坪顯示，1 坪 = 400/121 m²）與兩題固定問答，HTML 報表已於 2026-12-03 移除；地圖只高亮所選村里，全臺成交點與群聚保持顯示。同名村里以代碼區分。清除選取會回到全臺地圖。滑過成交點顯示該位置的摘要，點一下顯示全部成交明細（含門牌，僅限私人 loopback 服務，`/api/deals`）。
 - **2026-12-03 驗收（歷史，快照服務與 HTML 下載版本）：** 16 個批次重算得 441,615 筆成交、7,610 個可選村里，其中 22,772 筆成交唯一落里。Chromium 驗證桌面、手機、選里、清除、舊問答回應防護與 HTML 下載。合成測試核對 0／9／10 筆門檻、10 筆的中位數 550、同名村里、過期快照及匯出一致性。
 - **2026-12-03 選里效能驗收：** 用同一份正式資料副本各測 10 次，舊版中位數 2.65 秒，新版 0.64 秒。23,275 個成交點與抽查的 10 個村里摘要一致。正式 8000 的 10 次選里中位數為 0.52 秒。MOA 已回填 43,754 個門牌，重啟後首批 11 個新定位均帶同次交易的落里結果。
 - **2026-12-03 即時版驗收：** 8000 的 P0b 在同一程序內從 23,196 增至 23,198 筆唯一落里的已定位成交（16 個 LVR 批次，2022–2026 年）。Chromium 核對選里、實際 Pi 回答與年度筆數，並確認舊報表路由回 404。兩個服務也以合成資料驗證第五筆定位提交後的地圖與摘要更新。
 - **2026-12-03 村里範圍讀取驗收（正式 MOA 狀態的私有副本，16 個 LVR 批次，約 5.1 萬列已定位連結）：** 3,969 個有成交的村里，村里讀取與全量讀取的年度 n、中位數、筆數 0 不一致，加總 23,643 筆與全量相同。村里一次讀取加彙總中位數 22 ms、p95 27 ms、最大 120 ms。全量讀取中位數（5 次）由 467 ms 降為 316 ms。新 index 建立 0.10 s、約 4.9 MB；回填每批 2,000 筆中位數 2.5 ms。Chromium 以本機 stub 分類器核對選里、問答、清除後重讀全臺點；實際 Pi 問答因 Codex 用量上限未通過驗收。正式環境套用後，8000 的 `/api/scope`（固定 10 村、3 輪共 30 次）中位數由 525 ms 降為 25 ms，最大由 974 ms 降為 32 ms，各村已定位筆數沒有少於套用前。
+
+### P0b 落釘調查（③–⑥、⑧）
+
+私有地圖可放置或拖曳圖釘，查詢雙北 1 公里內近五年的住宅大樓與華廈。成屋每次查詢以一次唯讀 SQLite 交易取得附近已提交的 MOA 點位，再關聯既有成交 Parquet。地圖彙總點、季度中位數及 95% 信賴區間共用同一查詢結果。預售價格沿用本機 ZIP，點位取自當次讀取的官方 CSV。服務啟動可選用經核准的模型參數。
+
+訓練資料包供離線重現與回測。重跑同一版資料時可傳入原資料包及新模型檔名。使用更新資料時先建置新包，再指定新模型檔。回測通過的鎖版參數可用 `--pin-model` 載入，呈現經校準的 80% 單戶預測區間。
+
+```sh
+uv run --locked --extra p0b python -m scripts.pin_valuation_data build --output data/pin-valuation-next
+uv run --locked --extra p0b --with 'scikit-learn==1.9.1' python -m scripts.pin_valuation_model --data data/pin-valuation-next --output data/pin-valuation-next/model.json
+uv run --locked --extra p0b python -m app.p0b --pin-model data/pin-valuation-next/model.json
+```
+
+#### 本機 MLflow 登錄與監測（M04 紀錄）
+
+使用 `--extra mlflow`（MLflow 與 scikit-learn）。追蹤與登錄存於 `data/mlflow/mlflow.db`，成品存於 `data/mlflow/artifacts`，與 MOA SQLite 分開。每個市場各一個 run，記錄資料 SHA-256、git commit、參數、診斷、holdout MAE、列數、覆蓋率與方差參數；失敗或不可用的建置也會留下 run（`--no-mlflow` 可略過）。只有 `published` 的模型會註冊為 `pin-valuation-resale` 或 `pin-valuation-presale`，成品是結構化 JSON，不使用 pickle。
+
+```sh
+# train: one run per market; the JSON output is unchanged
+uv run --locked --extra p0b --extra mlflow python -m scripts.pin_valuation_model --data data/pin-valuation-next --output data/pin-valuation-next/model.json
+# UI (loopback only): serve the champion of each market; a market without one abstains
+uv run --locked --extra p0b --extra mlflow python -m app.p0b --pin-registry
+# promote a qualified version to champion (rejects absent, unqualified or altered artifacts)
+uv run --locked --extra mlflow python -m scripts.pin_mlflow promote --market resale --version 3
+uv run --locked --extra mlflow python -m scripts.pin_mlflow status
+# rollback: restore the champion recorded in previous_champion
+uv run --locked --extra mlflow python -m scripts.pin_mlflow rollback --market resale
+# manual monitoring sync: logs completed days only; re-running logs nothing new
+uv run --locked --extra mlflow python -m scripts.pin_mlflow monitor-sync
+# MLflow UI, loopback only, run in the foreground and stop with Ctrl-C
+uv run --locked --extra mlflow mlflow ui --backend-store-uri sqlite:///$PWD/data/mlflow/mlflow.db --host 127.0.0.1 --port 5000
+```
+
+`--pin-registry` 與 `--pin-model` 互斥。監測只存當日每市場、模型版本、狀態的筆數、區間寬度總和與耗時總和，不含座標、識別碼或數值。這些數字只描述服務流量，不是實際準確度；實際準確度要等成交實際價格揭露後另行評估。
+
+取得可使用的官方含座標批次後，將點位標準化為 UTF-8 CSV。啟動服務和建置訓練資料包時皆可指定 `--presale-points`。欄位依序為 `county,record_id,trade_date,longitude,latitude,known_on,project_key`。座標採 WGS84，日期採 `YYYY-MM-DD`，`known_on` 為可驗證的點位可見日。同一建案沿用同一組 `project_key`。按縣市、案件編號和成交日精確配對。交易可見日以原始批次下載日保守認定。
+
+### P0b 落釘多輪問答
+
+落釘後可用自然語言連續追問雙北成屋成交。模型（Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。落釘面板自 2026-12-10 起移除查詢表單，一落釘就顯示 1 公里內近五年成交的季度圖表（公寓、華廈、住宅大樓，與問答同一份資料，`/api/pin-overview`）。`/api/pin-investigation` 保留。
+
+```sh
+# 訓練可解釋回歸（既有檔案不覆寫）
+uv run --locked --extra p0b --extra mlflow python -m scripts.hedonic_model --output data/hedonic/model.json
+# 啟動；不給 --hedonic 時，估價只列相似成交
+uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic data/hedonic/model.json
+# 用真實模型評測題庫（問題會送到 OpenAI）
+uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.json
+```
+
+- **分析：** 概況、走勢、屋型價差、總價分布、預算涵蓋、與行政區比較、屋齡與單價、新成屋影響、合理價估算。租金、預測與圖釘以外的地點會拒答。
+- **範圍：** 附近是圖釘 1 公里（或 500 公尺）內有座標的成交，行政區是圖釘所在區的全部成交，兩者並列。`n<5` 不給中位數，`n<20` 標樣本不足。座標補齊進度因年份而異，附近筆數不稱為成交量。
+- **Analysis Evidence：** 每個答案可展開 SQL 與參數、空間範圍、資料來源、套用條件（本輪修改／指定／沿用／預設）、樣本數、資料新鮮度、模型版本與執行軌跡。
+- **評測：** 見 [題庫結果](../evals/text_to_sql/RESULTS.md)。
 
 ### P0b 自然語言查詢與圖表（M02 提案，待驗證）
 
