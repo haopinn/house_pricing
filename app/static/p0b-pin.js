@@ -17,6 +17,7 @@ let pinMarker = null;
 let pinLngLat = null;
 let pinRequest = null;
 let chartQuarters = [];
+let chartPresale = [];
 
 function pinText(value) {
   return Number(value).toLocaleString('zh-Hant-TW', { maximumFractionDigits: 20 });
@@ -26,11 +27,13 @@ function intervalText(row) {
   return row.lower == null ? '—' : `${pinText(row.lower)}–${pinText(row.upper)}`;
 }
 
-function renderQuarters(rows) {
-  pinQuarters.replaceChildren(...rows.map((row) => {
+function renderQuarters(rows, presale) {
+  pinQuarters.replaceChildren(...rows.map((row, index) => {
     const tr = document.createElement('tr');
+    const sale = presale[index] || {};
     const cells = [row.quarter, pinText(row.n), pinText(row.sites),
-      row.median == null ? '—' : pinText(row.median), intervalText(row)];
+      row.median == null ? '—' : pinText(row.median), intervalText(row),
+      pinText(sale.n ?? 0), sale.median == null ? '—' : pinText(sale.median)];
     cells.forEach((text, index) => {
       const cell = document.createElement(index === 0 ? 'th' : 'td');
       if (index === 0) cell.scope = 'row';
@@ -41,8 +44,8 @@ function renderQuarters(rows) {
   }));
 }
 
-// Canvas chart: quarter index on x, 萬元/坪 on y. Gaps break the median line and the band.
-function drawChart(quarters) {
+// Canvas chart: quarter index on x, 萬元/坪 on y. Gaps break the median line and the band; presale is a dashed line.
+function drawChart(quarters, presale) {
   const ctx = pinChart.getContext('2d');
   const w = pinChart.clientWidth;
   const h = pinChart.clientHeight;
@@ -51,10 +54,12 @@ function drawChart(quarters) {
   pinChart.width = Math.round(w * pixelRatio);
   pinChart.height = Math.round(h * pixelRatio);
   ctx.scale(pixelRatio, pixelRatio);
-  const pad = { l: 40, r: 29, t: 14, b: 35 };
+  const hasPresale = presale.some((q) => q.n > 0);
+  const pad = { l: 40, r: 29, t: hasPresale ? 28 : 14, b: 35 };
   ctx.clearRect(0, 0, w, h);
   ctx.font = '12px sans-serif';
-  const values = quarters.flatMap((q) => [q.lower, q.upper, q.median]).filter((v) => v != null);
+  const values = [...quarters.flatMap((q) => [q.lower, q.upper, q.median]), ...presale.map((q) => q.median)]
+    .filter((v) => v != null);
   if (!quarters.length || !values.length) {
     ctx.fillStyle = '#19382e';
     ctx.fillText('沒有可繪製的季度資料。', pad.l, h / 2);
@@ -89,6 +94,25 @@ function drawChart(quarters) {
   ctx.fillText(quarters[n - 1].quarter, xAt(lastIndex), h - pad.b + 16);
   ctx.textAlign = 'left';
   ctx.fillText('萬元/坪', pad.l + 4, pad.t + 10);
+  if (hasPresale) {
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#8b4326';
+    ctx.beginPath();
+    ctx.moveTo(pad.l, 10);
+    ctx.lineTo(pad.l + 18, 10);
+    ctx.stroke();
+    ctx.fillStyle = '#19382e';
+    ctx.fillText('成屋', pad.l + 22, 14);
+    ctx.strokeStyle = '#6a4c93';
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(pad.l + 64, 10);
+    ctx.lineTo(pad.l + 82, 10);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#19382e';
+    ctx.fillText('預售屋', pad.l + 86, 14);
+  }
 
   // 95% bands: one filled polygon per run of consecutive quarters that have an interval.
   ctx.fillStyle = 'rgba(20, 121, 103, 0.18)';
@@ -112,40 +136,52 @@ function drawChart(quarters) {
   }
 
   // Median path: segments break where a quarter has no qualifying data.
-  ctx.strokeStyle = '#8b4326';
-  ctx.fillStyle = '#8b4326';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  let drawing = false;
-  quarters.forEach((q, i) => {
-    if (q.median == null) { drawing = false; return; }
-    if (drawing) ctx.lineTo(xAt(i), yAt(q.median));
-    else ctx.moveTo(xAt(i), yAt(q.median));
-    drawing = true;
-  });
-  ctx.stroke();
-  quarters.forEach((q, i) => {
-    if (q.median == null) return;
+  const drawMedians = (rows, color, dash) => {
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 2;
+    ctx.setLineDash(dash);
     ctx.beginPath();
-    ctx.arc(xAt(i), yAt(q.median), 2.5, 0, 2 * Math.PI);
-    ctx.fill();
-  });
+    let drawing = false;
+    rows.forEach((q, i) => {
+      if (q.median == null) { drawing = false; return; }
+      if (drawing) ctx.lineTo(xAt(i), yAt(q.median));
+      else ctx.moveTo(xAt(i), yAt(q.median));
+      drawing = true;
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+    rows.forEach((q, i) => {
+      if (q.median == null) return;
+      ctx.beginPath();
+      ctx.arc(xAt(i), yAt(q.median), 2.5, 0, 2 * Math.PI);
+      ctx.fill();
+    });
+  };
+  drawMedians(quarters, '#8b4326', []);
+  drawMedians(presale, '#6a4c93', [5, 4]);
 }
 
 function showOverview(data) {
   pinMap.getSource('pin-points').setData(data?.points ?? PIN_EMPTY);
   pinMap.getSource('pin-range').setData(data?.range ?? PIN_EMPTY);
   chartQuarters = data?.quarters ?? [];
-  renderQuarters(chartQuarters);
-  drawChart(chartQuarters);
+  chartPresale = data?.presale?.quarters ?? [];
+  renderQuarters(chartQuarters, chartPresale);
+  drawChart(chartQuarters, chartPresale);
 }
 
-function summaryText(data) {
-  if (data.status === 'outside') return '圖釘不在雙北的村里範圍內，沒有成交資料。';
+function homeSummaryText(data) {
+  if (data.status === 'outside') return '圖釘不在臺灣本島的村里範圍內，沒有成交資料。';
   if (!data.n) return '1 公里內沒有已定位的成屋成交。';
   const few = data.sites < 20 ? '位置不足 20 處，僅供參考。' : '';
   return `1 公里內已定位成屋成交 ${pinText(data.n)} 筆（${pinText(data.sites)} 處位置），含公寓、華廈和住宅大樓。`
     + `${few}最近成交日 ${data.latest_trade_date}。`;
+}
+
+function summaryText(data) {
+  const home = homeSummaryText(data);
+  return data.presale?.n > 0 ? `${home}另有預售屋 ${pinText(data.presale.n)} 筆，以虛線表示。` : home;
 }
 
 // Runs whenever the pin lands somewhere. A newer pin cancels the older request.
@@ -249,4 +285,4 @@ window.pinInvestigation = {
 
 toggleButton.addEventListener('click', () => setPinOn(!pinOn));
 pinClear.addEventListener('click', removeMarker);
-new ResizeObserver(() => drawChart(chartQuarters)).observe(pinChart);
+new ResizeObserver(() => drawChart(chartQuarters, chartPresale)).observe(pinChart);

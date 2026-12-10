@@ -388,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
     pin_source.add_argument("--pin-registry", action="store_true",
                             help="serve the champion of each market from data/mlflow; markets without one abstain")
     parser.add_argument("--presale-points", type=Path, help="official presale point CSV")
-    parser.add_argument("--hedonic", type=Path, help="explainable regression JSON from scripts.hedonic_model")
+    parser.add_argument("--hedonic", type=Path, help="valuation model JSON from scripts.hedonic_model or scripts.tree_model")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
@@ -402,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
                                    model_path=args.pin_model, registry=args.pin_registry)
         model = load_hedonic(args.hedonic)
         if args.hedonic is not None and model is None:
-            print("WARNING: 回歸模型無法使用，估價功能停用。", file=sys.stderr)
+            print("WARNING: 估價模型無法使用，估價功能停用。", file=sys.stderr)
         live = LiveAnalysis(mains, archives, STATE, boundary, model=model)
         conversation = Conversation(interpret_question, live, taipei_today)
     except BuildError as error:

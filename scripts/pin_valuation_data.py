@@ -34,7 +34,10 @@ ROOT = Path(__file__).resolve().parents[1]
 RAW_ROOT = ROOT / "data/raw/moi_lvr"
 SCHEMA_VERSION = 1
 MARKETS = ("resale", "presale")
-COUNTIES = ("臺北市", "新北市")
+COUNTIES = ("臺北市", "新北市")  # model training, presale points and /api/pin-investigation
+# Every county of the main island, as in the village boundaries: the pin overview and the chat.
+ALL_COUNTIES = (*COUNTIES, "基隆市", "桃園市", "新竹市", "新竹縣", "苗栗縣", "臺中市", "彰化縣", "南投縣", "雲林縣",
+                "嘉義市", "嘉義縣", "臺南市", "高雄市", "屏東縣", "宜蘭縣", "花蓮縣", "臺東縣")
 RESIDENTIAL = "住家用"
 OBJECTS = {"房地(土地+建物)": False, "房地(土地+建物)+車位": True}  # object -> has parking
 BUILDING_TYPES = {"住宅大樓(11層含以上有電梯)": "highrise", "華廈(10層含以下有電梯)": "midrise"}
@@ -141,13 +144,13 @@ def _int(text: str) -> int | None:
     return int(text) if re.fullmatch(r"[0-9]{1,3}", text) else None
 
 
-def _county(description: str) -> str | None:
+def _county(description: str, counties: tuple[str, ...] = COUNTIES) -> str | None:
     text = description.strip().replace("台", "臺")
     for suffix in ("不動產買賣", "土地預售屋買賣", "停車場預售屋買賣", "預售屋買賣"):
         if text.endswith(suffix):
             text = text[: -len(suffix)]
             break
-    return text if text in COUNTIES else None
+    return text if text in counties else None
 
 
 def _in_bbox(longitude: float, latitude: float) -> bool:
@@ -297,7 +300,8 @@ def _in_scope(frame: pl.DataFrame, counter: Counter, types: dict[str, str] = BUI
     return kept
 
 
-def _economics(row: dict, cand: dict, is_resale: bool, types: dict[str, str] = BUILDING_TYPES) -> None:
+def _economics(row: dict, cand: dict, is_resale: bool, types: dict[str, str] = BUILDING_TYPES,
+               require_age: bool = True) -> None:
     obj = _text(row, "交易標的")
     building = types.get(_text(row, "建物型態"))
     if obj not in OBJECTS or building is None:
@@ -318,8 +322,10 @@ def _economics(row: dict, cand: dict, is_resale: bool, types: dict[str, str] = B
         cand["reason"] = "invalid_price"
         return
     price, area_ping = value
-    age = age_years(roc_date(_text(row, "建築完成年月")), cand["trade_date"])
-    if is_resale and age is None:
+    completed = roc_date(_text(row, "建築完成年月"))
+    age = age_years(completed, cand["trade_date"])
+    cand["presale"] = completed is not None and completed > cand["trade_date"]
+    if is_resale and require_age and age is None:
         cand["reason"] = "invalid_age"
         return
     rooms = _int(_text(row, "建物現況格局-房"))
@@ -329,7 +335,7 @@ def _economics(row: dict, cand: dict, is_resale: bool, types: dict[str, str] = B
 
 
 def _candidate(row: dict, *, market: str, county: str, release: str, released: date | None, as_of: date,
-               has_status: bool, types: dict[str, str] = BUILDING_TYPES) -> dict:
+               has_status: bool, types: dict[str, str] = BUILDING_TYPES, require_age: bool = True) -> dict:
     """One in-scope source row. `reason` stays None only for a row that may enter valuation."""
     record_id = _text(row, "編號")
     trade = roc_date(_text(row, "交易年月日"))
@@ -337,7 +343,8 @@ def _candidate(row: dict, *, market: str, county: str, release: str, released: d
             "release": release, "row_id": str(row["source_row_id"]),
             "record_id": record_id, "trade_date": trade, "released": released, "reason": None,
             "cancelled": False, "point": None, "signature": None, "building_type": None, "object": None,
-            "area_ping": None, "rooms": None, "age_years": None, "price_wan_ping": None, "total_wan": None}
+            "area_ping": None, "rooms": None, "age_years": None, "price_wan_ping": None, "total_wan": None,
+            "presale": False}
     if market == "presale" and not has_status:
         cand["reason"] = "no_status_column"  # older schema: cancellation status cannot be verified
     elif not record_id:
@@ -352,12 +359,13 @@ def _candidate(row: dict, *, market: str, county: str, release: str, released: d
         cand["cancelled"] = True
         cand["reason"] = "cancelled"
     else:
-        _economics(row, cand, is_resale=market == "resale", types=types)
+        _economics(row, cand, is_resale=market == "resale", types=types, require_age=require_age)
     return cand
 
 
 def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, stats: dict,
-                       types: dict[str, str] = BUILDING_TYPES) -> list[dict]:
+                       types: dict[str, str] = BUILDING_TYPES,
+                       counties: tuple[str, ...] = COUNTIES, require_age: bool = True) -> list[dict]:
     release = path.parent.name
     try:
         fields = pl.read_parquet_schema(path)
@@ -371,12 +379,13 @@ def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, sta
     kept = _in_scope(frame, stats["resale"], types)
     out = []
     for row in kept.iter_rows(named=True):
-        county = _county(_text(row, "source_area_description"))
+        county = _county(_text(row, "source_area_description"), counties)
         if county is None:
             stats["resale"]["out_of_county"] += 1
             continue
         cand = _candidate(row, market="resale", county=county, release=release,
-                          released=released.get(release), as_of=as_of, has_status=has_status, types=types)
+                          released=released.get(release), as_of=as_of, has_status=has_status, types=types,
+                          require_age=require_age)
         cand["point"] = _resale_point(links.get((release, cand["row_id"])), as_of)
         out.append(cand)
     return out
