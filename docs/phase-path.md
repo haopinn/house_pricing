@@ -82,6 +82,18 @@ uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.js
 - **Analysis Evidence：** 每個答案可展開 SQL 與參數、空間範圍、資料來源、套用條件（本輪修改／指定／沿用／預設）、樣本數、資料新鮮度、模型版本與執行軌跡。
 - **評測：** 見 [題庫結果](../evals/text_to_sql/RESULTS.md)。
 
+### P0b 自然語言查詢與圖表（M02 提案，待驗證）
+
+- **面試 demo。** 在地圖選里後，輸入「這個里從 2023 到 2025 年，每年有幾筆已定位成交？每坪申報單價中位數是多少？」第一版沿用 P0b 的村里、2022–2026 年成交範圍和統計口徑。
+- **查詢與出圖。** 模型把年份和指標填入受 schema 約束的 `AnalysisPlan`，並從白名單選擇圖表工具。後端以頁面選定的村里代碼驗證查詢範圍，執行預先定義的參數化 DuckDB SQL。回答、圖表與表格共用同一次查詢結果，顯示有效範圍、`revision`、單位與 `n`。中位數沿用 `n ≥ 5` 門檻。見 [North Star §3](north-star.md#3-不可妥協的設計原則)。
+- **研究與驗收。** 釘選同一份 P0b 快照，以手寫 SQL 核對空間範圍、年份、筆數和中位數。測試改寫、歧義、同名村里、空結果和樣本不足，核對圖表與回答使用同一份證據。2026-12-09 手寫 DuckDB SQL 在 4 組合成案例重現 `/api/scope` 的年度筆數和中位數，涵蓋同名村里與 `n=0/4/5`。自由輸入、模型比較與出圖待驗證。
+
+**原始碼閱讀入口（2026-12-09 查閱）**
+
+- `eosphoros-ai/DB-GPT` 的 `packages/dbgpt-core/src/dbgpt/agent/expand/actions/chart_action.py`。追查 SQL、圖表類型與結果如何連結。
+- `dataease/SQLBot` 的 `backend/apps/chat/task/llm.py`。追查查詢執行、結果保存和圖表串流。
+- `Canner/WrenAI` 的 `docs/core/reference/architecture.md`。研究語意層如何定義指標及規劃 SQL。
+
 ## P1：先補分布，再擴 Visualization V0.1（⑥–⑧）
 
 先把季度表延伸成 **P50 線 + P25–P75 帶**，再以資料量足夠的屋型或地區加入 **Box Plot**。區間描述成交價格分布，不是信賴區間，也不是同一物件的漲幅。分組或跨期比較要顯示各組 `n`、單位與篩選，避免把成交組成差異解讀成價格變動。

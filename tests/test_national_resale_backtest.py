@@ -4,6 +4,11 @@ from types import SimpleNamespace
 import polars as pl
 import pytest
 
+pytest.importorskip("numpy")
+pytest.importorskip("scipy")
+pytest.importorskip("sklearn")
+pytest.importorskip("pyproj")
+
 from research.national_resale_backtest import predict_rows, score_rows
 
 

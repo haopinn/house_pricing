@@ -6,6 +6,8 @@ from datetime import date
 import polars as pl
 import pytest
 
+pytest.importorskip("pyproj")
+
 from research.national_resale_data import build_snapshot
 from scripts.prepare_lvr_parquet import sha256_file
 

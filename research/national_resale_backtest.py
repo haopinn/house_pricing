@@ -29,7 +29,7 @@ from sklearn.ensemble import ExtraTreesRegressor
 from research.national_resale_data import (
     AVAILABLE_DAYS, COLUMN_TYPES, DATASET, END, MARKET, SCHEMA_VERSION, START,
 )
-from scripts.pin_valuation_model import FEATURES, _ridge_fit, _ridge_log, features, fit_variogram, krige
+from research.national_resale_model import FEATURES, _ridge_fit, _ridge_log, features, fit_variogram, krige
 from scripts.prepare_lvr_parquet import sha256_file
 
 ARTIFACT_VERSION = 1

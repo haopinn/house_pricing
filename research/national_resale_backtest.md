@@ -81,7 +81,7 @@ Ridge＋Kriging 的訓練成本主要來自 variogram 的成對距離計算，�
 
 ## 殘差與誤差尾部
 
-[殘差分布圖](../data/national-resale-90d-2026-12-10-v2/residual-distributions.png) 使用 5 點主門檻的 10,473 筆五方法共同測試列。殘差定義為成交價減預測價。正值代表低估。上排為有號殘差直方圖，下排為絕對誤差累積分布。兩種方法共用刻度。超出顯示範圍 ±50 萬元／坪的列仍計入統計。
+本機殘差分布圖 `data/national-resale-90d-2026-12-10-v2/residual-distributions.png` 使用 5 點主門檻的 10,473 筆五方法共同測試列。殘差定義為成交價減預測價。正值代表低估。上排為有號殘差直方圖，下排為絕對誤差累積分布。兩種方法共用刻度。超出顯示範圍 ±50 萬元／坪的列仍計入統計。
 
 | 模型 | MAE | 絕對誤差 p50 | 絕對誤差 p90 | 有號殘差中位數 |
 |---|---:|---:|---:|---:|
@@ -92,7 +92,7 @@ Ridge＋Kriging 的訓練成本主要來自 variogram 的成對距離計算，�
 
 ## 重現
 
-現有環境的 NumPy 2.5.5、Polars 2.1.0、SciPy 1.18.1、scikit-learn 1.9.1、Matplotlib 3.11.2。使用既有 `scripts/pin_valuation_data.py` 和 `scripts/pin_valuation_model.py`。
+實測環境為 NumPy 2.5.5、Polars 2.1.0、SciPy 1.18.1、scikit-learn 1.9.1、Matplotlib 3.11.2。以專案的 `p0b` 選用依賴供應 GIS 套件。SciPy、scikit-learn 和 Matplotlib 可由研究環境提供，或以 `uv run --locked --extra p0b --with 'scipy==1.18.1' --with 'scikit-learn==1.9.1' --with 'matplotlib==3.11.2' python -m …` 執行下列模組。工作樹中的模型與欄位計算由 `research/national_resale_model.py` 和 `research/national_resale_fields.py` 保存。
 
 本機快照在 `data/national-resale-90d-2026-12-10-v2`。manifest 記錄 16 份來源雜湊和所用定位摘要。交易 Parquet SHA-256 為 `d4bf54570c18df9b32b5d1dfaeb11b261a860bf9f32eea6fe4e58ddd8280cc87`。重做資料集會重讀當時的 MOA 快照。重現上表使用此固定 Parquet，預測與擬合首輪 32.549 秒，彙總 0.448 秒。
 

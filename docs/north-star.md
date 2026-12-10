@@ -26,7 +26,7 @@
 flowchart TB
   subgraph SRC["① 資料來源"]
     direction LR
-    S0["Tier 0 交易<br/>實價登錄 買賣✅ 租賃⬜ 預售🟡<br/>土地／建物／車位明細✅"]
+    S0["Tier 0 交易<br/>實價登錄 買賣✅ 租賃🟡（主表，僅供 geocoding） 預售🟡<br/>土地／建物／車位明細✅"]
     S1["Tier 1 空間脈絡<br/>NLSC 行政界✅ 地籍／國土利用⬜<br/>都市計畫分區⬜ TDX 捷運／公車⬜<br/>OSM／Overture⬜ 人口⬜ 商工⬜"]
     S2["Tier 2 進階（需 ablation 證明價值）<br/>淹水／液化⏸ DEM⏸ Sentinel-2⏸<br/>學區⏸ 捷運通車史⏸ 利率政策⏸"]
   end
@@ -35,7 +35,7 @@ flowchart TB
     direction LR
     I1["download / backfill LVR✅<br/>checksum 定址、不可覆寫"]
     I2["prepare_lvr_parquet✅<br/>release-scoped、lineage 欄位"]
-    G1["Geocoding🟡<br/>MOA 門牌（主線）<br/>地號中心點⏸ 暫停<br/>TGOS 試點<br/>輸出 precision level + 不確定半徑"]
+    G1["Geocoding🟡<br/>MOA 門牌（主線，以棟為單位、行政區防呆）<br/>地號中心點⏸ 暫停<br/>TGOS 試點<br/>輸出 precision level + 不確定半徑"]
   end
 
   subgraph WH["③ Lakehouse（Parquet + DuckDB + dbt）"]
@@ -156,7 +156,7 @@ sequenceDiagram
 
 | # | 里程碑 | 驗收條件（exit criteria） | 狀態 |
 |---|---|---|---|
-| 01 | **Spatial Data Foundation**（DE / GIS） | 多個 release 可安全重跑；`int_transactions` 含清理旗標與車位拆分；geocode 附 precision（目前未實作）並 join 進 Silver；門牌覆蓋率門檻（待定）；release DQ 摘要；GeoParquet 匯出 | 🟡 買賣 15 季已回補（1.3M 列）、staging + dbt tests 完成；MOA 門牌定位 42,873／870,057（4.9%，17:01）；地號中心點 9,598／228,954（4.2%）暫停 |
+| 01 | **Spatial Data Foundation**（DE / GIS） | 多個 release 可安全重跑；`int_transactions` 含清理旗標與車位拆分；geocode 附 precision（目前未實作）並 join 進 Silver；門牌覆蓋率門檻（待定）；release DQ 摘要；GeoParquet 匯出 | 🟡 買賣 15 季已回補（1.3M 列）、staging + dbt tests 完成；MOA 門牌改以棟查詢：80,338／493,903 棟已定位（16.3%，含租賃，2026-12-10），買賣成交已定位 227,867 列；地號中心點 9,598／228,954（4.2%）暫停 |
 | 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n）；互動地圖與摘要每次動作讀取同一版本 | 🟡 P0b 已驗證全臺地圖、村里選取、年度摘要與即時讀取；位置搜尋及時間篩選待做；可下載 HTML 報表已於 2026-12-03 移除 |
 | 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用）；逐點 regression kriging 內插 PoC 與 variogram 診斷（非 point-in-time，未取代 baseline） |
 | 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗） |
@@ -198,6 +198,7 @@ Session 結束時：
 
 - **MVP 地理範圍：** 預設雙北（資料密、捷運完整，空間 PoC 也用雙北），尚待使用者確認。
 - **地址揭露精細度（M01 阻塞）：** 批次資料的門牌是完整門牌還是區間，要依 release 逐期檢查；這會決定 precision level 的分布。2026-12-03 粗估：16 release 的 review 列中 4,162／86,655（4.8%）含數字區間或連字號（連字號可能是地號，未分開統計）；處理方式待定：排除、區間中點或另表。
+- **門牌 precision level（M01）：** 4,943 個門牌（約 6%）與 5–51 個不同門牌共用同一座標，疑為道路中心點；使用者認為可暫作 proxy，標記規則待定。MOA 回應的 `Method`（TGOS／ESRI）自 2026-12-10 起存入 `locations.provider`，可作為判定依據。
 - **MOA／TGOS 批次授權與額度：** 正式啟用條件見 `research/overnight-address-geocoding.md`。
 - **都市計畫分區與國土利用圖資：** vector bulk download、歷史版本與再散布授權尚未逐一查證。
 - **OSM tile provider：** 公開服務時要改用符合使用政策的 provider 或自架 tiles。
@@ -226,8 +227,9 @@ Session 結束時：
 | 2026-12-10 | [全臺成屋時序回測](../research/national_resale_backtest.md) 使用 2022 訓練、2023 測試（16,793 筆、19 縣市），以成交日加 90 天近似歷史可用日。局部修正主門檻 5 地點（覆蓋率 62.4%），10／20 地點做敏感度比較。五方法共同測試列（10,473 筆）的 Extra Trees MAE 最低（54,654 元／坪）。4–12 月固定測試（10,962 筆）的 2 km 區塊診斷中，Extra Trees MAE 從 51,710 升至 61,866 元／坪。報告附洩漏檢查、測速、殘差分布與 P0b 行政區圖層。 |
 | 2026-12-10 | 落釘面板開放自由輸入與多輪追問（提前做 M05 的一部分）。問題文字與查詢條件經 Pi 送 OpenAI，座標與行政區不外送，取代 2026-12-01「只外送固定題目」對此面板的限制。模型只輸出要改的條件，SQL 由程式產生。 |
 | 2026-12-10 | 合理價改用可解釋的 Ridge＋行政區（M1）。雙北 2026-06-11 起的時序留出 n=3,005，MAE 11.0 萬元/坪；同批行政區×屋型中位數 13.2，Extra Trees 10.3；80% 區間涵蓋 78.7%。未做空間留出，只以「實驗性」顯示。 |
+| 2026-12-10 | MOA 門牌以棟為單位查詢：去樓層、保留 `號之N`（`號之N` 後直接接阿拉伯數字樓層時有歧義，整串保留）。既有 629,017 個樓層列併入棟列，同棟取最早查到且在區內的點，備份在 `data/geocoding/moa-locations/backups/`。寫入時檢查點位須落在門牌的行政區，否則改 review。既有 917 個區外或無村里的點降為 review。租賃主表（15 季、544,336 列）建 Parquet 並入列。待查由 756,075 降至 408,191（含租賃），以 3 秒一筆計約 14 天。 |
 
-Backlog（已想到、但不在目前焦點）：租賃 ingestion、預售屋納入共用資料管線、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
+Backlog（已想到、但不在目前焦點）：租賃明細表、dbt 與租金分析、預售屋納入共用資料管線、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
 
 ## 相關文件
 

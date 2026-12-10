@@ -10,7 +10,7 @@ import polars as pl
 from sklearn.ensemble import ExtraTreesRegressor
 
 from research.national_resale_backtest import load_snapshot, predict_rows
-from scripts.pin_valuation_model import BLOCK_M, HOLDOUT_MOD, features
+from research.national_resale_model import BLOCK_M, HOLDOUT_MOD, features
 
 
 def main(snapshot: Path) -> None:

@@ -12,7 +12,7 @@ import polars as pl
 from scipy.spatial import cKDTree
 
 from research import national_resale_backtest as bt
-from scripts.pin_valuation_model import _ridge_log, features
+from research.national_resale_model import _ridge_log, features
 
 
 def main(snapshot: Path) -> None:

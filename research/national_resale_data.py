@@ -21,11 +21,9 @@ from pathlib import Path
 
 import polars as pl
 
-from scripts.geocode_moa_locations import STATE, release_paths
+from scripts.geocode_moa_locations import STATE, read_snapshot, release_paths
 from scripts.moa_villages import BuildError
-from scripts.pin_valuation_data import (
-    CANCEL, CANCEL_NONE, _economics, _in_scope, _matched_links, _metres, _text, roc_date,
-)
+from research.national_resale_fields import CANCEL, CANCEL_NONE, _economics, _in_scope, _metres, _text, roc_date
 from scripts.prepare_lvr_parquet import sha256_file
 
 SCHEMA_VERSION = 1
@@ -72,7 +70,7 @@ def _point(link) -> tuple[float, float, str] | None:
     """(x, y, location_key) in EPSG:3826 for a valid matched link; None for anything unverifiable."""
     if link is None:
         return None
-    longitude, latitude, _checked, key = link
+    longitude, latitude, key = link
     try:
         lon, lat = float(longitude), float(latitude)
     except (TypeError, ValueError):
@@ -122,7 +120,7 @@ def _candidate(row: dict, county: str, release: str, has_status: bool, links: di
     elif any(marker in _text(row, REMARK) for marker in REMARK_MARKERS):
         cand["blocker"] = cand["reason"] = "remark_excluded"
     else:
-        _economics(row, cand, is_resale=True)
+        _economics(row, cand)
         if cand["reason"] is None and cand["rooms"] is None:
             cand["reason"] = "invalid_rooms"
     cand["point"] = _point(links.get((release, cand["row_id"])))
@@ -184,11 +182,27 @@ def _select(candidates: list[dict]) -> None:
             c["reason"] = "duplicate"
 
 
+def _matched_links(state: Path) -> dict:
+    """Read committed matched address coordinates and their source links once."""
+    with read_snapshot(state) as db:
+        rows = db.execute("""
+            SELECT s.source_release_id, s.source_row_id, g.longitude, g.latitude, g.location_key
+            FROM source_links AS s JOIN locations AS g ON g.location_key = s.location_key
+            WHERE g.status = 'matched' AND g.method = 'address'
+        """).fetchall()
+    links = {}
+    for release, row_id, longitude, latitude, key in rows:
+        if (release, row_id) in links:
+            raise BuildError("Duplicate geocode links")
+        links[(release, row_id)] = (longitude, latitude, key)
+    return links
+
+
 def _geocode_digest(winners: list[dict], links: dict) -> str:
     """Canonical digest of the matched links behind the output rows; no addresses are included."""
     rows = []
     for c in winners:
-        longitude, latitude, _checked, key = links[(c["release"], c["row_id"])]
+        longitude, latitude, key = links[(c["release"], c["row_id"])]
         rows.append([c["release"], c["row_id"], key, float(longitude), float(latitude)])
     payload = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
