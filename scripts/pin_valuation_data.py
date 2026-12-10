@@ -46,7 +46,7 @@ BBOX = (121.2, 24.4, 122.2, 25.4)  # west, south, east, north (WGS84) around 臺
 _TO_3826 = Transformer.from_crs(4326, 3826, always_xy=True)
 RESALE_REQUIRED = ("source_release_id", "source_row_id", "source_area_description", "交易標的", "主要用途",
                    "建物型態", "交易年月日", "編號", "總價元", "建物移轉總面積平方公尺", "車位總價元",
-                   "車位移轉總面積平方公尺", "建築完成年月", "建物現況格局-房")
+                   "車位移轉總面積平方公尺", "建築完成年月", "建物現況格局-房", "鄉鎮市區")
 PRESALE_REQUIRED = (
     "交易標的", "主要用途", "建物型態", "交易年月日", "編號", "總價元",
     "建物移轉總面積平方公尺", "建物現況格局-房", "車位總價元", "車位移轉總面積平方公尺",
@@ -286,20 +286,20 @@ def _presale_point(entry, as_of: date) -> tuple | None:
     return None if known > as_of else (x, y, known, project)
 
 
-def _in_scope(frame: pl.DataFrame, counter: Counter) -> pl.DataFrame:
+def _in_scope(frame: pl.DataFrame, counter: Counter, types: dict[str, str] = BUILDING_TYPES) -> pl.DataFrame:
     counter["source_rows"] += frame.height
     kept = frame.filter(
         pl.col("交易標的").str.strip_chars().is_in(list(OBJECTS))
         & (pl.col("主要用途").str.strip_chars() == RESIDENTIAL)
-        & pl.col("建物型態").str.strip_chars().is_in(list(BUILDING_TYPES))
+        & pl.col("建物型態").str.strip_chars().is_in(list(types))
     )
     counter["out_of_scope"] += frame.height - kept.height
     return kept
 
 
-def _economics(row: dict, cand: dict, is_resale: bool) -> None:
+def _economics(row: dict, cand: dict, is_resale: bool, types: dict[str, str] = BUILDING_TYPES) -> None:
     obj = _text(row, "交易標的")
-    building = BUILDING_TYPES.get(_text(row, "建物型態"))
+    building = types.get(_text(row, "建物型態"))
     if obj not in OBJECTS or building is None:
         cand["reason"] = "out_of_scope"
         return
@@ -324,19 +324,20 @@ def _economics(row: dict, cand: dict, is_resale: bool) -> None:
         return
     rooms = _int(_text(row, "建物現況格局-房"))
     cand.update(building_type=building, object=obj, area_ping=area_ping, rooms=rooms,
-                age_years=age, price_wan_ping=price,
+                age_years=age, price_wan_ping=price, total_wan=total / 10000,
                 signature=(cand["trade_date"], building, obj, total, area_sqm, park_ntd, park_sqm, rooms, age))
 
 
 def _candidate(row: dict, *, market: str, county: str, release: str, released: date | None, as_of: date,
-               has_status: bool) -> dict:
+               has_status: bool, types: dict[str, str] = BUILDING_TYPES) -> dict:
     """One in-scope source row. `reason` stays None only for a row that may enter valuation."""
     record_id = _text(row, "編號")
     trade = roc_date(_text(row, "交易年月日"))
-    cand = {"market": market, "county": county, "release": release, "row_id": str(row["source_row_id"]),
+    cand = {"market": market, "county": county, "town": _text(row, "鄉鎮市區").replace("台", "臺"),
+            "release": release, "row_id": str(row["source_row_id"]),
             "record_id": record_id, "trade_date": trade, "released": released, "reason": None,
             "cancelled": False, "point": None, "signature": None, "building_type": None, "object": None,
-            "area_ping": None, "rooms": None, "age_years": None, "price_wan_ping": None}
+            "area_ping": None, "rooms": None, "age_years": None, "price_wan_ping": None, "total_wan": None}
     if market == "presale" and not has_status:
         cand["reason"] = "no_status_column"  # older schema: cancellation status cannot be verified
     elif not record_id:
@@ -351,11 +352,12 @@ def _candidate(row: dict, *, market: str, county: str, release: str, released: d
         cand["cancelled"] = True
         cand["reason"] = "cancelled"
     else:
-        _economics(row, cand, is_resale=market == "resale")
+        _economics(row, cand, is_resale=market == "resale", types=types)
     return cand
 
 
-def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, stats: dict) -> list[dict]:
+def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, stats: dict,
+                       types: dict[str, str] = BUILDING_TYPES) -> list[dict]:
     release = path.parent.name
     try:
         fields = pl.read_parquet_schema(path)
@@ -366,7 +368,7 @@ def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, sta
         raise BuildError(f"source schema fault in {release}: required columns must be text")
     has_status = CANCEL in fields
     frame = pl.read_parquet(path, columns=list(RESALE_REQUIRED) + ([CANCEL] if has_status else []))
-    kept = _in_scope(frame, stats["resale"])
+    kept = _in_scope(frame, stats["resale"], types)
     out = []
     for row in kept.iter_rows(named=True):
         county = _county(_text(row, "source_area_description"))
@@ -374,7 +376,7 @@ def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, sta
             stats["resale"]["out_of_county"] += 1
             continue
         cand = _candidate(row, market="resale", county=county, release=release,
-                          released=released.get(release), as_of=as_of, has_status=has_status)
+                          released=released.get(release), as_of=as_of, has_status=has_status, types=types)
         cand["point"] = _resale_point(links.get((release, cand["row_id"])), as_of)
         out.append(cand)
     return out
