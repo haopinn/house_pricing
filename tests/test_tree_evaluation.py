@@ -1,8 +1,12 @@
-"""Acceptance tests for the evaluation protocol in scripts.tree_model: what each model may see, and when it may replace Ridge."""
+"""Acceptance tests for the single model's data and protocol: what it may see, when it may go live, what is published."""
+import csv
 import hashlib
+import io
 import json
 import math
+from dataclasses import replace
 from datetime import date, timedelta
+from zipfile import ZipFile
 
 import numpy as np
 import polars as pl
@@ -10,19 +14,16 @@ import pytest
 
 from scripts import tree_model
 from scripts.hedonic_model import load_hedonic, save
-from scripts.tree_model import (ARMS, CHOSEN, CONFIRM, SELECT, VERIFY, block_folds, choose, compare, evaluate,
-                                evaluation_frame, fit, gate, half_widths, main, paired_interval, publish, release_days,
-                                split, verdict, verify)
-from test_analysis_query import TODAY, book, deal, points
+from scripts.tree_model import (WINDOWS, block_folds, calibration_split, evaluation_frame, fence, fit, half_widths, main,
+                                paired_interval, predict_log, presale_register, publish, release_days, split, verdict, verify)
+from test_analysis_query import KIN, TODAY, book, deal, points
 
-ORIGIN, END = CONFIRM
+ORIGIN, END = date(2026, 1, 1), date(2026, 6, 10)
 
 
-def test_the_protocol_is_the_approved_one():
-    assert SELECT == ((date(2025, 1, 1), date(2025, 7, 1)), (date(2025, 7, 1), date(2025, 12, 29)))
-    assert CONFIRM == (date(2026, 1, 1), date(2026, 6, 10))          # later trades had been looked at before
-    assert ARMS == {"tree": (False, False), "tree_presale": (False, True), "tree_coords": (True, False),
-                    "tree_presale_coords": (True, True)}             # arm -> (coords, presale)
+def test_the_windows_are_the_approved_ones():
+    assert WINDOWS == ((date(2025, 1, 1), date(2025, 7, 1)), (date(2025, 7, 1), date(2025, 12, 29)),
+                       (date(2026, 1, 1), date(2026, 6, 10)), (date(2026, 6, 11), date(2026, 12, 10)))
 
 
 def archive(folder, payload):
@@ -44,11 +45,10 @@ def test_a_season_is_public_on_its_last_day_and_the_newest_package_when_download
 
 def test_a_deal_is_known_after_ninety_days_and_not_before_it_was_first_published():
     deals = [deal(1, "信義區", "highrise", date(2025, 2, 1), 1000, 50),
-             deal(2, "信義區", "highrise", date(2022, 3, 1), 1000, 60, None, True),
+             deal(2, "信義區", "highrise", date(2022, 3, 1), 1000, 60, None, "presale"),
              deal(3, "信義區", "highrise", date(2025, 2, 1), 1000, 70)]
     data = book(deals, ((1, "r2", "9"), (2, "r2", "8")))
-    data = type(data)(deals=data.deals, members=data.members.filter(~((pl.col("deal_id") == 2) & (pl.col("release") == "r1"))),
-                      releases=2, captured_on=None)
+    data = replace(data, members=data.members.filter(~((pl.col("deal_id") == 2) & (pl.col("release") == "r1"))))
     frame = evaluation_frame(data, points([("r2", "9", 1.0, 2.0)]), {"r1": date(2025, 3, 31), "r2": date(2025, 6, 30)})
     rows = {row["deal_id"]: row for row in frame.iter_rows(named=True)}
     assert len(rows) == frame.height == 3
@@ -57,52 +57,177 @@ def test_a_deal_is_known_after_ninety_days_and_not_before_it_was_first_published
     assert (rows[1]["x"], rows[1]["y"]) == (1.0, 2.0) and rows[3]["x"] is None
 
 
+def presale_zip(folder, rows, county="臺中市"):
+    """One official package with presale contracts; every row overrides one ordinary contract at 50 萬元/坪."""
+    contract = {"鄉鎮市區": "西屯區", "交易標的": "房地(土地+建物)+車位", "交易年月日": "1150701", "主要用途": "住家用",
+                "建物型態": "住宅大樓(11層含以上有電梯)", "建物移轉總面積平方公尺": str(50 * 400 / 121),
+                "建物現況格局-房": "3", "建築完成年月": "", "總價元": "22000000", "車位總價元": "2000000",
+                "車位移轉總面積平方公尺": str(10 * 400 / 121), "編號": "A", "備註": "", "建案名稱": "甲", "解約情形": ""}
+
+    def table(lines):
+        out = io.StringIO()
+        csv.writer(out).writerows(lines)
+        return out.getvalue()
+
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "raw.zip"
+    with ZipFile(path, "w") as bundle:
+        bundle.writestr("manifest.csv", table([["name", "schema", "description"],
+                                               ["b_lvr_land_b.csv", "schema-main-sale.csv", f"{county}預售屋買賣"]]))
+        bundle.writestr("schema-main-sale.csv", table([["name", "title"], *[[c, c] for c in contract]]))
+        bundle.writestr("b_lvr_land_b.csv", table([list(contract), list(contract),
+                                                   *[list({**contract, **row}.values()) for row in rows]]))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    path = path.rename(folder / f"sha256-{digest}.zip")
+    path.with_suffix(".json").write_text(json.dumps({"downloaded_at_utc": "2026-11-24T20:00:00+00:00", "sha256": digest}))
+    return path
+
+
+def test_presale_contracts_come_from_the_official_register(tmp_path):
+    first = presale_zip(tmp_path / "season=115S2", [
+        {}, {"編號": "KIN", "備註": KIN}, {"編號": "TYPO", "總價元": "2900000000"}, {"編號": "GONE", "解約情形": "全部解約"},
+        {"編號": "SHOP", "主要用途": "商業用"}, {"編號": "LATER"}])
+    second = presale_zip(tmp_path / "season=115S3", [{"編號": "LATER", "備註": "急買急賣"}, {"編號": "B", "交易年月日": "1150601"}])
+    frame = presale_register([first, second], release_days([first, second]), TODAY)
+    assert sorted(frame.select("trade_date", "available_on").rows()) == [
+        (date(2026, 6, 1), date(2026, 9, 30)),                       # published with the quarter that ends in September
+        (date(2026, 7, 1), date(2026, 9, 29))]                       # ninety days after the contract
+    row = frame.filter(pl.col("trade_date") == date(2026, 7, 1)).row(0, named=True)
+    assert (row["county"], row["town"], row["building_type"], row["kind"], row["rooms"]) == ("臺中市", "西屯區", "highrise", "presale", 3)
+    assert row["price_wan_ping"] == pytest.approx(50) and row["area_ping"] == pytest.approx(40)
+    assert row["age_years"] is row["x"] is row["y"] is None
+
+
+def group(prices, kind="resale", town="信義區"):
+    return pl.DataFrame({"kind": [kind] * len(prices), "county": ["臺北市"] * len(prices), "town": [town] * len(prices),
+                         "building_type": ["highrise"] * len(prices), "price_wan_ping": [float(p) for p in prices]})
+
+
+def test_the_fence_drops_prices_three_times_off_the_training_median():
+    training = group([28, 29, 30, 31, 32])                            # median 30
+    assert fence(group([29, 10.01, 89.9, 9.9, 90.1, 95]), training)["price_wan_ping"].to_list() == [29, 10.01, 89.9]
+    # The median comes from the training rows alone, never from the rows being judged.
+    assert fence(group([95] * 50), training).height == 0
+    # Too few training deals, another town or another kind: nothing to judge by, so the row stays.
+    for rows, reference in ((group([95]), group([30] * 4)), (group([95], town="大安區"), training),
+                            (group([0.1], kind="rent"), training)):
+        assert fence(rows, reference).height == 1
+
+
+def test_the_median_baseline_lines_up_with_its_rows():
+    reference = pl.concat([group([30] * 5), group([60] * 5, town="大安區"), group([0.1] * 5, kind="rent")])
+    rows = pl.concat([group([1]), group([1], town="大安區"), group([1], kind="rent"), group([1], town="內湖區"), group([1])] * 400)
+    found = tree_model._typical(rows, reference)                     # 內湖區 falls back to the county: 45
+    assert found.tolist() == [30, 60, 0.1, 45, 30] * 400
+
+
 def rows_for_split():
-    cut = ORIGIN - timedelta(days=91)
-    cases = [  # available_on, trade_date, age, presale
-        (cut, date(2025, 1, 1), 5.0, False), (cut, date(2025, 1, 1), None, False), (cut, date(2022, 1, 1), None, True),
-        (cut + timedelta(days=1), date(2025, 2, 1), 5.0, False), (ORIGIN, date(2025, 2, 1), 5.0, False),
-        (ORIGIN, date(2025, 2, 1), None, False), (ORIGIN, date(2022, 2, 1), None, True),
-        (ORIGIN + timedelta(days=1), date(2025, 3, 1), 5.0, False),
-        (date(2026, 9, 30), ORIGIN, 5.0, False), (date(2026, 9, 30), END, 5.0, False),
-        (date(2026, 9, 30), END + timedelta(days=1), 5.0, False), (date(2026, 9, 30), ORIGIN, None, False),
-        (date(2026, 9, 30), ORIGIN, None, True)]
-    return pl.DataFrame([{"deal_id": i, "available_on": a, "trade_date": t, "age_years": age, "presale": p}
-                         for i, (a, t, age, p) in enumerate(cases)])
+    cut, later = ORIGIN - timedelta(days=91), date(2026, 9, 30)
+    cases = [  # kind, available_on, trade_date, age, x
+        ("resale", cut, date(2025, 1, 1), 5.0, 1.0), ("resale", cut, date(2025, 1, 1), None, None),
+        ("presale", cut, date(2025, 1, 1), None, None), ("rent", cut, date(2025, 1, 1), None, None),           # 0-3 fit
+        ("resale", cut + timedelta(days=1), date(2025, 2, 1), 5.0, 1.0), ("presale", ORIGIN, date(2025, 2, 1), None, None),
+        ("rent", ORIGIN, date(2025, 2, 1), 5.0, 1.0),
+        ("resale", ORIGIN, date(2025, 2, 1), None, 1.0), ("resale", ORIGIN, date(2025, 2, 1), 5.0, None),
+        ("rent", ORIGIN, date(2025, 2, 1), 5.0, None), ("rent", ORIGIN, date(2025, 2, 1), None, 1.0),
+        ("resale", ORIGIN + timedelta(days=1), date(2025, 3, 1), 5.0, 1.0),                                   # 4-11 nowhere
+        ("resale", later, ORIGIN, 5.0, 1.0), ("presale", later, END, None, None), ("rent", later, END, 5.0, 1.0),  # 12-14 test
+        ("resale", later, END + timedelta(days=1), 5.0, 1.0), ("resale", later, ORIGIN, 5.0, None),
+        ("rent", later, ORIGIN, None, 1.0)]
+    return pl.DataFrame([{"deal_id": i, "kind": k, "available_on": a, "trade_date": t, "age_years": age, "x": x, "y": x}
+                         for i, (k, a, t, age, x) in enumerate(cases)])
 
 
-def test_split_uses_only_what_was_public():
+def test_split_uses_only_what_was_public_and_tests_what_is_served():
+    """Anything public may train. The test is what a user can ask: homes and leases with a place and an age, and
+    presale contracts, which have neither."""
     parts = split(rows_for_split(), ORIGIN, END)
-    # Presale and unknown ages may train a model, but calibration and test are existing homes with an age.
-    assert [part["deal_id"].to_list() for part in parts] == [[0, 1, 2], [3, 4], [8, 9]]
+    assert [part["deal_id"].to_list() for part in parts] == [[0, 1, 2, 3], [12, 13, 14]]
 
 
-def synthetic(n=5000, seed=11):
-    """The price depends on the place (x) inside one town, which a town-level Ridge cannot see."""
+def test_interval_widths_come_from_deals_signed_after_the_calibrator_stopped_learning():
+    """For a valuation on 2025-01-01 the calibrator knows what was public 271 days earlier, on 2024-04-05. It is scored
+    on later deals only: one signed before that day may be in a building the calibrator already knows."""
+    origin, cut = date(2025, 1, 1), date(2024, 4, 5)
+    signed, public = date(2024, 8, 1), date(2024, 10, 30)
+    cases = [  # kind, trade_date, available_on, age, x
+        ("presale", date(2024, 1, 1), cut, None, None), ("resale", date(2024, 1, 1), cut, None, None),
+        ("rent", date(2024, 1, 1), cut, None, None),                                                          # 0-2 fit
+        ("presale", date(2024, 3, 1), date(2024, 5, 30), None, None), ("presale", cut, date(2024, 7, 4), None, None),
+        ("resale", date(2024, 3, 1), date(2024, 5, 30), 5.0, 1.0),                                            # 3-5 nowhere
+        ("presale", cut + timedelta(days=1), date(2024, 7, 5), None, None), ("presale", signed, public, None, None),
+        ("resale", signed, public, 5.0, 1.0), ("rent", signed, origin, 5.0, 1.0),                             # 6-9 calibrate
+        ("resale", signed, public, 5.0, None), ("rent", signed, public, None, 1.0),                           # 10-11 not served
+        ("presale", date(2024, 11, 1), date(2025, 1, 30), None, None),
+        ("resale", signed, origin + timedelta(days=1), 5.0, 1.0)]                                             # 12-13 not public yet
+    frame = pl.DataFrame([{"deal_id": i, "kind": k, "trade_date": t, "available_on": a, "age_years": age, "x": x, "y": x}
+                          for i, (k, t, a, age, x) in enumerate(cases)])
+    assert [part["deal_id"].to_list() for part in calibration_split(frame, origin)] == [[0, 1, 2], [6, 7, 8, 9]]
+
+
+def projects(n=400, seed=5):
+    """Presale contracts come in projects: each sells 40 over five months, at its own price and its own floor area."""
     rng = np.random.default_rng(seed)
+    place = {"county": "臺中市", "town": "西屯區", "building_type": "highrise", "rooms": 3}
     rows = []
-    for i in range(n):
-        county, town = (("臺北市", "信義區"), ("新北市", "板橋區"), ("臺中市", "西屯區"))[i % 3]
-        presale = bool(rng.random() < 0.2)
-        trade = date(2022, 7, 1) + timedelta(days=int(rng.integers(0, 1440)))
-        age = None if presale else float(rng.uniform(0, 40))
-        x, located = 200_000 + 100_000 * (i % 3) + float(rng.uniform(0, 12_000)), rng.random() < 0.7
-        log_price = 4 + 0.3 * (i % 3) + (x % 100_000) / 12_000 - 0.01 * (age or 0) + float(rng.normal(0, 0.1))
-        rows.append({"deal_id": i, "county": county, "town": town, "building_type": "highrise", "trade_date": trade,
-                     "area_ping": float(rng.uniform(15, 60)), "rooms": int(rng.integers(1, 5)), "age_years": age,
-                     "price_wan_ping": math.exp(log_price), "presale": presale, "x": x if located else None,
-                     "y": 2_700_000 + float(rng.uniform(0, 12_000)) if located else None,
-                     "available_on": trade + timedelta(days=700 if presale else 90)})
+    for _ in range(n):
+        start, area = date(2022, 7, 1) + timedelta(days=int(rng.integers(0, 1100))), float(rng.uniform(15, 60))
+        level = 4 + float(rng.normal(0, 0.2))
+        for _ in range(40):
+            trade = start + timedelta(days=int(rng.integers(0, 150)))
+            price = math.exp(level + float(rng.normal(0, 0.03)))
+            rows.append({**place, "kind": "presale", "trade_date": trade, "area_ping": area, "age_years": None, "x": None, "y": None,
+                         "price_wan_ping": price, "available_on": trade + timedelta(days=90)})
+    for i in range(1100):
+        trade = date(2022, 7, 1) + timedelta(days=i)
+        rows.append({**place, "kind": "resale", "trade_date": trade, "area_ping": 30.0, "age_years": float(i % 40),
+                     "x": 200_000.0 + i, "y": 2_700_000.0, "price_wan_ping": 40.0, "available_on": trade + timedelta(days=90)})
     return pl.DataFrame(rows, schema_overrides={"x": pl.Float64, "y": pl.Float64, "age_years": pl.Float64})
 
 
-def test_prices_that_were_not_public_cannot_change_a_model():
-    frame = synthetic()
+def test_the_interval_covers_projects_nobody_has_seen_before(monkeypatch):
+    monkeypatch.setattr(tree_model, "TREES", 100)
+    origin, frame = date(2025, 1, 1), projects()
+    known, test = split(frame, origin, date(2025, 7, 1))
+    test = test.filter(pl.col("kind") == "presale")
+    missed = np.abs(np.log(test["price_wan_ping"].to_numpy()) - predict_log(fit(known), test))
+    width = tree_model._halves(frame, origin)["presale"]["counties"]["臺中市"]
+    assert test.height > 2000 and 0.75 <= (missed <= width).mean() <= 0.9     # the 91-day rule covered 61%
+
+
+def synthetic(n=7000, seed=11):
+    """All three kinds in three cities. Homes and leases depend on the place, presale contracts on the area."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i in range(n):
+        kind = ("resale", "resale", "resale", "presale", "rent")[i % 5]
+        c = (i // 5) % 3
+        county, town = (("臺北市", "信義區"), ("新北市", "板橋區"), ("臺中市", "西屯區"))[c]
+        trade = date(2022, 7, 1) + timedelta(days=int(rng.integers(0, 1600)))
+        age = None if kind == "presale" else float(rng.uniform(0, 40))
+        area, east, located = float(rng.uniform(15, 60)), float(rng.uniform(0, 12_000)), kind != "presale" and rng.random() < 0.8
+        log_price = {"resale": 4 + 0.3 * c + east / 12_000 - 0.01 * (age or 0), "presale": 4 + 0.3 * c + 0.4 * math.log(area / 30),
+                     "rent": -2.4 + 0.3 * c + east / 24_000 - 0.003 * (age or 0)}[kind] + float(rng.normal(0, 0.1))
+        rows.append({"deal_id": i, "county": county, "town": town, "building_type": "highrise", "kind": kind,
+                     "trade_date": trade, "area_ping": area, "rooms": int(rng.integers(1, 5)), "age_years": age,
+                     "price_wan_ping": math.exp(log_price), "x": 200_000 + 100_000 * c + east if located else None,
+                     "y": 2_700_000 + float(rng.uniform(0, 12_000)) if located else None,
+                     "available_on": trade + timedelta(days=90)})
+    return pl.DataFrame(rows, schema_overrides={"x": pl.Float64, "y": pl.Float64, "age_years": pl.Float64})
+
+
+def test_prices_that_were_not_public_cannot_change_a_model(monkeypatch):
+    monkeypatch.setattr(tree_model, "TREES", 30)
+    frame = synthetic(3000)
     cut = ORIGIN - timedelta(days=91)
-    tampered = frame.with_columns(pl.when(pl.col("available_on") > cut).then(pl.col("price_wan_ping") * 10)
+    tampered = frame.with_columns(pl.when(pl.col("available_on") > cut).then(pl.col("price_wan_ping") * 2)
                                   .otherwise("price_wan_ping"))
-    before, after = (fit(split(f, ORIGIN, END)[0], coords=True, presale=True) for f in (frame, tampered))
+    before, after = (fit(split(f, ORIGIN, END)[0], trees=30) for f in (frame, tampered))
     assert before == after
+    later = frame.with_columns(pl.when(pl.col("available_on") > ORIGIN).then(pl.col("price_wan_ping") * 2)
+                               .otherwise("price_wan_ping"))
+    widths = tree_model._halves(frame, ORIGIN)
+    assert widths == tree_model._halves(later, ORIGIN) and all(widths[k]["default"] > 0 for k in widths)
 
 
 def test_held_out_blocks_never_share_a_two_kilometre_square_with_training():
@@ -137,106 +262,104 @@ def test_the_paired_interval_resamples_whole_towns():
     assert few == paired_interval(diff, ["a"] * 200 + ["b"] * 200)
 
 
-def test_the_arm_with_the_lowest_average_error_is_chosen():
-    assert choose({"tree": [5.0, 6.0], "tree_presale": [5.2, 5.6], "tree_coords": [4.0, 9.0]}) == "tree_presale"
+GOOD = {"resale": {"n": 900, "single": 5.0, "baseline": 5.0, "coverage": 0.8,
+                   "spatial": {"n": 900, "single": 6.0, "baseline": 6.0}, "spatiotemporal": {"n": 900, "single": 7.0, "baseline": 7.0}},
+        "presale": {"n": 900, "single": 8.0, "baseline": 10.0, "coverage": 0.75},
+        "rent": {"n": 900, "single": 150.0, "baseline": 160.0, "coverage": 0.85}}
+GOOD = {kind: {**row, "unseen": {"n": 400, "single": 5.0, "baseline": 5.0, "coverage": 0.8}} for kind, row in GOOD.items()}
 
 
-PASSING = {"temporal": {"ridge": 8.0, "tree": 7.0, "interval": [-1.2, -0.8]}, "spatial": {"ridge": 8.0, "tree": 7.5},
-           "spatiotemporal": {"ridge": 8.5, "tree": 8.4}, "taipei": {"ridge": 11.0, "tree": 10.0}, "coverage": 0.8}
+def test_every_kind_has_its_own_verdict():
+    assert verdict(GOOD) == {"resale": [], "presale": [], "rent": []}          # homes: not worse is enough
+    bad = [("resale", {"single": 5.01}), ("resale", {"spatial": {"n": 9, "single": 6.1, "baseline": 6.0}}),
+           ("resale", {"spatiotemporal": {"n": 9, "single": 7.1, "baseline": 7.0}}),
+           ("presale", {"single": 10.0}), ("rent", {"single": 160.0})]         # the others must beat the median
+    bad += [(kind, {"coverage": c}) for kind in GOOD for c in (0.749, 0.851)] + [(kind, {"n": 99}) for kind in GOOD]
+    bad += [(kind, {"unseen": {"n": 400, "single": 5.0, "baseline": 5.0, "coverage": c}}) for kind in GOOD for c in (0.749, 0.851)]
+    for kind, change in bad:
+        found = verdict({**GOOD, kind: {**GOOD[kind], **change}})
+        assert len(found[kind]) == 1 and not any(found[k] for k in GOOD if k != kind), (kind, change)
 
 
-@pytest.mark.parametrize("change", [
-    {"temporal": {"ridge": 7.0, "tree": 7.0, "interval": [-1.2, -0.8]}}, {"spatial": {"ridge": 7.0, "tree": 7.5}},
-    {"spatiotemporal": {"ridge": 8.4, "tree": 8.4}}, {"temporal": {"ridge": 8.0, "tree": 7.0, "interval": [-1.2, 0.0]}},
-    {"taipei": {"ridge": 10.0, "tree": 10.0}}, {"coverage": 0.749}, {"coverage": 0.851}])
-def test_one_failed_condition_is_enough_to_keep_ridge(change):
-    assert gate(PASSING) == []
-    assert gate({**PASSING, "coverage": 0.75}) == gate({**PASSING, "coverage": 0.85}) == []
-    assert len(gate({**PASSING, **change})) == 1
-
-
-def test_evaluation_runs_end_to_end_and_explains_itself(monkeypatch):
-    monkeypatch.setattr(tree_model, "MIN_TEST", 20)
-    result = evaluate(synthetic())
-    json.dumps(result, allow_nan=False)
-    assert result["chosen"] in ("tree_coords", "tree_presale_coords")          # the place explains most of the price
-    assert set(result["selection"]) == set(ARMS) and all(len(v) == 2 for v in result["selection"].values())
-    confirm = result["confirm"]
-    for protocol in ("temporal", "spatial", "spatiotemporal", "taipei"):
-        assert confirm[protocol]["n"] > 0 and confirm[protocol]["tree"] < confirm[protocol]["ridge"], protocol
-    assert confirm["temporal"]["all"]["n"] > confirm["temporal"]["n"]          # every row, not only those with a point
-    assert {row["county"] for row in confirm["counties"]} == {"臺北市", "新北市", "臺中市"}
-    assert result["failures"] == gate(confirm) and result["passed"] == (not result["failures"])
-
-
-def test_too_few_test_deals_is_an_error_not_a_verdict():
-    with pytest.raises(ValueError):
-        evaluate(synthetic(300))
-
-
-def test_the_final_check_uses_the_chosen_arm_on_deals_after_the_confirm_window():
-    assert CHOSEN == "tree_coords" and VERIFY == (date(2026, 6, 11), date(2026, 12, 10))
-    assert VERIFY[0] > CONFIRM[1]
-
-
-def test_the_interval_is_calibrated_on_located_deals_only(monkeypatch):
-    monkeypatch.setattr(tree_model, "MIN_TEST", 20)
+@pytest.fixture(scope="module")
+def checked():
+    patch = pytest.MonkeyPatch()
+    patch.setattr(tree_model, "WINDOWS", ((date(2025, 7, 1), date(2025, 12, 31)), (date(2026, 1, 1), date(2026, 6, 30))))
+    patch.setattr(tree_model, "TREES", 60)
+    patch.setattr(tree_model, "ONLINE_TREES", 60)
+    patch.setattr(tree_model, "MIN_TEST", 20)
     frame = synthetic()
-    noise = pl.Series(np.exp(np.random.default_rng(5).normal(0, 1.0, frame.height)))
-    frame = frame.with_columns(pl.when(pl.col("x").is_null()).then(pl.col("price_wan_ping") * noise)
-                               .otherwise("price_wan_ping"))     # deals without a point are ten times noisier
-    assert 0.6 < compare(frame, "tree_coords", *CONFIRM)["coverage"] < 0.95        # all rows would give almost 1
+    kin = frame.filter((pl.col("kind") == "resale") & (pl.col("deal_id") % 7 == 0)).with_columns(
+        deal_id=pl.col("deal_id") + 100_000, price_wan_ping=pl.col("price_wan_ping") * 0.5)
+    uncleaned = pl.concat([frame.filter(pl.col("kind") == "resale"), kin])     # sales to relatives at half price
+    result = verify(frame, uncleaned)
+    patch.undo()
+    return result
 
 
-def test_the_verdict_needs_a_lower_error_and_an_honest_interval():
-    assert verdict(8.0, 7.0, 0.8) == verdict(8.0, 7.0, 0.75) == verdict(8.0, 7.0, 0.85) == []
-    for bad in ((7.0, 7.0, 0.8), (8.0, 7.0, 0.749), (8.0, 7.0, 0.851)):
-        assert len(verdict(*bad)) == 1, bad
-    assert len(verdict(7.0, 8.0, 0.9)) == 2
+def test_verify_measures_all_three_kinds_at_once(checked):
+    json.dumps(checked, allow_nan=False)
+    kinds = checked["kinds"]
+    assert set(kinds) == {"resale", "presale", "rent"} and all(k["n"] > 20 for k in kinds.values())
+    assert kinds["resale"]["single"] < kinds["resale"]["baseline"]             # the online model learnt from relatives
+    assert kinds["presale"]["single"] < kinds["presale"]["baseline"] and kinds["rent"]["single"] < kinds["rent"]["baseline"]
+    assert 100 < kinds["rent"]["baseline"] < 1000                              # 元/坪/月, not 萬元
+    assert kinds["resale"]["uncleaned"]["n"] > kinds["resale"]["n"] and kinds["resale"]["uncleaned"]["single"] > kinds["resale"]["single"]
+    for part in ("spatial", "spatiotemporal"):
+        assert kinds["resale"][part]["n"] > 0
+    assert len(kinds["resale"]["interval"]) == 2
+    for found in kinds.values():
+        assert {c["county"] for c in found["counties"]} == {"臺北市", "新北市", "臺中市"}
+        assert sum(c["n"] for c in found["counties"]) == found["n"] and 0.6 < found["coverage"] < 0.95
+        # The calibration rule was chosen on 2025, so the windows from 2026 on are also judged by themselves.
+        assert 0 < found["unseen"]["n"] < found["n"] and 0.6 < found["unseen"]["coverage"] < 0.95
 
 
-def test_verify_compares_only_the_chosen_arm_with_ridge(monkeypatch):
-    monkeypatch.setattr(tree_model, "MIN_TEST", 20)
-    monkeypatch.setattr(tree_model, "VERIFY", CONFIRM)               # the synthetic deals end in June 2026
-    result = verify(synthetic())
-    json.dumps(result, allow_nan=False)
-    assert result["temporal"]["n"] > 20 and result["taipei"]["n"] > 0 and result["counties"]
-    assert result["failures"] == verdict(result["temporal"]["ridge"], result["temporal"]["tree"], result["coverage"])
-    assert result["passed"] == (not result["failures"])
-    with pytest.raises(ValueError):
-        verify(synthetic(300).filter(pl.col("deal_id") < 0))
+def test_a_kind_that_fails_stays_closed_and_homes_decide_everything(checked):
+    assert checked["passed"] == (not checked["failures"]["resale"])
+    assert checked["open"] == ([k for k in ("resale", "presale", "rent") if not checked["failures"][k]] if checked["passed"] else [])
 
 
-VERIFIED = {"temporal": {"n": 900, "ridge": 8.0, "tree": 6.5}, "coverage": 0.8, "failures": [], "passed": True,
-            "counties": [{"county": "臺北市", "n": 500, "ridge": 16.0, "tree": 11.0, "coverage": 0.8, "thin": False},
-                         {"county": "臺東縣", "n": 9, "ridge": 4.0, "tree": 3.0, "coverage": 0.7, "thin": True}]}
+def county(name, n, single):
+    return {"county": name, "n": n, "single": single, "baseline": 9.0, "coverage": 0.8, "thin": n < 100}
 
 
-def test_a_published_model_is_complete_verified_and_point_in_time(tmp_path):
-    as_of, frame = date(2026, 6, 10), synthetic()
+VERIFIED = {"passed": True, "open": ["resale", "rent"], "failures": {"resale": [], "presale": ["x"], "rent": []}, "kinds": {
+    "resale": {**GOOD["resale"], "counties": [county("臺北市", 500, 11.0), county("臺東縣", 9, 3.0)]},
+    "presale": {**GOOD["presale"], "counties": [county("臺中市", 500, 6.0)]},
+    "rent": {**GOOD["rent"], "counties": [county("臺北市", 120, 170.0)]}}}
+
+
+def test_a_published_model_is_one_file_for_all_kinds(tmp_path, monkeypatch):
+    monkeypatch.setattr(tree_model, "TREES", 40)
+    as_of, frame = date(2026, 6, 10), synthetic(4000)
     payload = publish(frame, VERIFIED, as_of)
-    assert (payload["kind"], payload["status"], payload["as_of"], payload["schema_version"]) == (
-        "tree_hgb", "experimental", "2026-06-10", 1)
-    assert payload["model"] == fit(frame.filter(pl.col("available_on") <= as_of), coords=True)
-    assert payload["metrics"] == {"mae": 6.5, "ridge_mae": 8.0, "n_test": 900, "coverage": 0.8,
-                                  "counties": {"臺北市": 11.0}}          # a thin county has no figure of its own
-    assert set(payload["half_width_log"]) == {"default", "counties"} and 0 < payload["half_width_log"]["default"] < 0.5
+    assert (payload["kind"], payload["status"], payload["as_of"], payload["schema_version"], payload["open"]) == (
+        "single_tree", "experimental", "2026-06-10", 1, ["resale", "rent"])
+    public = frame.filter(pl.col("available_on") <= as_of)
+    assert payload["model"] == fit(fence(public, public), trees=40) and len(payload["model"]["trees"]) == 40
+    assert payload["metrics"]["resale"] == {"mae": 5.0, "baseline_mae": 5.0, "n_test": 900, "coverage": 0.8,
+                                            "counties": {"臺北市": 11.0}}        # a thin county has no figure of its own
+    assert payload["metrics"]["rent"]["mae"] == 150.0 and set(payload["metrics"]) == {"resale", "presale", "rent"}
+    for kind in ("resale", "presale", "rent"):
+        assert set(payload["half_width_log"][kind]) == {"default", "counties"} and 0 < payload["half_width_log"][kind]["default"] < 0.6
     assert payload["effects"][0]["name"] == "屋齡多 1 年" and payload["effects"][0]["pct"] < 0
 
-    unseen = frame.with_columns(pl.when(pl.col("available_on") > as_of).then(pl.col("price_wan_ping") * 3)
+    unseen = frame.with_columns(pl.when(pl.col("available_on") > as_of).then(pl.col("price_wan_ping") * 2)
                                 .otherwise("price_wan_ping"))
     assert publish(unseen, VERIFIED, as_of) == payload
 
-    path = tmp_path / "tree.json"
+    path = tmp_path / "single.json"
     save(payload, path)
     assert load_hedonic(path) == payload
-    (tmp_path / "tampered.json").write_text(json.dumps({**payload, "half_width_log": {"default": 9.0, "counties": {}}}))
-    assert load_hedonic(tmp_path / "tampered.json") is None
+    (tmp_path / "tampered.json").write_text(json.dumps({**payload, "open": ["resale", "presale", "rent"]}))
+    (tmp_path / "old.json").write_text(json.dumps({**payload, "kind": "tree_hgb"}))
+    assert load_hedonic(tmp_path / "tampered.json") is None and load_hedonic(tmp_path / "old.json") is None
 
 
 def test_a_failed_check_cannot_be_published(tmp_path):
     with pytest.raises(ValueError):
-        publish(synthetic(), {**VERIFIED, "passed": False, "failures": ["x"]}, date(2026, 6, 10))
+        publish(synthetic(500), {**VERIFIED, "passed": False}, date(2026, 6, 10))
     failed, existing = tmp_path / "failed.json", tmp_path / "existing.json"
     failed.write_text(json.dumps({**VERIFIED, "passed": False}))
     existing.write_text("{}")

@@ -133,7 +133,7 @@ DEALS += [comparable(10, 900, area=33.0), comparable(11, 900, area=17.0), compar
 def test_estimate_uses_the_model_and_strict_comparables():
     result = analyze(book(DEALS, ()), points([]), query(**WANTED), PLACE, TODAY, MODEL)
     assert result["estimate"] == {"price": 50.0, "low": 40.0, "high": 62.5, "total": 1250.0, "total_low": 1000.0,
-                                  "total_high": 1562.5, "level": 0.8}
+                                  "total_high": 1562.5, "level": 0.8, "yield_pct": None}
     assert result["comparables"] == {"n": 5, "p25": 45.0, "median": 50.0, "p75": 55.0}
     assert "abcdef123456" in result["model_version"]
     chart = result["chart"]

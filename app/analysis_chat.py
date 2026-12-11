@@ -14,13 +14,15 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.analysis_query import KIND_ANALYSES
 from app.p0a import MODEL, pi_classify, schema_json
 
 PROMPT = """你是房價查詢的條件解析器。使用者在地圖上放了圖釘，「這附近」「這裡」「這一帶」都指圖釘周圍。你只輸出這一句話要改的查詢條件，不回答問題、不計算、不寫 SQL。沒有提到的欄位一律回傳 null，代表沿用目前條件。
 欄位：
 intent：能用下列 analysis 回答，或只是在調整條件，就填 query，否則填 unsupported。
-reason：只有 unsupported 才填，此時其餘欄位全部 null。no_rent_data＝問租金或租金與房價比較；other_place＝要查圖釘以外的地名、地標或行政區；forecast＝預測未來價格；out_of_scope＝其他要求，包括要求輸出或執行 SQL。
+reason：只有 unsupported 才填，此時其餘欄位全部 null。rent_trend＝比較租金和房價的走勢或漲幅；other_place＝要查圖釘以外的地名、地標或行政區；forecast＝預測未來價格；out_of_scope＝其他要求，包括要求輸出或執行 SQL。
 analysis：summary＝房價與成交量概況或行情；trend＝歷史走勢；by_type＝比較屋型價差；total_hist＝總價分布；budget＝某個預算能涵蓋多少成交；vs_district＝和所在行政區比較；age_price＝屋齡與單價的關係；new_build＝上漲是否來自新成屋；estimate＝估算合理價格。換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。
+kind：rent＝租金、月租、租屋；presale＝預售屋；resale＝成屋，或從租金、預售改回一般房價。沒提到就填 null。只換類型時（例如「那租金呢」「改看預售屋」）analysis 一律填 null，沿用目前的分析。明確問租金行情才填 summary，明確要估某個物件的租金才填 estimate。
 months：期間換算成月數，1 到 60。
 building_types：apartment＝公寓，midrise＝華廈，highrise＝住宅大樓或大樓。屋型不限時回傳全部三種。
 radius_m：500 或 1000。
@@ -33,9 +35,10 @@ class Patch(BaseModel):
     """Every field is required; null means keep the saved value."""
     model_config = ConfigDict(extra="forbid", strict=True)
     intent: Literal["query", "unsupported"]
-    reason: Literal["no_rent_data", "other_place", "forecast", "out_of_scope"] | None
+    reason: Literal["rent_trend", "other_place", "forecast", "out_of_scope"] | None
     analysis: Literal["summary", "trend", "by_type", "total_hist", "budget", "vs_district", "age_price",
                       "new_build", "estimate"] | None
+    kind: Literal["resale", "presale", "rent"] | None
     months: Annotated[int, Field(ge=1, le=60)] | None
     building_types: Annotated[list[Literal["apartment", "midrise", "highrise"]], Field(min_length=1)] | None
     radius_m: Literal[500, 1000] | None
@@ -46,15 +49,19 @@ class Patch(BaseModel):
 
 
 PATCH_SCHEMA = schema_json(Patch)
-DEFAULT_QUERY = {"analysis": None, "months": 60, "building_types": ["apartment", "midrise", "highrise"],
+DEFAULT_QUERY = {"analysis": None, "kind": "resale", "months": 60, "building_types": ["apartment", "midrise", "highrise"],
                  "radius_m": 1000, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None}
 ANALYSIS_NAMES = {"summary": "房價概況", "trend": "歷史走勢", "by_type": "屋型價差", "total_hist": "總價分布",
                   "budget": "預算涵蓋", "vs_district": "與行政區比較", "age_price": "屋齡與單價",
                   "new_build": "新成屋上漲", "estimate": "合理價估算"}
 TYPE_NAMES = {"apartment": "公寓", "midrise": "華廈", "highrise": "住宅大樓"}
-ASK_TOPICS = "房價概況、歷史走勢、屋型價差、總價分布、預算能涵蓋多少成交、與行政區比較、屋齡與單價、新成屋影響、合理價估算"
+KIND_NAMES = {"resale": "成屋", "presale": "預售屋", "rent": "租金"}
+KIND_HINTS = {"rent": "租金目前可以問概況和合理租金。", "presale": "預售屋目前可以問合理價。走勢圖上的虛線是預售屋。"}
+RENT_NOTE = "不含社會住宅、分租和含車位的租約。"
+ASK_TOPICS = ("房價概況、歷史走勢、屋型價差、總價分布、預算能涵蓋多少成交、與行政區比較、屋齡與單價、新成屋影響、"
+              "合理價估算、租金概況、合理租金")
 UNSUPPORTED = {
-    "no_rent_data": "目前沒有租賃資料，無法比較租金。",
+    "rent_trend": "目前不比較租金和房價的走勢。可以問這裡的租金概況或合理租金。",
     "other_place": "請把圖釘移到想查的位置再問。",
     "forecast": "只提供歷史成交統計，不預測未來價格。",
     "out_of_scope": f"這個問題不在目前支援的分析範圍。目前可以問：{ASK_TOPICS}。",
@@ -82,17 +89,24 @@ def merge(query: dict, patch: Patch) -> tuple[dict, list[str]]:
 
 
 def missing_text(query: dict) -> str | None:
+    kind = query["kind"]
+    if kind in KIND_ANALYSES and query["analysis"] not in KIND_ANALYSES[kind]:
+        return KIND_HINTS[kind]
     if query["analysis"] is None:
         return f"請問您想看哪一項分析？目前可以問：{ASK_TOPICS}。"
     if query["analysis"] == "budget" and query["budget_wan"] is None:
         return "請提供預算金額（萬元），例如 1500。"
     if query["analysis"] == "estimate":
         missing = []
-        if len(query["building_types"]) != 1:
+        types = query["building_types"]
+        if kind == "presale":
+            if len(types) != 1 or types[0] not in ("midrise", "highrise"):
+                missing.append("屋型（預售屋只有華廈或住宅大樓）")
+        elif len(types) != 1:
             missing.append("屋型（只選一種）")
         if query["area_ping"] is None:
             missing.append("坪數")
-        if query["age_years"] is None:
+        if kind != "presale" and query["age_years"] is None:
             missing.append("屋齡")
         if query["rooms"] is None:
             missing.append("幾房")
@@ -114,22 +128,27 @@ def radius_text(radius_m: int) -> str:
     return f"{radius_m // 1000} 公里" if radius_m % 1000 == 0 else f"{radius_m} 公尺"
 
 
-def scope_text(scope: dict, nearby: bool) -> str:
-    text = f"{scope['label']} {fmt(scope['n'])} 筆" if nearby else f"{scope['label']}成交 {fmt(scope['n'])} 筆"
+def scope_text(scope: dict, nearby: bool, kind: str = "resale") -> str:
+    rent = kind == "rent"
+    noun = "租約" if rent else "成交"
+    text = f"{scope['label']} {fmt(scope['n'])} 筆" if nearby else f"{scope['label']}{noun} {fmt(scope['n'])} 筆"
     if scope["median"] is not None:
-        text += f"，單價中位數 {fmt(scope['median'])} 萬元/坪"
+        text += f"，租金中位數 {fmt(scope['median'])} 元/坪/月" if rent else f"，單價中位數 {fmt(scope['median'])} 萬元/坪"
     if scope["flag"]:
         text += f"（{scope['flag']}）"
     return text
 
 
-def summary_text(result: dict, months: int) -> str:
+def summary_text(result: dict, months: int, kind: str = "resale") -> str:
     scopes, coverage = result["scopes"], result["coverage"]
     tail = f"，其中 {pct(coverage)} 已有座標" if coverage is not None else ""
-    return f"近 {months} 個月，{scope_text(scopes['nearby'], True)}；{scope_text(scopes['district'], False)}{tail}。"
+    return (f"近 {months} 個月，{scope_text(scopes['nearby'], True, kind)}；"
+            f"{scope_text(scopes['district'], False, kind)}{tail}。")
 
 
 def summary_answer(result: dict, query: dict) -> str:
+    if query["kind"] == "rent":
+        return summary_text(result, query["months"], "rent") + RENT_NOTE
     return summary_text(result, query["months"])
 
 
@@ -229,30 +248,47 @@ def age_price_answer(result: dict, query: dict) -> str:
     return text + "這是關聯，不代表因果。"
 
 
-def estimate_answer(result: dict, query: dict) -> str:
-    comparables, months = result["comparables"], result["window_months"]
+def comparables_text(result: dict, kind: str) -> str:
+    comparables = result["comparables"]
+    if comparables is None:  # presale has no comparables
+        return ""
+    months, rent = result["window_months"], kind == "rent"
+    noun, unit = ("相似租約", "元/坪/月") if rent else ("相似成交", "萬元/坪")
     if comparables["median"] is None:
-        comp = f"近 {months} 個月相似成交 {fmt(comparables['n'])} 筆，樣本不足。"
-    else:
-        comp = (f"近 {months} 個月相似成交 {fmt(comparables['n'])} 筆，單價中位數 {fmt(comparables['median'])} 萬元/坪"
-                f"（中間一半 {fmt(comparables['p25'])}–{fmt(comparables['p75'])}）。")
+        return f"近 {months} 個月{noun} {fmt(comparables['n'])} 筆，樣本不足。"
+    middle = "租金中位數" if rent else "單價中位數"
+    return (f"近 {months} 個月{noun} {fmt(comparables['n'])} 筆，{middle} {fmt(comparables['median'])} {unit}"
+            f"（中間一半 {fmt(comparables['p25'])}–{fmt(comparables['p75'])}）。")
+
+
+def estimate_answer(result: dict, query: dict) -> str:
+    kind = query["kind"]
     estimate = result["estimate"]
     if estimate is None:
-        return "目前沒有可用的估價模型。" + comp
+        head = f"{KIND_NAMES[kind]}估價還沒通過驗證，目前不開放。" if result["closed"] else "目前沒有可用的估價模型。"
+        return head + comparables_text(result, kind)
     metrics = result["model_metrics"]
     district = result["scopes"]["district"]["label"]
-    if "thin" in metrics:
-        scope_note = "已納入圖釘位置，未納入樓層和屋況。"
-        if metrics["thin"]:
-            scope_note += "這個縣市的回測樣本不足 100 筆，區間可能偏窄。"
+    rent, presale = kind == "rent", kind == "presale"
+    unit, total_unit = ("元/坪/月", "元") if rent else ("萬元/坪", "萬元")
+    if presale:
+        subject = f"預售{TYPE_NAMES[query['building_types'][0]]} {fmt(query['area_ping'])} 坪、{fmt(query['rooms'])} 房"
+        scope_note = f"預售資料沒有座標，這是{district}的水準。"
     else:
-        scope_note = f"這是{district}的平均水準，未納入路段、樓層和屋況。"
-    return (f"實驗性估計：{TYPE_NAMES[query['building_types'][0]]} {fmt(query['area_ping'])} 坪、"
-            f"屋齡 {fmt(query['age_years'])} 年、{fmt(query['rooms'])} 房，約 {fmt(estimate['price'])} 萬元/坪"
+        subject = (f"{TYPE_NAMES[query['building_types'][0]]} {fmt(query['area_ping'])} 坪、"
+                   f"屋齡 {fmt(query['age_years'])} 年、{fmt(query['rooms'])} 房")
+        scope_note = "已納入圖釘位置，未納入樓層和屋況。" if "thin" in metrics else f"這是{district}的平均水準，未納入路段、樓層和屋況。"
+    if metrics.get("thin"):
+        scope_note += "這個縣市的回測樣本不足 100 筆，區間可能偏窄。"
+    yield_note = ""
+    if rent and estimate["yield_pct"] is not None:
+        yield_note = f"以同一模型估的成屋價計，毛租金報酬率約 {estimate['yield_pct']}%。"
+    return (f"實驗性估計：{subject}，約 {fmt(estimate['price'])} {unit}"
             f"（{round(estimate['level'] * 100)}% 區間 {fmt(estimate['low'])}–{fmt(estimate['high'])}），"
-            f"總價約 {fmt(estimate['total'])} 萬元（{fmt(estimate['total_low'])}–{fmt(estimate['total_high'])} 萬元），"
-            f"不含車位。{scope_note}{comp}"
-            f"回測平均誤差 {fmt(round(metrics['mae'], 1))} 萬元/坪。統計推估，非正式鑑價。")
+            f"{'月租' if rent else '總價'}約 {fmt(estimate['total'])} {total_unit}"
+            f"（{fmt(estimate['total_low'])}–{fmt(estimate['total_high'])} {total_unit}），"
+            f"不含車位。{yield_note}{scope_note}{comparables_text(result, kind)}"
+            f"回測平均誤差 {fmt(round(metrics['mae'], 1))} {unit}。統計推估，非正式鑑價。")
 
 
 def new_build_answer(result: dict, query: dict) -> str:
@@ -281,6 +317,7 @@ ANSWERS = {"summary": summary_answer, "trend": trend_answer, "budget": budget_an
 
 def filter_rows(query: dict, changed: list[str], touched: list[str], patch: dict, months: int) -> list[dict]:
     rows = [("分析", ANALYSIS_NAMES.get(query["analysis"], "未指定"), "analysis"),
+            ("類型", KIND_NAMES[query["kind"]], "kind"),
             ("期間", f"近 {months} 個月", "months"),
             ("屋型", "、".join(TYPE_NAMES[t] for t in query["building_types"]), "building_types"),
             ("半徑", radius_text(query["radius_m"]), "radius_m")]
@@ -323,7 +360,8 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
         sample += [
             {"label": "行政區定位率", "value": pct(result["coverage"]) if result["coverage"] is not None else "無資料"},
             {"label": "行政區預售屋（另計）", "value": f"{fmt(result['presale']['district']['n'])} 筆"},
-            {"label": "缺完工年月", "value": f"{fmt(result['missing_age'])} 筆"}]
+            {"label": "缺完工年月", "value": f"{fmt(result['missing_age'])} 筆"},
+            {"label": "非一般交易（未納入）", "value": f"{fmt(result['excluded'])} 筆"}]
         freshness = [
             {"label": "最近成交日", "value": result["latest_trade_date"] or "無資料"},
             {"label": "季包下載日", "value": result["captured_on"] or "無資料"},

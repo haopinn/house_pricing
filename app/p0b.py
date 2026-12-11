@@ -28,7 +28,7 @@ from app.analysis_query import LiveAnalysis
 from app.live import Captured, LiveSource
 from app.p0a import ChatFailure, apply_private_headers, pi_classify, point_collection, require_same_origin_json, schema_json
 from app.pin_investigation import PinRequest, investigate, live_pin_query
-from scripts.geocode_moa_locations import STATE, release_paths
+from scripts.geocode_moa_locations import RENT_RELEASES, STATE, release_paths
 from scripts.hedonic_model import load_hedonic
 from scripts.p0b_data import (BOUNDARY, BOUNDARY_VERSION, Boundary, BuildError, TransactionCohort, load_boundary,
                               read_located, taipei_today)
@@ -403,7 +403,8 @@ def main(argv: list[str] | None = None) -> int:
         model = load_hedonic(args.hedonic)
         if args.hedonic is not None and model is None:
             print("WARNING: 估價模型無法使用，估價功能停用。", file=sys.stderr)
-        live = LiveAnalysis(mains, archives, STATE, boundary, model=model)
+        live = LiveAnalysis(mains, archives, STATE, boundary, model=model, rents=release_paths(RENT_RELEASES))
+        live._book(taipei_today())  # build the deal book now so the first pin of the day does not wait for it
         conversation = Conversation(interpret_question, live, taipei_today)
     except BuildError as error:
         print(f"ERROR: {error}", file=sys.stderr)

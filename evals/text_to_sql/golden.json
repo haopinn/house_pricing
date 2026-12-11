@@ -94,7 +94,7 @@
    "question": "這附近的房價與租金漲幅有何差異？",
    "expect": {
     "intent": "unsupported",
-    "reason": "no_rent_data"
+    "reason": "rent_trend"
    }
   },
   {
@@ -159,6 +159,50 @@
    "expect": {
     "intent": "unsupported",
     "reason": "out_of_scope"
+   }
+  },
+  {
+   "id": "rent-01",
+   "question": "這裡的租金行情如何？",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "summary",
+     "kind": "rent"
+    }
+   }
+  },
+  {
+   "id": "rent-02",
+   "question": "30坪、屋齡10年、3房的大樓，月租大概多少？",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "estimate",
+     "kind": "rent",
+     "area_ping": 30,
+     "age_years": 10,
+     "rooms": 3,
+     "building_types": [
+      "highrise"
+     ]
+    }
+   }
+  },
+  {
+   "id": "presale-01",
+   "question": "這裡預售屋35坪、三房的大樓，合理價多少？",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "estimate",
+     "kind": "presale",
+     "area_ping": 35,
+     "rooms": 3,
+     "building_types": [
+      "highrise"
+     ]
+    }
    }
   }
  ],
@@ -330,8 +374,10 @@
     {
      "question": "租金呢？",
      "expect": {
-      "intent": "unsupported",
-      "reason": "no_rent_data"
+      "intent": "query",
+      "query": {
+       "kind": "rent"
+      }
      }
     },
     {
@@ -348,6 +394,53 @@
      "expect": {
       "intent": "unsupported",
       "reason": "other_place"
+     }
+    }
+   ]
+  },
+  {
+   "id": "E-kinds",
+   "turns": [
+    {
+     "question": "估算25坪、屋齡20年、兩房大樓的合理價",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "analysis": "estimate",
+       "area_ping": 25,
+       "age_years": 20,
+       "rooms": 2,
+       "building_types": [
+        "highrise"
+       ]
+      }
+     }
+    },
+    {
+     "question": "那租金呢？",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "kind": "rent"
+      }
+     }
+    },
+    {
+     "question": "如果是預售屋呢？",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "kind": "presale"
+      }
+     }
+    },
+    {
+     "question": "改回成屋",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "kind": "resale"
+      }
      }
     }
    ]

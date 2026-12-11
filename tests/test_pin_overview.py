@@ -39,7 +39,7 @@ def test_overview_and_chat_count_the_same_deals(live):
 
 
 def test_overview_draws_presale_as_a_second_history(live, monkeypatch):
-    presale = [deal(20 + i, "信義區", "highrise", date(2024, 2, 1), 2000, 70 + 10 * i, None, True) for i in range(3)]
+    presale = [deal(20 + i, "信義區", "highrise", date(2024, 2, 1), 2000, 70 + 10 * i, None, "presale") for i in range(3)]
     monkeypatch.setattr(LiveAnalysis, "_book", lambda self, today: book(DEALS + presale))
     near = [("r1", str(20 + i), X + 100, Y) for i in range(2)] + [("r1", "22", X + 5000, Y)]
     monkeypatch.setattr(analysis_query, "read_points", lambda state: (points(POINTS + near), None))
