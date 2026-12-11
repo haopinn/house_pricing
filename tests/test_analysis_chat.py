@@ -24,7 +24,7 @@ SECTIONS = ["Generated SQL", "Spatial Scope", "Data Sources & Tables", "Applied 
 
 def patch(**changes):
     return Patch(**{"intent": "query", "reason": None, "analysis": None, "months": None, "building_types": None,
-                    "radius_m": None, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None,
+                    "radius_m": None, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None, "kind": None,
                     **changes})
 
 
@@ -89,9 +89,9 @@ def test_five_turns_change_only_the_named_field():
 
 
 def test_unsupported_turn_keeps_the_query_and_never_shows_old_results():
-    chat, _ = talk(patch(analysis="summary", months=12), patch(intent="unsupported", reason="no_rent_data"), patch(months=36))
+    chat, _ = talk(patch(analysis="summary", months=12), patch(intent="unsupported", reason="rent_trend"), patch(months=36))
     first = chat.ask(None, "最近一年房價", LON, LAT)
-    rent = chat.ask(first["thread_id"], "租金呢？", LON, LAT)
+    rent = chat.ask(first["thread_id"], "租金和房價誰漲得多？", LON, LAT)
     assert rent["status"] == "unsupported" and "租" in rent["answer"]
     assert rent["query"] == first["query"] and rent["changed"] == []
     assert rent["chart"] == {"kind": "none"} and rent["scopes"] is None
@@ -186,11 +186,11 @@ def test_merge_is_canonical():
 
 def test_patch_contract_is_strict_and_lists_every_field():
     for bad in ({"months": 0}, {"months": 61}, {"building_types": []}, {"building_types": ["house"]},
-                {"radius_m": 800}, {"budget_wan": 0}, {"intent": "sql"}, {"sql": "SELECT 1"}):
+                {"radius_m": 800}, {"budget_wan": 0}, {"intent": "sql"}, {"kind": "lease"}, {"reason": "no_rent_data"}, {"sql": "SELECT 1"}):
         with pytest.raises(ValidationError):
             patch(**bad)
     schema = json.loads(PATCH_SCHEMA)
-    assert set(schema["required"]) == set(schema["properties"]) and len(schema["properties"]) == 10
+    assert set(schema["required"]) == set(schema["properties"]) and len(schema["properties"]) == 11
 
 
 def pi_reply():

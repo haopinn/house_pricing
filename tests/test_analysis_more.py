@@ -175,7 +175,7 @@ def test_large_counts_have_thousands_separators():
 def test_presale_is_explained_in_the_answer_and_the_evidence():
     homes = period(PREVIOUS, 15, 50, 5, 100) + period(RECENT, 10, 50, 10, 100)
     deals = [deal(i, "信義區", *spec) for i, spec in enumerate(homes)]
-    deals += [deal(100 + i, "信義區", "highrise", RECENT, 2000, 90, None, True) for i in range(1200)]
+    deals += [deal(100 + i, "信義區", "highrise", RECENT, 2000, 90, None, "presale") for i in range(1200)]
     deals += [deal(5000 + i, "信義區", "highrise", RECENT, 1000, 50, None) for i in range(3)]
     data = book(deals, ())
 
@@ -190,6 +190,7 @@ def test_presale_is_explained_in_the_answer_and_the_evidence():
     assert "另有 1,200 筆預售屋另計；3 筆缺完工年月，未納入屋齡分析。" in first["answer"]
     sample = {i["label"]: i["value"] for i in section(first, "Sample Size")["items"]}
     assert sample["行政區預售屋（另計）"] == "1,200 筆" and sample["缺完工年月"] == "3 筆"
+    assert sample["非一般交易（未納入）"] == "0 筆"
     second = chat.ask(first["thread_id"], "走勢", LON, LAT)
     assert "臺北市信義區預售屋" in second["answer"] and "預售屋以簽約日計，交屋後才列入，近兩年筆數偏少。" in second["answer"]
     quiet = answer([("highrise", RECENT, 1000, 50, 5.0)] * 30, analysis="trend")

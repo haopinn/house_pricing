@@ -1,7 +1,7 @@
 # North Star：Agentic Geospatial Real Estate Intelligence
 
 > 這份文件定義本 repo 的**終極目標、系統架構與里程碑**。每個 session 開始前先讀這份；所做的工作都應能對應到下方架構圖的某個節點與某個里程碑。
-> 最後更新：2026-12-10
+> 最後更新：2026-12-11
 
 ## 1. 終極目標
 
@@ -159,7 +159,7 @@ sequenceDiagram
 | 01 | **Spatial Data Foundation**（DE / GIS） | 多個 release 可安全重跑；`int_transactions` 含清理旗標與車位拆分；geocode 附 precision（目前未實作）並 join 進 Silver；門牌覆蓋率門檻（待定）；release DQ 摘要；GeoParquet 匯出 | 🟡 買賣 15 季已回補（1.3M 列）、staging + dbt tests 完成；MOA 門牌改以棟查詢：80,338／493,903 棟已定位（16.3%，含租賃，2026-12-10），買賣成交已定位 227,867 列；地號中心點 9,598／228,954（4.2%）暫停 |
 | 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n）；互動地圖與摘要每次動作讀取同一版本 | 🟡 P0b 已驗證全臺地圖、村里選取、年度摘要與即時讀取；位置搜尋及時間篩選待做；可下載 HTML 報表已於 2026-12-03 移除 |
 | 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用）；逐點 regression kriging 內插 PoC 與 variogram 診斷（非 point-in-time，未取代 baseline） |
-| 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗）；樹＋座標通過驗證並採用（MAE 6.29 萬元/坪，n=2,636） |
+| 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗）；單一模型（成屋、預售、租金）通過驗證並採用（成屋 MAE 5.15 萬元/坪，n=17,397；80% 區間涵蓋率 79.7%） |
 | 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | 🟡 落釘多輪問答、10 題 golden questions 與證據面板（見 [Phase Path](phase-path.md#p0b-落釘多輪問答)）；地名解析與完整 DashboardSpec 待做 |
 | 06 | **Advanced Research & Agent Eval** | GNN／時空模型 ablation；約 100 題 spatial agent benchmark，比較不同 agent 設計 | ⏸ |
 
@@ -233,6 +233,9 @@ Session 結束時：
 | 2026-12-10 | [樹模型估價評估](../research/tree_valuation.md)：樹＋座標在時間留出（n=4,980）MAE 6.19 萬元/坪，Ridge 8.48；空間與時空留出、雙北也都贏。80% 區間涵蓋率 85.3% 超出 75–85%，依事先訂的規則不換上線。加入預售屋訓練沒有幫助。 |
 | 2026-12-10 | 租金不併入房價模型。租金當變數或混進訓練，在 2025 兩個時間窗（有座標測試列 n=5,814、5,439）都沒有改善估價；整戶住宅租約 84% 是租金受限的社會住宅包租代管。租金另建模型。 |
 | 2026-12-10 | 合理價改用樹＋座標，涵蓋本島，取代同日的雙北 Ridge。修正區間校準後以 2026-06-11 起的成交驗證（n=2,636）：MAE 6.29 萬元/坪，Ridge 8.33，80% 區間涵蓋率 76.3%。測試不足 100 筆的縣市區間偏窄，回答會加註。「各變數影響」仍由 Ridge 產生。 |
+| 2026-12-10 | [單一模型](../research/single_model.md)：成屋、預售、租金共用一組樹，類型是一個變數，取代同日「租金不併入房價模型」與樹＋座標模型。成屋 MAE 5.13 萬元/坪（原線上 5.66，n=17,301），租金 141 元/坪/月（n=4,361）。預售區間涵蓋率 70.8%，未達 75%，先不開放。 |
+| 2026-12-10 | 備註為親友、急買急賣等非一般交易（成屋 27,556 筆）從訓練、驗證與落釘統計一起排除，原先都沒有排除。地圖點與村里年度表未改。 |
+| 2026-12-11 | 估價區間改用「模型截止之後才簽的成交」校準，三種類型都套用，並開放預售估價，取代 2026-12-10「先不開放」。四個時間窗合併，預售涵蓋率 70.8% → 78.9%（n=47,320），成屋 79.7%，租金 79.7%。見 [單一模型](../research/single_model.md#區間校準)。 |
 
 Backlog（已想到、但不在目前焦點）：租賃明細表、dbt 與租金分析、預售屋納入共用資料管線、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
 

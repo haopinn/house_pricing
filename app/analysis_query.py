@@ -28,8 +28,10 @@ from scripts.pin_valuation_data import (
     _TO_3826,
     _archive_index,
     _matched_links,
+    _rent_candidates,
     _resale_candidates,
     _select,
+    leave_out_special,
 )
 
 TYPES = {**BUILDING_TYPES, "公寓(5樓含以下無電梯)": "apartment"}
@@ -38,52 +40,75 @@ MIN_SAMPLE_N = 20
 # 實價登錄 files every deal in these cities under the city name instead of the district.
 CITIES_WITHOUT_DISTRICTS = ("新竹市", "嘉義市")
 FRACTIONS = [round(i / 50, 2) for i in range(51)]  # 0.0, 0.02, ..., 1.0
+KIND_ANALYSES = {"rent": ("summary", "estimate"), "presale": ("estimate",)}  # resale offers every analysis
+TREE_SCHEMA = {"county": pl.String, "town": pl.String, "building_type": pl.String, "kind": pl.String,
+               "trade_date": pl.Date, "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64,
+               "x": pl.Float64, "y": pl.Float64}
 
 DEAL_SCHEMA = {
     "deal_id": pl.Int64, "county": pl.String, "town": pl.String, "building_type": pl.String,
     "trade_date": pl.Date, "total_wan": pl.Float64, "price_wan_ping": pl.Float64,
-    "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64, "presale": pl.Boolean,
+    "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64, "kind": pl.String,
 }
 MEMBER_SCHEMA = {"deal_id": pl.Int64, "release": pl.String, "row_id": pl.String}
+EXCLUDED_SCHEMA = {"kind": pl.String, "county": pl.String, "town": pl.String, "building_type": pl.String,
+                   "trade_date": pl.Date, "reason": pl.String}
 POINT_SCHEMA = {"release": pl.String, "row_id": pl.String, "x": pl.Float64, "y": pl.Float64}
 
 
 @dataclass(frozen=True)
 class DealBook:
-    deals: pl.DataFrame    # deal_id, county, town, building_type, trade_date, total_wan, price_wan_ping, area_ping, rooms, age_years, presale
+    deals: pl.DataFrame    # deal_id, county, town, building_type, trade_date, total_wan, price_wan_ping, area_ping, rooms, age_years, kind
     members: pl.DataFrame  # deal_id, release, row_id: every release occurrence of the deal
+    excluded: pl.DataFrame  # kind, county, town, building_type, trade_date, reason: special or price_range records that are not deals
     releases: int          # number of input releases
     captured_on: date | None  # latest archive capture date
 
 
-def load_book(mains, archives, today: date, counties: tuple[str, ...] = ALL_COUNTIES) -> DealBook:
+def load_book(mains, archives, today: date, counties: tuple[str, ...] = ALL_COUNTIES, rents=(),
+              clean: bool = True) -> DealBook:
     index = _archive_index(archives)
     released = {release: captured for release, (_path, captured) in index.items()}
-    stats = {"resale": Counter()}
+    stats = {"resale": Counter(), "rent": Counter()}
     rows: list[dict] = []
     for path in mains:
         rows += _resale_candidates(Path(path), {}, released, today, stats, types=TYPES, counties=counties,
-                                   require_age=False)
+                                   require_age=False, clean=clean)
+    for path in rents:  # rents are always clean
+        rows += _rent_candidates(Path(path), released, today, stats, types=TYPES, counties=counties)
+    if clean:
+        leave_out_special(rows)
     _select(rows)
 
-    deal_rows = sorted((r for r in rows if r["reason"] is None), key=lambda r: (r["county"], r["record_id"]))
-    deal_ids = {(r["county"], r["record_id"]): i for i, r in enumerate(deal_rows, start=1)}
+    deal_rows = sorted((r for r in rows if r["reason"] is None),
+                       key=lambda r: (r["market"], r["county"], r["record_id"]))
+    deal_ids = {(r["market"], r["county"], r["record_id"]): i for i, r in enumerate(deal_rows, start=1)}
     deals = [{"deal_id": i, "county": r["county"], "town": r["town"], "building_type": r["building_type"],
               "trade_date": r["trade_date"], "total_wan": r["total_wan"], "price_wan_ping": r["price_wan_ping"],
               "area_ping": r["area_ping"], "rooms": r["rooms"], "age_years": r["age_years"],
-              "presale": r["presale"]}
+              "kind": r["kind"]}
              for i, r in enumerate(deal_rows, start=1)]
 
     members = []
     for r in rows:
-        key = (r["county"], r["record_id"])
+        key = (r["market"], r["county"], r["record_id"])
         if key in deal_ids and r["reason"] in (None, "duplicate"):
             members.append({"deal_id": deal_ids[key], "release": r["release"], "row_id": r["row_id"]})
+
+    left_out: dict[tuple[str, str, str], dict] = {}
+    for r in rows:
+        key = (r["market"], r["county"], r["record_id"])
+        if r["reason"] in ("special", "price_range") and key not in deal_ids:
+            left_out.setdefault(key, r)
+    excluded = [{"kind": r["kind"], "county": r["county"], "town": r["town"], "building_type": r["building_type"],
+                 "trade_date": r["trade_date"], "reason": r["reason"]}
+                for _key, r in sorted(left_out.items())]
 
     captured = [c for _path, c in index.values() if c is not None]
     return DealBook(
         deals=pl.DataFrame(deals, schema=DEAL_SCHEMA),
         members=pl.DataFrame(members, schema=MEMBER_SCHEMA),
+        excluded=pl.DataFrame(excluded, schema=EXCLUDED_SCHEMA),
         releases=len(index),
         captured_on=max(captured) if captured else None,
     )
@@ -123,6 +148,7 @@ def open_connection(book: DealBook, points: pl.DataFrame) -> duckdb.DuckDBPyConn
     con = duckdb.connect()
     con.register("deals", book.deals)
     con.register("members", book.members)
+    con.register("excluded", book.excluded)
     con.register("points", points)
     # A deal can have several release occurrences; only the first positioned one supplies its point.
     con.execute("""
@@ -143,30 +169,32 @@ def open_connection(book: DealBook, points: pl.DataFrame) -> duckdb.DuckDBPyConn
     return con
 
 
-OVERVIEW = """SELECT trade_date, price_wan_ping, x, y, presale
+OVERVIEW = """SELECT trade_date, price_wan_ping, x, y, kind
 FROM located_deals
 WHERE x IS NOT NULL
+  AND kind <> 'rent'
   AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
   AND trade_date BETWEEN $start AND $end
 ORDER BY deal_id"""
 
 # Both scopes in one CTE. Nearby ignores district; district includes deals without a point.
-# Presale deals stay in all_scoped only; `scoped` (existing homes) excludes them.
+# `kind` is the market being analysed (resale, presale or rent); `scoped` keeps only that kind, `all_scoped` keeps all.
+# Rents are stored per month in 萬元/坪 like sales; all_scoped scales them to 元/坪/月 and 元/月.
 SCOPED = """WITH all_scoped AS (
-    SELECT 'nearby' AS scope, deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, area_ping, TRUE AS located, presale
+    SELECT 'nearby' AS scope, deal_id, building_type, trade_date, total_wan * CASE WHEN kind = 'rent' THEN 10000 ELSE 1 END AS total_wan, price_wan_ping * CASE WHEN kind = 'rent' THEN 10000 ELSE 1 END AS price_wan_ping, age_years, area_ping, TRUE AS located, kind
     FROM located_deals
     WHERE x IS NOT NULL
       AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
       AND list_contains($types, building_type)
     UNION ALL
-    SELECT 'district', deal_id, building_type, trade_date, total_wan, price_wan_ping, age_years, area_ping, x IS NOT NULL, presale
+    SELECT 'district', deal_id, building_type, trade_date, total_wan * CASE WHEN kind = 'rent' THEN 10000 ELSE 1 END, price_wan_ping * CASE WHEN kind = 'rent' THEN 10000 ELSE 1 END, age_years, area_ping, x IS NOT NULL, kind
     FROM located_deals
     WHERE county = $county AND town = $town
       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
       AND list_contains($types, building_type)
 ), scoped AS (
-    SELECT * FROM all_scoped WHERE NOT presale
+    SELECT * FROM all_scoped WHERE kind = $kind
 )"""
 
 SUMMARY = f"""SELECT s.scope,
@@ -195,16 +223,21 @@ TREND_PRESALE = f"""SELECT
     count(*) AS n,
     CASE WHEN count(*) >= {MIN_MEDIAN_N} THEN round(quantile_cont(price_wan_ping, 0.5), 1) END AS median
 FROM all_scoped
-WHERE scope = 'district' AND presale
+WHERE scope = 'district' AND kind = 'presale'
 GROUP BY label"""
 
-# One row per scope. missing_age is the same for both rows: existing district homes without a completion date.
+# One row per scope. missing_age and excluded are the same for both rows: existing district homes without a
+# completion date, and left-out records in the district for this kind.
 PRESALE = f"""SELECT s.scope,
     count(k.scope) AS n,
     CASE WHEN count(k.scope) >= {MIN_MEDIAN_N} THEN round(quantile_cont(k.price_wan_ping, 0.5), 1) END AS median,
-    (SELECT count(*) FROM scoped WHERE scope = 'district' AND age_years IS NULL) AS missing_age
+    (SELECT count(*) FROM scoped WHERE scope = 'district' AND age_years IS NULL) AS missing_age,
+    (SELECT count(*) FROM excluded
+     WHERE county = $county AND town = $town AND kind = $kind
+       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
+       AND list_contains($types, building_type)) AS excluded
 FROM (VALUES ('nearby'), ('district')) AS s(scope)
-LEFT JOIN all_scoped AS k ON k.scope = s.scope AND k.presale
+LEFT JOIN all_scoped AS k ON k.scope = s.scope AND k.kind = 'presale'
 GROUP BY s.scope"""
 
 BUDGET = f"""SELECT scope, count(*) AS n,
@@ -321,9 +354,9 @@ def _months_before(day: date, months: int) -> date:
     return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
 
 
-def _nearby_label(radius_m: int) -> str:
+def _nearby_label(radius_m: int, kind: str) -> str:
     distance = f"{radius_m // 1000} 公里" if radius_m % 1000 == 0 else f"{radius_m} 公尺"
-    return f"圖釘 {distance}內有座標的成交"
+    return f"圖釘 {distance}內有座標的{'租約' if kind == 'rent' else '成交'}"
 
 
 def _quarters(start: date, end: date) -> list[str]:
@@ -455,7 +488,7 @@ def _age_price(con, base, query, scopes, chart_scope, extra, model) -> tuple[dic
     effect = _age_effect(model, base)
     if effect is not None:
         extra["age_effect"] = effect
-        extra.update(_used(model, base["county"]))
+        extra.update(_used(model, base["county"], base["kind"]))
     point_rows, points_entry = _run(con, "age_points", AGE_POINTS, params)
     label = scopes[chart_scope]["label"]
     chart = {"kind": "scatter", "scope": chart_scope, "title": f"{label}：屋齡與單價", "unit": "萬元/坪",
@@ -486,20 +519,20 @@ def _new_build(con, base, query, scopes, chart_scope, extra, model) -> tuple[dic
     return chart, [entry]
 
 
-def _used(model: dict, county: str) -> dict:
+def _used(model: dict, county: str, kind: str) -> dict:
     if model.get("kind") != TREE_KIND:
         return {"model_version": f"回歸 {model['version']}（{model['as_of']}）", "model_metrics": model["metrics"]}
-    metrics = dict(model["metrics"])
-    counties = model["metrics"]["counties"]
+    metrics = dict(model["metrics"][kind])
+    counties = metrics["counties"]
     if county in counties:
         metrics["mae"] = counties[county]
     metrics["thin"] = county not in counties
-    return {"model_version": f"樹模型 {model['version']}（{model['as_of']}）", "model_metrics": metrics}
+    return {"model_version": f"單一模型 {model['version']}（{model['as_of']}）", "model_metrics": metrics}
 
 
 def _age_effect(model: dict | None, base: dict) -> dict | None:
-    """The controlled age effect, only when the loaded model was fitted on the pin's district."""
-    if model is None or f"{base['county']}{base['town']}" not in model["model"]["towns"]:
+    """The controlled age effect, only for resale and only when the loaded model was fitted on the pin's district."""
+    if base["kind"] != "resale" or model is None or f"{base['county']}{base['town']}" not in model["model"]["towns"]:
         return None
     for item in model["effects"]:
         if item["name"] == AGE_EFFECT:
@@ -507,48 +540,80 @@ def _age_effect(model: dict | None, base: dict) -> dict | None:
     return None
 
 
+def _tree_log(model: dict, base: dict, area: float, rooms: int, kind: str, age: float | None) -> float:
+    """Log price from the single tree. Presale training data has no coordinates or age, so those stay null."""
+    presale = kind == "presale"
+    frame = pl.DataFrame({
+        "county": [base["county"]], "town": [base["town"]], "building_type": [base["types"][0]], "kind": [kind],
+        "trade_date": [date.fromisoformat(base["end"])], "area_ping": [float(area)], "rooms": [rooms],
+        "age_years": [None if presale else age], "x": [None if presale else base["px"]],
+        "y": [None if presale else base["py"]]}, schema=TREE_SCHEMA)
+    return float(predict_tree_log(model["model"], frame)[0])
+
+
 def _estimate(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict, list[dict]]:
-    extra["estimate"] = None
+    kind = base["kind"]
     area, age = query["area_ping"], query["age_years"]
-    if area is None or age is None:
-        extra["comparables"] = None
-        return {"kind": "none"}, []
-    rows, entry = _run(con, "comparables", COMPARABLES, {**base, "area": float(area), "age": float(age)})
-    n, p25, median, p75 = rows[0]
-    extra["comparables"] = {"n": n, "p25": p25, "median": median, "p75": p75}
-    if model is None or len(base["types"]) != 1:
-        return {"kind": "none"}, [entry]
-    target = {"county": base["county"], "town": base["town"], "building_type": base["types"][0],
-              "area_ping": float(area), "rooms": query["rooms"], "age_years": float(age),
-              "trade_date": date.fromisoformat(base["end"])}
-    tree = model.get("kind") == TREE_KIND
+    extra["estimate"] = None
+    extra["comparables"] = None
+    entries = []
+    if kind != "presale" and area is not None and age is not None:
+        rows, entry = _run(con, "comparables", COMPARABLES, {**base, "area": float(area), "age": float(age)})
+        n, p25, median, p75 = rows[0]
+        extra["comparables"] = {"n": n, "p25": p25, "median": median, "p75": p75}
+        entries.append(entry)
+    if area is None or (kind != "presale" and age is None):
+        return {"kind": "none"}, entries
+    tree = model is not None and model.get("kind") == TREE_KIND
+    if model is None or (not tree and kind != "resale") or len(base["types"]) != 1:
+        return {"kind": "none"}, entries
+    if tree and kind not in model["open"]:
+        extra["closed"] = True
+        return {"kind": "none"}, entries
     try:
         if tree:
-            frame = pl.DataFrame({
-                "county": [base["county"]], "town": [base["town"]], "building_type": [base["types"][0]],
-                "trade_date": [target["trade_date"]], "area_ping": [float(area)], "rooms": [query["rooms"]],
-                "age_years": [float(age)], "x": [base["px"]], "y": [base["py"]], "presale": [False]})
-            log_price = float(predict_tree_log(model["model"], frame)[0])
+            log_price = _tree_log(model, base, area, query["rooms"], kind, age)
         else:
-            log_price = predict_log(model["model"], target)
+            log_price = predict_log(model["model"], {
+                "county": base["county"], "town": base["town"], "building_type": base["types"][0],
+                "area_ping": float(area), "rooms": query["rooms"], "age_years": float(age),
+                "trade_date": date.fromisoformat(base["end"])})
     except ValueError:
-        return {"kind": "none"}, [entry]
-    half = model["half_width_log"]
+        return {"kind": "none"}, entries
     if tree:
-        half = half["counties"].get(base["county"], half["default"])
-    low, high = log_price - half, log_price + half
+        width = model["half_width_log"][kind]
+        half = width["counties"].get(base["county"], width["default"])
+    else:
+        half = model["half_width_log"]
+    # Rents come out of the model in 萬元 like sales; they are shown in 元 with whole numbers.
+    scale = 10_000 if kind == "rent" else 1
+
+    def amount(value: float) -> float:
+        return round(value) if kind == "rent" else round(value, 1)
+
+    price = math.exp(log_price) * scale
+    low, high = math.exp(log_price - half) * scale, math.exp(log_price + half) * scale
+    yield_pct = None
+    if kind == "rent":
+        try:
+            resale_log = _tree_log(model, base, area, query["rooms"], "resale", age)
+            yield_pct = round(math.exp(log_price) * 12 / math.exp(resale_log) * 100, 1)
+        except ValueError:
+            yield_pct = None
     extra["estimate"] = {
-        "price": round(math.exp(log_price), 1), "low": round(math.exp(low), 1), "high": round(math.exp(high), 1),
-        "total": round(math.exp(log_price) * area, 1), "total_low": round(math.exp(low) * area, 1),
-        "total_high": round(math.exp(high) * area, 1), "level": ESTIMATE_LEVEL,
+        "price": amount(price), "low": amount(low), "high": amount(high),
+        "total": amount(price * area), "total_low": amount(low * area), "total_high": amount(high * area),
+        "level": ESTIMATE_LEVEL, "yield_pct": yield_pct,
     }
-    extra.update(_used(model, base["county"]))
+    extra.update(_used(model, base["county"], kind))
+    if kind != "resale":
+        return {"kind": "none"}, entries
     title = "各變數對單價的影響（全臺回歸，其他條件相同）" if tree else "各變數對單價的影響（其他條件相同）"
     groups = [{"label": item["name"], "bars": [{"scope": "district", "name": item["name"], "n": None,
                                                "value": item["pct"], "low": item["low"], "high": item["high"]}]}
               for item in model["effects"]]
     chart = {"kind": "bars", "title": title, "unit": "%", "groups": groups}
-    return chart, [entry]
+    return chart, entries
 
 
 ANALYSES = {"summary": _summary, "trend": _trend, "budget": _budget, "by_type": _by_type,
@@ -566,8 +631,8 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
     radius = int(query["radius_m"])
     base = {"start": start.isoformat(), "end": today.isoformat(), "types": list(query["building_types"]),
             "px": float(place["x"]), "py": float(place["y"]), "radius_m": radius,
-            "county": place["county"], "town": place["town"]}
-    labels = {"nearby": _nearby_label(radius),
+            "county": place["county"], "town": place["town"], "kind": query.get("kind", "resale")}
+    labels = {"nearby": _nearby_label(radius, base["kind"]),
               "district": place["town"] if place["town"] == place["county"] else f"{place['county']}{place['town']}"}
 
     with closing(open_connection(book, points)) as con:
@@ -586,7 +651,7 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
         presale_rows, presale_entry = _run(con, "presale", PRESALE, dict(base))
 
     district = scopes["district"]
-    presale = {scope: {"n": n, "median": median} for scope, n, median, _missing in presale_rows}
+    presale = {scope: {"n": n, "median": median} for scope, n, median, _missing, _excluded in presale_rows}
     return {
         "analysis": analysis,
         "window": {"start": start.isoformat(), "end": today.isoformat()},
@@ -595,11 +660,13 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
         "coverage": district["located"] / district["n"] if district["n"] else None,
         "presale": presale,
         "missing_age": presale_rows[0][3],
+        "excluded": presale_rows[0][4],
         "latest_trade_date": max(latest).isoformat() if latest else None,
         "chart": chart,
         "sql": [summary_entry, *entries, presale_entry],
         "model_version": None,
         "model_metrics": None,
+        "closed": False,
         **extra,
     }
 
@@ -607,17 +674,18 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
 class LiveAnalysis:
     """Per-request analysis over pinned releases and the live MOA points. One DealBook per `today`."""
 
-    def __init__(self, mains, archives, state, boundary, model=None):
+    def __init__(self, mains, archives, state, boundary, model=None, rents=()):
         self._mains = list(mains)
         self._archives = list(archives)
         self._state = Path(state)
         self._boundary = boundary
         self._model = model
+        self._rents = list(rents)
         self._books: dict[date, DealBook] = {}
 
     def _book(self, today: date) -> DealBook:
         if today not in self._books:
-            self._books = {today: load_book(self._mains, self._archives, today)}
+            self._books = {today: load_book(self._mains, self._archives, today, rents=self._rents)}
         return self._books[today]
 
     def __call__(self, query: dict, longitude: float, latitude: float, today: date) -> dict | None:
@@ -646,9 +714,9 @@ class LiveAnalysis:
             found = con.execute(OVERVIEW, {"px": place["x"], "py": place["y"], "radius_m": RADIUS_M,
                                            "start": window_start(today), "end": today}).fetchall()
         rows = [{"trade_date": day, "price_wan_ping": price, "x": x, "y": y, "location_group": (round(x), round(y))}
-                for day, price, x, y, presale in found if not presale]
+                for day, price, x, y, kind in found if kind != "presale"]
         presale = [{"trade_date": day, "price_wan_ping": price, "x": x, "y": y, "location_group": (round(x), round(y))}
-                   for day, price, x, y, is_presale in found if is_presale]
+                   for day, price, x, y, kind in found if kind == "presale"]
         return overview(rows, place["x"], place["y"], today, presale)
 
 

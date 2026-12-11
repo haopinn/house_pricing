@@ -43,6 +43,11 @@ OBJECTS = {"房地(土地+建物)": False, "房地(土地+建物)+車位": True}
 BUILDING_TYPES = {"住宅大樓(11層含以上有電梯)": "highrise", "華廈(10層含以下有電梯)": "midrise"}
 CANCEL = "解約情形"  # the only known optional cancellation column
 CANCEL_NONE = {"", "無", "否", "N"}  # explicit "not cancelled" values; anything else blocks the row
+REMARK = "備註"
+SPECIAL_NOTES = ("特殊關係", "親友", "親屬", "親等", "急買急賣", "債權", "債務", "抵償", "瑕疵", "漏水", "海砂",
+                 "輻射", "非自然", "標讓售", "標售", "合建", "建商與地主", "都更", "未登記建物", "持分", "贈與",
+                 "部分範圍")
+PRICE_RANGE = {"resale": (2.0, 500.0), "presale": (2.0, 500.0), "rent": (0.01, 0.5)}  # 萬元/坪, rent per month; outside is a typing error
 PING_SQM = 400 / 121
 TAIPEI = timezone(timedelta(hours=8))
 BBOX = (121.2, 24.4, 122.2, 25.4)  # west, south, east, north (WGS84) around 臺北市 and 新北市
@@ -50,6 +55,14 @@ _TO_3826 = Transformer.from_crs(4326, 3826, always_xy=True)
 RESALE_REQUIRED = ("source_release_id", "source_row_id", "source_area_description", "交易標的", "主要用途",
                    "建物型態", "交易年月日", "編號", "總價元", "建物移轉總面積平方公尺", "車位總價元",
                    "車位移轉總面積平方公尺", "建築完成年月", "建物現況格局-房", "鄉鎮市區")
+RENT_REQUIRED = ("source_release_id", "source_row_id", "source_area_description", "鄉鎮市區", "交易標的",
+                 "建物型態", "主要用途", "租賃年月日", "建築完成年月", "建物總面積平方公尺", "建物現況格局-房",
+                 "總額元", REMARK, "編號")
+RENT_LEASE = ("出租型態", "租賃住宅服務")  # absent in three old releases, which then add no rents
+RENT_OBJECTS = ("租賃房屋", "建物", "房地(土地+建物)")
+RENT_USES = (RESIDENTIAL, "集合住宅")
+RENT_WHOLE = "整棟(戶)出租"
+SOCIAL_HOUSING = "社會住宅"
 PRESALE_REQUIRED = (
     "交易標的", "主要用途", "建物型態", "交易年月日", "編號", "總價元",
     "建物移轉總面積平方公尺", "建物現況格局-房", "車位總價元", "車位移轉總面積平方公尺",
@@ -146,7 +159,7 @@ def _int(text: str) -> int | None:
 
 def _county(description: str, counties: tuple[str, ...] = COUNTIES) -> str | None:
     text = description.strip().replace("台", "臺")
-    for suffix in ("不動產買賣", "土地預售屋買賣", "停車場預售屋買賣", "預售屋買賣"):
+    for suffix in ("不動產買賣", "土地預售屋買賣", "停車場預售屋買賣", "預售屋買賣", "不動產租賃"):
         if text.endswith(suffix):
             text = text[: -len(suffix)]
             break
@@ -324,7 +337,8 @@ def _economics(row: dict, cand: dict, is_resale: bool, types: dict[str, str] = B
     price, area_ping = value
     completed = roc_date(_text(row, "建築完成年月"))
     age = age_years(completed, cand["trade_date"])
-    cand["presale"] = completed is not None and completed > cand["trade_date"]
+    if completed is not None and completed > cand["trade_date"]:
+        cand["kind"] = "presale"
     if is_resale and require_age and age is None:
         cand["reason"] = "invalid_age"
         return
@@ -334,8 +348,22 @@ def _economics(row: dict, cand: dict, is_resale: bool, types: dict[str, str] = B
                 signature=(cand["trade_date"], building, obj, total, area_sqm, park_ntd, park_sqm, rooms, age))
 
 
+def _gate(record_id: str, trade: date | None, released: date | None, as_of: date) -> str | None:
+    """First reason a row cannot be identified or dated; None when it can."""
+    if not record_id:
+        return "missing_record_id"
+    if trade is None:
+        return "invalid_date"
+    if released is None:
+        return "unknown_release_date"
+    if trade > as_of or released > as_of:
+        return "future"
+    return None
+
+
 def _candidate(row: dict, *, market: str, county: str, release: str, released: date | None, as_of: date,
-               has_status: bool, types: dict[str, str] = BUILDING_TYPES, require_age: bool = True) -> dict:
+               has_status: bool, types: dict[str, str] = BUILDING_TYPES, require_age: bool = True,
+               clean: bool = False) -> dict:
     """One in-scope source row. `reason` stays None only for a row that may enter valuation."""
     record_id = _text(row, "編號")
     trade = roc_date(_text(row, "交易年月日"))
@@ -344,38 +372,42 @@ def _candidate(row: dict, *, market: str, county: str, release: str, released: d
             "record_id": record_id, "trade_date": trade, "released": released, "reason": None,
             "cancelled": False, "point": None, "signature": None, "building_type": None, "object": None,
             "area_ping": None, "rooms": None, "age_years": None, "price_wan_ping": None, "total_wan": None,
-            "presale": False}
+            "kind": market, "special": False}
+    if clean:
+        cand["special"] = any(note in _text(row, REMARK) for note in SPECIAL_NOTES)
     if market == "presale" and not has_status:
         cand["reason"] = "no_status_column"  # older schema: cancellation status cannot be verified
-    elif not record_id:
-        cand["reason"] = "missing_record_id"
-    elif trade is None:
-        cand["reason"] = "invalid_date"
-    elif released is None:
-        cand["reason"] = "unknown_release_date"
-    elif trade > as_of or released > as_of:
-        cand["reason"] = "future"
+    elif (gate := _gate(record_id, trade, released, as_of)) is not None:
+        cand["reason"] = gate
     elif has_status and _text(row, CANCEL) not in CANCEL_NONE:
         cand["cancelled"] = True
         cand["reason"] = "cancelled"
     else:
         _economics(row, cand, is_resale=market == "resale", types=types, require_age=require_age)
+        if clean and cand["reason"] is None:
+            low, high = PRICE_RANGE[cand["kind"]]
+            if cand["special"]:
+                cand["reason"] = "special"
+            elif not low <= cand["price_wan_ping"] <= high:
+                cand["reason"] = "price_range"
     return cand
 
 
 def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, stats: dict,
                        types: dict[str, str] = BUILDING_TYPES,
-                       counties: tuple[str, ...] = COUNTIES, require_age: bool = True) -> list[dict]:
+                       counties: tuple[str, ...] = COUNTIES, require_age: bool = True,
+                       clean: bool = False) -> list[dict]:
     release = path.parent.name
     try:
         fields = pl.read_parquet_schema(path)
     except (OSError, pl.exceptions.PolarsError):
         raise BuildError(f"source schema fault: unreadable {release}") from None
-    _require(fields, RESALE_REQUIRED, release)
-    if any(fields[c] != pl.String for c in RESALE_REQUIRED):
+    required = RESALE_REQUIRED + ((REMARK,) if clean else ())
+    _require(fields, required, release)
+    if any(fields[c] != pl.String for c in required):
         raise BuildError(f"source schema fault in {release}: required columns must be text")
     has_status = CANCEL in fields
-    frame = pl.read_parquet(path, columns=list(RESALE_REQUIRED) + ([CANCEL] if has_status else []))
+    frame = pl.read_parquet(path, columns=list(required) + ([CANCEL] if has_status else []))
     kept = _in_scope(frame, stats["resale"], types)
     out = []
     for row in kept.iter_rows(named=True):
@@ -385,14 +417,84 @@ def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, sta
             continue
         cand = _candidate(row, market="resale", county=county, release=release,
                           released=released.get(release), as_of=as_of, has_status=has_status, types=types,
-                          require_age=require_age)
+                          require_age=require_age, clean=clean)
         cand["point"] = _resale_point(links.get((release, cand["row_id"])), as_of)
         out.append(cand)
     return out
 
 
+def _rent_candidate(row: dict, *, county: str, release: str, released: date | None, as_of: date,
+                    types: dict[str, str]) -> dict:
+    """One in-scope lease as a rent per month: price in 萬元/坪 per month, same keys as `_candidate`."""
+    record_id = _text(row, "編號")
+    trade = roc_date(_text(row, "租賃年月日"))
+    cand = {"market": "rent", "county": county, "town": _text(row, "鄉鎮市區").replace("台", "臺"),
+            "release": release, "row_id": str(row["source_row_id"]), "record_id": record_id,
+            "trade_date": trade, "released": released, "reason": _gate(record_id, trade, released, as_of),
+            "cancelled": False, "point": None, "signature": None, "building_type": None,
+            "object": _text(row, "交易標的"), "area_ping": None, "rooms": None, "age_years": None,
+            "price_wan_ping": None, "total_wan": None, "kind": "rent",
+            "special": any(note in _text(row, REMARK) for note in SPECIAL_NOTES)}
+    if cand["reason"] is not None:
+        return cand
+    total = _number(_text(row, "總額元"))
+    area_sqm = _number(_text(row, "建物總面積平方公尺"))
+    if total is None or area_sqm is None or total <= 0 or area_sqm <= 0:
+        cand["reason"] = "invalid_price"
+        return cand
+    area, total_wan = area_sqm / PING_SQM, total / 10000
+    price = total_wan / area
+    building = types[_text(row, "建物型態")]
+    rooms = _int(_text(row, "建物現況格局-房"))
+    age = age_years(roc_date(_text(row, "建築完成年月")), trade)
+    cand.update(building_type=building, area_ping=area, rooms=rooms, age_years=age, price_wan_ping=price,
+                total_wan=total_wan, signature=(trade, building, total, area, rooms, age))
+    low, high = PRICE_RANGE["rent"]
+    if cand["special"]:
+        cand["reason"] = "special"
+    elif not low <= price <= high:
+        cand["reason"] = "price_range"
+    return cand
+
+
+def _rent_candidates(path: Path, released: dict, as_of: date, stats: dict,
+                     types: dict[str, str] = BUILDING_TYPES, counties: tuple[str, ...] = COUNTIES) -> list[dict]:
+    """Whole-home or whole-unit leases for housing use, cleaned as in resale. Old releases without the lease type give none."""
+    release = path.parent.name
+    try:
+        fields = pl.read_parquet_schema(path)
+    except (OSError, pl.exceptions.PolarsError):
+        raise BuildError(f"source schema fault: unreadable {release}") from None
+    _require(fields, RENT_REQUIRED, release)
+    if any(column not in fields for column in RENT_LEASE):
+        return []  # rooms cannot be told from whole homes, so nothing from this release is a rent
+    if any(fields[c] != pl.String for c in RENT_REQUIRED + RENT_LEASE):
+        raise BuildError(f"source schema fault in {release}: required columns must be text")
+    frame = pl.read_parquet(path, columns=list(RENT_REQUIRED + RENT_LEASE))
+    counter = stats["rent"]
+    counter["source_rows"] += frame.height
+    cleaned = frame.with_columns(pl.all().fill_null("").str.strip_chars())  # null cells count as empty text
+    kept = cleaned.filter(
+        pl.col("交易標的").is_in(list(RENT_OBJECTS))
+        & pl.col("主要用途").is_in(list(RENT_USES))
+        & pl.col("建物型態").is_in(list(types))
+        & (pl.col("出租型態") == RENT_WHOLE)
+        & ~pl.col("租賃住宅服務").str.contains(SOCIAL_HOUSING, literal=True)
+    )
+    counter["out_of_scope"] += frame.height - kept.height
+    out = []
+    for row in kept.iter_rows(named=True):
+        county = _county(_text(row, "source_area_description"), counties)
+        if county is None:
+            counter["out_of_county"] += 1
+            continue
+        out.append(_rent_candidate(row, county=county, release=release, released=released.get(release),
+                                   as_of=as_of, types=types))
+    return out
+
+
 def _presale_candidates(path: Path, release: str, captured: date | None, points: dict, as_of: date,
-                        stats: dict) -> list[dict]:
+                        stats: dict, counties: tuple[str, ...] = COUNTIES, clean: bool = False) -> list[dict]:
     out: list[dict] = []
     try:
         with zipfile.ZipFile(path) as archive:
@@ -402,7 +504,7 @@ def _presale_candidates(path: Path, release: str, captured: date | None, points:
                     continue
                 table = (match[1] or "main").lower()
                 expected_schema, required = PRESALE_TABLES[table]
-                county = _county(item["description"])
+                county = _county(item["description"], counties)
                 if county is None:
                     if table == "main":
                         stats["presale"]["out_of_county"] += 1
@@ -411,7 +513,7 @@ def _presale_candidates(path: Path, release: str, captured: date | None, points:
                     if item["schema"].casefold() != expected_schema:
                         raise BuildError("unexpected presale schema")
                     fields = _load_schema_fields(archive, item["schema"])
-                    _require(fields, required, release)
+                    _require(fields, required + ((REMARK,) if clean and table == "main" else ()), release)
                     frame = _read_table_file(archive, item["name"], fields, release, item["description"],
                                              datetime.now(timezone.utc).isoformat())
                 except (BuildError, ValueError, StopIteration, KeyError, csv.Error):
@@ -425,7 +527,7 @@ def _presale_candidates(path: Path, release: str, captured: date | None, points:
                 kept = _in_scope(frame, stats["presale"])
                 for row in kept.iter_rows(named=True):
                     cand = _candidate(row, market="presale", county=county, release=release, released=captured,
-                                      as_of=as_of, has_status=CANCEL in fields)
+                                      as_of=as_of, has_status=CANCEL in fields, clean=clean)
                     cand["point"] = _presale_point(
                         points.get((county, cand["record_id"], cand["trade_date"])), as_of)
                     out.append(cand)
@@ -434,6 +536,14 @@ def _presale_candidates(path: Path, release: str, captured: date | None, points:
     except (StopIteration, KeyError, zipfile.BadZipFile, OSError) as error:
         raise BuildError(f"source archive fault in {release} ({type(error).__name__})") from None
     return out
+
+
+def leave_out_special(rows: list[dict]) -> None:
+    """A record flagged special in any row is left out of every row, so a later notice cannot be overlooked."""
+    flagged = {(r["market"], r["county"], r["record_id"]) for r in rows if r["special"] and r["record_id"]}
+    for r in rows:
+        if r["reason"] is None and (r["market"], r["county"], r["record_id"]) in flagged:
+            r["reason"] = "special"
 
 
 def _select(candidates: list[dict]) -> None:

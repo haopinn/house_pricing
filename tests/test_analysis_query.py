@@ -11,9 +11,9 @@ import polars as pl
 import pytest
 from pyproj import Transformer
 
-from app.analysis_query import DEAL_SCHEMA, DealBook, analyze, load_book, locate_pin, open_connection, read_points
-from scripts.moa_villages import load_boundary
-from scripts.pin_valuation_data import BUILDING_TYPES, COUNTIES, _resale_candidates
+from app.analysis_query import DEAL_SCHEMA, EXCLUDED_SCHEMA, DealBook, analyze, load_book, locate_pin, open_connection, read_points
+from scripts.moa_villages import BuildError, load_boundary
+from scripts.pin_valuation_data import BUILDING_TYPES, COUNTIES, SPECIAL_NOTES, _resale_candidates
 from test_p0b_data import P_NONE, P_V1, boundary, wgs
 from test_p0b_service import live_world
 
@@ -25,9 +25,9 @@ ALL = ["apartment", "midrise", "highrise"]
 SQM_PER_PING = 400 / 121
 
 
-def deal(i, town, kind, day, total, price, age=10.0, presale=False):
+def deal(i, town, kind, day, total, price, age=10.0, market="resale"):
     return {"deal_id": i, "county": "臺北市", "town": town, "building_type": kind, "trade_date": day,
-            "total_wan": float(total), "price_wan_ping": float(price), "area_ping": 30.0, "rooms": 3, "age_years": age, "presale": presale}
+            "total_wan": float(total), "price_wan_ping": float(price), "area_ping": 30.0, "rooms": 3, "age_years": age, "kind": market}
 
 
 DEALS = [
@@ -43,12 +43,13 @@ POINTS = [("r2", "9", X + 100, Y), ("r1", "2", X + 900, Y), ("r1", "3", X + 1001
           ("r1", "6", X + 100, Y), ("r1", "7", X + 500, Y)]
 
 
-def book(deals=DEALS, extra_members=((1, "r2", "9"),)):
+def book(deals=DEALS, extra_members=((1, "r2", "9"),), excluded=()):
     """Deal i is row i of release r1. Deal 1 also appears as row 9 of release r2, and only that row has a point."""
     members = [(d["deal_id"], "r1", str(d["deal_id"])) for d in deals] + list(extra_members)
     return DealBook(
         deals=pl.DataFrame(deals, schema=DEAL_SCHEMA),
         members=pl.DataFrame(members, schema=["deal_id", "release", "row_id"], orient="row"),
+        excluded=pl.DataFrame(list(excluded), schema=EXCLUDED_SCHEMA, orient="row"),
         releases=2, captured_on=date(2026, 11, 24))
 
 
@@ -76,7 +77,7 @@ def test_summary_matches_the_hand_worked_sample():
     assert (district["p25"], district["median"], district["p75"]) == (70.0, 80.0, 90.0)
     assert district["flag"] == "樣本不足"          # 5 <= n < 20: median shown, still flagged
     assert result["coverage"] == pytest.approx(0.6)
-    assert result["missing_age"] == 0
+    assert result["missing_age"] == 0 and result["excluded"] == 0
     assert result["presale"] == {"nearby": {"n": 0, "median": None}, "district": {"n": 0, "median": None}}
     assert result["latest_trade_date"] == "2026-10-01"
     json.dumps(result)                             # everything, including SQL parameters, is JSON
@@ -147,18 +148,10 @@ def source_row(row_id, record, **changes):
             "交易標的": "房地(土地+建物)", "主要用途": "住家用", "建物型態": "住宅大樓(11層含以上有電梯)",
             "交易年月日": "1150801", "編號": record, "總價元": "20000000",
             "建物移轉總面積平方公尺": str(40 * SQM_PER_PING), "車位總價元": "0", "車位移轉總面積平方公尺": "0",
-            "建築完成年月": "1050801", "建物現況格局-房": "3", **changes}
+            "建築完成年月": "1050801", "建物現況格局-房": "3", "備註": "", **changes}
 
 
-@pytest.fixture
-def sources(tmp_path):
-    batches = [
-        [source_row("1", "R1"), source_row("2", "R2", **{"建物型態": "公寓(5樓含以下無電梯)", "鄉鎮市區": "大安區"}),
-         source_row("3", "R3", **{"建築完成年月": ""}),
-         source_row("4", "R4", **{"source_area_description": "桃園市不動產買賣", "鄉鎮市區": "中壢區"}),
-         source_row("5", "R5", **{"source_area_description": "澎湖縣不動產買賣", "鄉鎮市區": "馬公市"})],
-        [source_row("1", "R1")],   # the same deal again in a later release
-    ]
+def write_batches(tmp_path, batches):
     mains, archives = [], []
     for i, rows in enumerate(batches):
         payload = f"archive {i}".encode()
@@ -175,6 +168,18 @@ def sources(tmp_path):
     return mains, archives
 
 
+@pytest.fixture
+def sources(tmp_path):
+    batches = [
+        [source_row("1", "R1"), source_row("2", "R2", **{"建物型態": "公寓(5樓含以下無電梯)", "鄉鎮市區": "大安區"}),
+         source_row("3", "R3", **{"建築完成年月": ""}),
+         source_row("4", "R4", **{"source_area_description": "桃園市不動產買賣", "鄉鎮市區": "中壢區"}),
+         source_row("5", "R5", **{"source_area_description": "澎湖縣不動產買賣", "鄉鎮市區": "馬公市"})],
+        [source_row("1", "R1")],   # the same deal again in a later release
+    ]
+    return write_batches(tmp_path, batches)
+
+
 def test_load_book_dedupes_keeps_apartments_and_counts_missing_age(sources):
     mains, archives = sources
     loaded = load_book(mains, archives, TODAY, COUNTIES)
@@ -184,7 +189,7 @@ def test_load_book_dedupes_keeps_apartments_and_counts_missing_age(sources):
     assert deals["total_wan"].to_list() == [2000.0] * 3
     assert deals["price_wan_ping"].to_list() == pytest.approx([50.0] * 3)
     assert loaded.members.height == 4              # R1 twice, R2 and R3 once
-    assert deals.filter(pl.col("age_years").is_null())["presale"].to_list() == [False]   # R3: no completion date
+    assert deals.filter(pl.col("age_years").is_null())["kind"].to_list() == ["resale"]   # R3: no completion date
     assert loaded.releases == 2 and loaded.captured_on == date(2026, 11, 21)
     result = analyze(loaded, points([]), query(), PLACE, TODAY)
     assert result["scopes"]["district"]["n"] == 2 and result["coverage"] == 0.0
@@ -255,8 +260,9 @@ def test_presale_is_recognised_by_a_completion_after_the_trade(tmp_path):
     rows = [{**r, "總價元": r["總價元"] if r["編號"] == "NOPRICE" else str((i + 1) * 10_000_000)} for i, r in enumerate(rows)]
     pl.DataFrame([{**r, "source_release_id": main.parent.name} for r in rows]).write_parquet(main)
     deals = load_book([main], [archive], TODAY).deals.sort("total_wan")
-    assert deals.select("total_wan", "age_years", "presale").rows() == [
-        (1000.0, 0.0, False), (2000.0, 0.0, False), (3000.0, None, True), (4000.0, None, False), (5000.0, None, False)]
+    assert deals.select("total_wan", "age_years", "kind").rows() == [
+        (1000.0, 0.0, "resale"), (2000.0, 0.0, "resale"), (3000.0, None, "presale"), (4000.0, None, "resale"),
+        (5000.0, None, "resale")]
     default = _resale_candidates(main, {}, {main.parent.name: date(2026, 11, 20)}, TODAY, {"resale": Counter()})
     assert {r["record_id"]: r["reason"] for r in default} == {
         "BEFORE": None, "SAME": None, "AFTER": "invalid_age", "BLANK": "invalid_age", "BROKEN": "invalid_age",
@@ -267,7 +273,7 @@ def presale_mix(existing=5, presale=5):
     """One quarter, one district: existing homes at 20, 25, 30, 35, 40 and presale contracts at 50, 55, 60, 65, 70."""
     day = date(2026, 8, 1)
     homes = [deal(i, "信義區", "highrise", day, 1000, 20 + 5 * i) for i in range(existing)]
-    return homes + [deal(100 + i, "信義區", "highrise", day, 2000, 50 + 5 * i, None, True) for i in range(presale)]
+    return homes + [deal(100 + i, "信義區", "highrise", day, 2000, 50 + 5 * i, None, "presale") for i in range(presale)]
 
 
 def test_presale_is_counted_apart_from_existing_homes():
@@ -313,3 +319,71 @@ def test_homes_of_unknown_age_count_everywhere_except_where_age_matters():
     assert ask(analysis="estimate", building_types=["highrise"], area_ping=30.0, age_years=2.0, rooms=3)["comparables"]["n"] == 8
     none = analyze(book(unknown, ()), points([]), query(analysis="age_price"), PLACE, TODAY)
     assert none["age_price"]["n"] == 0 and none["chart"] == {"kind": "none"}
+
+
+KIN = "親友、員工、共有人或其他特殊關係間之交易；"
+
+
+def test_special_deals_and_impossible_prices_never_enter_the_book(tmp_path):
+    ping = lambda n: str(n * SQM_PER_PING)
+    mains, archives = write_batches(tmp_path, [
+        [source_row("1", "KEEP", **{"備註": "陽台外推；含傢俱設備費；"}),
+         source_row("2", "KIN", **{"備註": KIN}),
+         source_row("3", "TWICE"),                                                  # flagged only in the later release
+         source_row("4", "SPOUSE", **{"備註": "配偶換約；預售屋、或土地及建物分件登記案件；", "建築完成年月": "1160101"}),
+         source_row("5", "CHEAP", **{"總價元": "790000"}),                           # 1.975 萬元/坪
+         source_row("6", "TYPO", **{"建物移轉總面積平方公尺": ping(0.003)}),
+         source_row("7", "LOW", **{"總價元": "800000"}),                             # exactly 2
+         source_row("8", "HIGH", **{"總價元": "200000000"})],                        # exactly 500
+        [source_row("1", "TWICE", **{"備註": "急買急賣；"})]])
+    loaded = load_book(mains, archives, TODAY)
+    assert sorted(loaded.deals.select("total_wan", "kind").rows()) == [
+        (80.0, "resale"), (2000.0, "presale"), (2000.0, "resale"), (20000.0, "resale")]
+    assert loaded.members.height == 4
+    assert sorted(loaded.excluded["reason"].to_list()) == ["price_range", "price_range", "special", "special"]
+    assert set(loaded.excluded.select("kind", "county", "town", "building_type", "trade_date").rows()) == {
+        ("resale", "臺北市", "信義區", "highrise", date(2026, 8, 1))}
+    released = {main.parent.name: date(2026, 11, 20) for main in mains}
+    default = [r for main in mains for r in _resale_candidates(main, {}, released, TODAY, {"resale": Counter()})]
+    assert {r["record_id"] for r in default if r["reason"] is None} >= {"KIN", "TWICE", "CHEAP", "TYPO"}   # old pin training
+
+
+def test_the_special_notes_are_the_approved_list():
+    assert SPECIAL_NOTES == ("特殊關係", "親友", "親屬", "親等", "急買急賣", "債權", "債務", "抵償", "瑕疵", "漏水", "海砂",
+                             "輻射", "非自然", "標讓售", "標售", "合建", "建商與地主", "都更", "未登記建物", "持分", "贈與",
+                             "部分範圍")
+
+
+@pytest.mark.parametrize("note,kept", [("含贈與之交易", False), ("本案有漏水情形", False), ("含未登記建物；", False),
+                                       ("其他增建；", True), ("頂樓加蓋；", True), ("夫妻共同購買", True), (None, True)])
+def test_a_note_decides_whether_a_deal_is_ordinary(tmp_path, note, kept):
+    rows = [source_row("1", "A", **{"備註": note}), source_row("2", "B")]
+    assert load_book(*write_batches(tmp_path, [rows]), TODAY).deals.height == (2 if kept else 1)
+
+
+def test_a_release_without_notes_is_refused(tmp_path):
+    row = source_row("1", "A")
+    del row["備註"]
+    with pytest.raises(BuildError):
+        load_book(*write_batches(tmp_path, [[row]]), TODAY)
+
+
+def test_left_out_deals_are_counted_for_the_same_place_time_and_kind():
+    day = date(2026, 5, 1)
+    left_out = [("resale", "臺北市", "信義區", "highrise", day, "special"),
+                ("resale", "臺北市", "信義區", "apartment", day, "price_range"),
+                ("resale", "臺北市", "大安區", "highrise", day, "special"),
+                ("presale", "臺北市", "信義區", "highrise", day, "special"),
+                ("resale", "臺北市", "信義區", "highrise", date(2020, 1, 1), "special")]
+    data = book(excluded=left_out)
+    assert analyze(data, points(), query(), PLACE, TODAY)["excluded"] == 2
+    assert analyze(data, points(), query(building_types=["highrise"]), PLACE, TODAY)["excluded"] == 1
+    assert analyze(data, points(), query(kind="presale"), PLACE, TODAY)["excluded"] == 1
+
+
+def test_one_parameter_switches_every_number_to_another_kind():
+    located = points([("r1", str(i), X + 100, Y) for i in (0, 1, 2, 3, 4, 100, 101)])
+    result = analyze(book(presale_mix(), ()), located, query(kind="presale"), PLACE, TODAY)
+    district, nearby = result["scopes"]["district"], result["scopes"]["nearby"]
+    assert (district["n"], district["median"], nearby["n"], nearby["median"]) == (5, 60.0, 2, None)
+    assert result["coverage"] == pytest.approx(0.4)

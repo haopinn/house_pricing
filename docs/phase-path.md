@@ -71,16 +71,16 @@ uv run --locked --extra mlflow mlflow ui --backend-store-uri sqlite:///$PWD/data
 ```sh
 # 訓練可解釋回歸（既有檔案不覆寫）
 uv run --locked --extra p0b --extra mlflow python -m scripts.hedonic_model --output data/hedonic/model.json
-# 訓練樹模型（全臺，需先通過 verify；見 research/tree_valuation.md）
+# 訓練單一模型（成屋、預售、租金，需先通過 verify；見 research/single_model.md）
 uv run --locked --extra p0b --extra mlflow python -m scripts.tree_model verify --output data/hedonic/VERIFICATION.json
-uv run --locked --extra p0b --extra mlflow python -m scripts.tree_model publish --verification data/hedonic/VERIFICATION.json --output data/hedonic/TREE.json
+uv run --locked --extra p0b --extra mlflow python -m scripts.tree_model publish --verification data/hedonic/VERIFICATION.json --output data/hedonic/SINGLE.json
 # 啟動；不給 --hedonic 時，估價只列相似成交。回歸與樹模型的 JSON 都可以
-uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic data/hedonic/tree-2026-12-10.json
+uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic data/hedonic/single-2026-12-11.json
 # 用真實模型評測題庫（問題會送到 OpenAI）
 uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.json
 ```
 
-- **分析：** 概況、走勢、屋型價差、總價分布、預算涵蓋、與行政區比較、屋齡與單價、新成屋影響、合理價估算。租金、預測與圖釘以外的地點會拒答。
+- **分析：** 概況、走勢、屋型價差、總價分布、預算涵蓋、與行政區比較、屋齡與單價、新成屋影響、合理價估算。另可問租金概況與合理租金（不含社會住宅、分租和含車位的租約）。預售只能問合理價（行政區水準）。租金與房價走勢比較、預測與圖釘以外的地點會拒答。
 - **範圍：** 附近是圖釘 1 公里（或 500 公尺）內有座標的成交，行政區是圖釘所在區的全部成交，兩者並列。`n<5` 不給中位數，`n<20` 標樣本不足。座標補齊進度因年份而異，附近筆數不稱為成交量。
 - **Analysis Evidence：** 每個答案可展開 SQL 與參數、空間範圍、資料來源、套用條件（本輪修改／指定／沿用／預設）、樣本數、資料新鮮度、模型版本與執行軌跡。
 - **評測：** 見 [題庫結果](../evals/text_to_sql/RESULTS.md)。

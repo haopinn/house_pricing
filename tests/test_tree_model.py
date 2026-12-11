@@ -1,4 +1,4 @@
-"""Acceptance tests for scripts.tree_model: training, JSON export and numpy-only prediction."""
+"""Acceptance tests for scripts.tree_model: one model for every kind of deal, exported to JSON, predicted with numpy only."""
 import json
 import math
 import sys
@@ -8,42 +8,50 @@ import numpy as np
 import polars as pl
 import pytest
 
-from scripts.tree_model import evaluate_trees, export, fit, predict_log, train
+from scripts.tree_model import KINDS, TREES, evaluate_trees, export, fit, predict_log, train
 
-KINDS = ("highrise", "midrise", "apartment")
-SCHEMA = {"county": pl.String, "town": pl.String, "building_type": pl.String, "trade_date": pl.Date,
+TYPES = ("highrise", "midrise", "apartment")
+SCHEMA = {"county": pl.String, "town": pl.String, "building_type": pl.String, "kind": pl.String, "trade_date": pl.Date,
           "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64, "price_wan_ping": pl.Float64,
-          "x": pl.Float64, "y": pl.Float64, "presale": pl.Boolean}
+          "x": pl.Float64, "y": pl.Float64}
 
 
-def homes(n=3000, seed=3, presale_share=0.0, price=None):
-    """Price falls 1% per year of age; 信義區 is dearer than 內湖區. A third have no point, a tenth no age."""
+def truth(kind, town, age, x):
+    """Homes lose 1% a year and gain 10% a kilometre eastwards. Presale costs 35% more and has no place. Rents are a
+    different unit, hardly age and follow prices half as steeply."""
+    base = (4.5 if town == "信義區" else 3.8) + (0.0 if x is None else (x - 302_500) / 10_000)
+    age = 20.0 if age is None else age
+    return {"resale": base - 0.01 * age, "presale": base + 0.3, "rent": -2.4 + 0.5 * (base - 4.15) - 0.003 * age}[kind]
+
+
+def homes(n=3000, seed=3, mix=("resale",)):
     rng = np.random.default_rng(seed)
     rows = []
     for i in range(n):
-        town, kind = ("信義區", "內湖區")[i % 2], KINDS[int(rng.integers(3))]
-        presale = bool(rng.random() < presale_share)
-        age = None if presale or rng.random() < 0.1 else float(rng.uniform(0, 40))
-        x = None if rng.random() < 1 / 3 else 300_000 + float(rng.uniform(0, 5000))
-        log_price = (4.5 if town == "信義區" else 3.8) - 0.01 * (20 if age is None else age) + float(rng.normal(0, 0.03))
-        if price:
-            log_price = price(log_price, x, presale)
-        rows.append({"county": "臺北市", "town": town, "building_type": kind,
+        kind, town = mix[i % len(mix)], ("信義區", "內湖區")[(i // len(mix)) % 2]
+        age = None if kind == "presale" or rng.random() < 0.1 else float(rng.uniform(0, 40))
+        x = None if kind == "presale" or rng.random() < 1 / 3 else 300_000 + float(rng.uniform(0, 5000))
+        rows.append({"county": "臺北市", "town": town, "building_type": TYPES[int(rng.integers(3))], "kind": kind,
                      "trade_date": date(2023, 1, 1) + timedelta(days=int(rng.integers(0, 1000))),
                      "area_ping": float(rng.uniform(15, 60)), "rooms": int(rng.integers(1, 5)), "age_years": age,
-                     "price_wan_ping": math.exp(log_price), "x": x, "y": None if x is None else 2_770_000.0,
-                     "presale": presale})
+                     "price_wan_ping": math.exp(truth(kind, town, age, x) + float(rng.normal(0, 0.03))),
+                     "x": x, "y": None if x is None else 2_770_000.0})
     return pl.DataFrame(rows, schema=SCHEMA)
 
 
 def target(**changes):
-    return pl.DataFrame([{"county": "臺北市", "town": "信義區", "building_type": "highrise", "trade_date": date(2025, 6, 1),
-                          "area_ping": 30.0, "rooms": 3, "age_years": 10.0, "price_wan_ping": None, "x": 302_500.0,
-                          "y": 2_770_000.0, "presale": False, **changes}], schema=SCHEMA)
+    return pl.DataFrame([{"county": "臺北市", "town": "信義區", "building_type": "highrise", "kind": "resale",
+                          "trade_date": date(2025, 6, 1), "area_ping": 30.0, "rooms": 3, "age_years": 10.0,
+                          "price_wan_ping": None, "x": 302_500.0, "y": 2_770_000.0, **changes}], schema=SCHEMA)
 
 
 def saved(value):
     return json.loads(json.dumps(value, allow_nan=False))
+
+
+@pytest.fixture(scope="module")
+def mixed():
+    return fit(homes(12_000, mix=KINDS))
 
 
 def test_exported_trees_predict_exactly_like_scikit_learn():
@@ -51,7 +59,7 @@ def test_exported_trees_predict_exactly_like_scikit_learn():
     X = rng.normal(size=(5000, 5))
     X[rng.random(X.shape) < 0.2] = np.nan
     y = np.where(np.isnan(X[:, 0]), 2.0, np.nan_to_num(X[:, 0])) + np.nan_to_num(X[:, 1]) ** 2 + rng.normal(0, 0.1, 5000)
-    estimator = train(X, y)
+    estimator = train(X, y, 100)
     fresh = rng.normal(scale=3, size=(1000, 5))
     fresh[rng.random(fresh.shape) < 0.3] = np.nan
     fresh[0], fresh[1], fresh[2] = np.nan, 1e12, -1e12
@@ -62,54 +70,68 @@ def test_exported_trees_predict_exactly_like_scikit_learn():
 def test_a_split_on_missingness_alone_survives_json():
     X = np.array([[np.nan], [1.0]] * 500)                              # scikit-learn stores this threshold as infinity
     y = np.array([5.0, 1.0] * 500)
-    exported = saved(export(train(X, y)))
+    exported = saved(export(train(X, y, 400)))
     assert evaluate_trees(exported, np.array([[np.nan], [1.0], [1e300]])) == pytest.approx([5, 1, 1], abs=1e-3)
 
 
-def test_prediction_follows_the_generating_rule_and_round_trips():
-    model = fit(homes(6000))
-    for changes, truth in (({}, 4.4), ({"town": "內湖區"}, 3.7), ({"age_years": 30.0}, 4.2)):
-        assert predict_log(model, target(**changes))[0] == pytest.approx(truth, abs=0.04), changes
-    assert predict_log(saved(model), target())[0] == predict_log(model, target())[0]
-    assert math.isfinite(predict_log(model, target(age_years=None))[0])
-    assert len(predict_log(model, pl.concat([target(), target(town="內湖區")]))) == 2
-    assert fit(homes(500)) == fit(homes(500))                          # deterministic
+def test_there_is_one_model_and_the_kind_is_a_parameter(mixed):
+    assert KINDS == ("resale", "presale", "rent") and TREES == 800
+    assert len(mixed["trees"]) == TREES and len(fit(homes(500), trees=7)["trees"]) == 7
+    for kind, age, x in (("resale", 10.0, 302_500.0), ("presale", None, None), ("rent", 10.0, 302_500.0)):
+        for town in ("信義區", "內湖區"):
+            found = predict_log(mixed, target(kind=kind, town=town, age_years=age, x=x, y=None if x is None else 2_770_000.0))[0]
+            assert found == pytest.approx(truth(kind, town, age, x), abs=0.07), (kind, town)
+    # In one call, in any order.
+    both = predict_log(mixed, pl.concat([target(kind="rent"), target()]))
+    assert both[0] == predict_log(mixed, target(kind="rent"))[0] and both[1] == predict_log(mixed, target())[0]
 
 
-def test_prediction_does_not_need_scikit_learn(monkeypatch):
-    model = fit(homes(500))
+def test_the_kind_changes_what_the_other_variables_do(mixed):
+    def effect(kind, **pair):
+        (name, (low, high)), = pair.items()
+        return predict_log(mixed, target(kind=kind, **{name: high}))[0] - predict_log(mixed, target(kind=kind, **{name: low}))[0]
+
+    assert effect("resale", age_years=(5.0, 35.0)) == pytest.approx(-0.30, abs=0.06)
+    assert effect("rent", age_years=(5.0, 35.0)) == pytest.approx(-0.09, abs=0.06)
+    assert effect("resale", x=(300_500.0, 304_500.0)) == pytest.approx(0.4, abs=0.08)
+    assert effect("rent", x=(300_500.0, 304_500.0)) == pytest.approx(0.2, abs=0.08)
+
+
+def test_one_kind_does_not_set_the_level_of_another():
+    frame = homes(6000, mix=KINDS)
+    dearer = frame.with_columns(pl.when(pl.col("kind") == "rent").then(pl.col("price_wan_ping") * 3).otherwise("price_wan_ping"))
+    a, b = fit(frame, trees=300), fit(dearer, trees=300)
+    moved = {k: predict_log(b, target(kind=k))[0] - predict_log(a, target(kind=k))[0] for k in KINDS}
+    assert moved["rent"] == pytest.approx(math.log(3), abs=0.02)
+    assert moved["resale"] == pytest.approx(0, abs=0.02) and moved["presale"] == pytest.approx(0, abs=0.02)
+
+
+def test_the_model_round_trips_and_is_deterministic(mixed):
+    assert predict_log(saved(mixed), target())[0] == predict_log(mixed, target())[0]
+    frame = homes(600, mix=KINDS)
+    assert fit(frame, trees=20) == fit(frame, trees=20)
+    for blank in ({"age_years": None}, {"x": None, "y": None}):
+        assert math.isfinite(predict_log(mixed, target(**blank))[0])
+    assert len(predict_log(mixed, target().clear())) == 0
+
+
+def test_prediction_does_not_need_scikit_learn(monkeypatch, mixed):
     for name in [name for name in sys.modules if name == "sklearn" or name.startswith("sklearn.")]:
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.setitem(sys.modules, "sklearn", None)
-    assert math.isfinite(predict_log(model, target())[0])
+    assert math.isfinite(predict_log(mixed, target())[0])
     with pytest.raises(ImportError):
         fit(homes(100))
 
 
-def test_unknown_places_and_missing_values_are_refused():
-    model = fit(homes(500), coords=True, presale=True)
+def test_unknown_places_kinds_and_missing_values_are_refused(mixed):
     for bad in ({"town": "烏來區"}, {"county": "新北市"}, {"rooms": None}, {"area_ping": 0.0}, {"area_ping": None},
-                {"trade_date": None}, {"building_type": "house"}, {"building_type": None}):
+                {"trade_date": None}, {"building_type": "house"}, {"building_type": None}, {"kind": "lease"}, {"kind": None}):
         with pytest.raises(ValueError):
-            predict_log(model, target(**bad))
-
-
-def test_presale_rows_are_left_out_unless_asked_for():
-    frame = homes(4000, presale_share=0.4, price=lambda log_price, x, presale: log_price + (0.5 if presale else 0))
-    inflated = frame.with_columns(pl.when("presale").then(pl.col("price_wan_ping") * 10).otherwise("price_wan_ping"))
-    assert fit(frame) == fit(inflated) == fit(frame.filter(~pl.col("presale")))
-    flagged = fit(frame, presale=True)
-    assert flagged != fit(inflated, presale=True)
-    existing, contract = (predict_log(flagged, target(age_years=None, presale=flag))[0] for flag in (False, True))
-    assert contract - existing == pytest.approx(0.5, abs=0.1)
-    # The price level of a town comes from existing homes only.
-    assert fit(frame, presale=True)["towns"] == fit(inflated, presale=True)["towns"]
-
-
-def test_coordinates_matter_only_when_asked_for():
-    frame = homes(6000, price=lambda log_price, x, presale: log_price + (0.0 if x is None else (x - 302_500) / 10_000))
-    west, east = target(x=300_500.0), target(x=304_500.0)
-    plain, located = fit(frame), fit(frame, coords=True)
-    assert predict_log(plain, west)[0] == predict_log(plain, east)[0]
-    assert predict_log(located, east)[0] - predict_log(located, west)[0] == pytest.approx(0.4, abs=0.08)
-    assert math.isfinite(predict_log(located, target(x=None, y=None))[0])
+            predict_log(mixed, target(**bad))
+    # A town is known separately for each kind: here nobody has rented out a home in 內湖區.
+    frame = homes(3000, mix=KINDS).filter((pl.col("kind") != "rent") | (pl.col("town") == "信義區"))
+    model = fit(frame, trees=20)
+    assert math.isfinite(predict_log(model, target(town="內湖區"))[0]) and math.isfinite(predict_log(model, target(kind="rent"))[0])
+    with pytest.raises(ValueError):
+        predict_log(model, target(kind="rent", town="內湖區"))

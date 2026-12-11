@@ -16,12 +16,13 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 
 from scripts.pin_valuation_model import CAL_DAYS, COVERAGE, QUANTILE, TEST_DAYS, _ridge_fit, _ridge_log
 
 SCHEMA_VERSION = 1
 KIND = "hedonic_ridge"
-TREE_KIND = "tree_hgb"
+TREE_KIND = "single_tree"
 AVAILABLE_DAYS = 90
 BUILDING_TYPES = ("highrise", "midrise", "apartment")
 REQUIRED = ("county", "town", "building_type", "trade_date", "area_ping", "rooms", "age_years", "price_wan_ping")
@@ -255,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     as_of = args.as_of or taipei_today()
     try:
         book = load_book(release_paths(), raw_archives(), as_of, COUNTIES)  # backtested on these only
-        payload = build(book.deals.to_dicts(), as_of)
+        payload = build(book.deals.filter(pl.col("kind") == "resale").to_dicts(), as_of)  # rents never train
         save(payload, args.output)
     except FileExistsError:
         print("ERROR: output already exists", file=sys.stderr)
