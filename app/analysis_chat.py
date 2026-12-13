@@ -3,7 +3,9 @@ runs the query and writes the answer from fixed templates."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import logging
 import math
 import time
 from typing import Annotated, Literal, TypedDict
@@ -15,7 +17,7 @@ from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.analysis_query import KIND_ANALYSES
-from app.charts import AREA_SCOPES
+from app.charts import AREA_SCOPES, area_metrics
 from app.p0a import MODEL, pi_classify, schema_json
 
 PROMPT = """你是房價查詢的條件解析器。使用者在地圖上放了圖釘，「這附近」「這裡」「這一帶」都指圖釘周圍。你只輸出這一句話要改的查詢條件，不回答問題、不計算、不寫 SQL。沒有提到的欄位一律回傳 null，代表沿用目前條件。
@@ -33,14 +35,14 @@ chart：使用者要畫圖、指定圖表類型或欄位，或問多年度走勢
 chart 欄位：
 kind：line（折線）、bars（長條）、hist（直方）或 scatter（散點）。
 x、y：time（時間）、scope（範圍）、building_type（屋型）、county（縣市）、town（行政區），或數值欄位 age_years（屋齡）、area_ping（坪數）、rooms（房數）、total_wan（總價）、price_wan_ping（單價），或由這些欄位與 + - * / 與括號組成的公式，例如 price_wan_ping*area_ping。交換 x 與 y 就把兩者對調。
-區域指標只能用在 scope 為 county、county_and_neighbors 或 mainland 的散點圖，且只能是成屋：price_cagr（年化房價增幅，%，以整年度計）、gross_rental_yield（毛租金報酬率，%）、price_wan_ping（期末年的成交單價中位數，萬元/坪）、rent_per_ping（租金單價，元/坪/月）。區域指標與一般的 price_wan_ping（圖釘周圍或行政區近幾個月的成交單價中位數）不同；問縣市、跨縣市或全臺的比較時才用區域指標。
+區域指標只用於散點圖，kind 填 resale，系統會配對整戶租約：price_cagr（年化房價增幅，%，以整年度計）、gross_rental_yield（毛租金報酬率，%）、price_wan_ping（期末年的成交單價中位數，萬元/坪）、rent_per_ping（租金單價，元/坪/月）。區域指標與一般的 price_wan_ping（圖釘周圍或行政區近幾個月的成交單價中位數）不同；未指定範圍、說附近、社區或小區域時，區域指標用 nearby，按圖釘半徑內的 500 公尺方格比較，color 填 null。只有明確要求行政區比較才一區一點。
 stat：median（中位數）、mean（平均數）、p25、p75 或 count（筆數）。stat 為 count 時不需要 y。
 color：building_type、county、town 或 scope，依該欄位分色。color 為 scope 時，各範圍（圖釘周圍、行政區…）各畫一組，只能用於折線圖。color 填 none 表示取消目前的分色。
-scope：nearby（圖釘周圍）、district（圖釘所在行政區）、county（圖釘所在縣市，每個行政區一個點，不含其他縣市）、county_and_neighbors（圖釘所在縣市與相鄰縣市，每個行政區一個點）、mainland（全臺本島，每個行政區一個點）。county、county_and_neighbors、mainland 只用於區域指標的散點圖。說「這附近、這一帶、這裡」用 nearby；說「這個行政區」用 district；說「這個縣市」用 county；說「鄰近縣市」用 county_and_neighbors；說「全臺」用 mainland。「各縣市」或「臺北市與新北市」不是 county（county 只有圖釘所在縣市），要跨縣市比較用 county_and_neighbors 或 mainland。
+scope：nearby（圖釘周圍）、district（圖釘所在行政區）、county（圖釘所在縣市，每個行政區一個點，不含其他縣市）、county_and_neighbors（圖釘所在縣市與相鄰縣市，每個行政區一個點）、mainland（全臺本島，每個行政區一個點）。county、county_and_neighbors、mainland 只用於區域指標的散點圖。新圖未指定範圍時用 nearby（預設圖釘 1 公里），追問只改指定條件。說「這附近、這一帶、這裡、方圓、半徑」用 nearby；說「這個行政區」用 district；說「這個縣市」用 county；說「鄰近縣市」用 county_and_neighbors；說「全臺」用 mainland。「各縣市」或「臺北市與新北市」不是 county（county 只有圖釘所在縣市），要跨縣市比較用 county_and_neighbors 或 mainland。
 grain：year（年）、quarter（季）或 auto。使用者明確說「年度、每年、按年、逐年」時填 year；明確說「季」時填 quarter；沒有指定時填 null，不要填 auto。
 bin_width：直方圖的分組寬度，整數。percent：true 讓直方圖改為占比。
-範例：「畫這個行政區的年度單價走勢」→ kind=line、x=time、y=price_wan_ping、scope=district、grain=year。「畫這附近近五年的單價走勢」→ kind=line、x=time、y=price_wan_ping、scope=nearby，grain 填 null（不指定，由系統決定）。「畫圖釘所在縣市各行政區的年化房價增幅和毛租金報酬率」→ kind=scatter、x=price_cagr、y=gross_rental_yield、scope=county。「畫鄰近縣市各行政區的單價和租金」→ kind=scatter、x=price_wan_ping、y=rent_per_ping、scope=county_and_neighbors。「畫全臺各行政區的單價和租金」→ kind=scatter、x=price_wan_ping、y=rent_per_ping、scope=mainland。「比較這附近與所在行政區的單價」→ kind=bars、x=scope、y=price_wan_ping、scope=nearby。「畫總價直方圖」→ kind=hist、x=total_wan。「各屋型的單價長條圖」→ kind=bars、x=building_type、y=price_wan_ping。
-rent_trend 只指單一位置上「租金和房價的走勢或漲幅」的比較，回答不了。縣市或全臺的租金單價、毛租金報酬率比較是圖表，不是 rent_trend。
+範例：「畫這附近各小區域的年化漲幅和毛租金報酬率」→ kind=scatter、x=price_cagr、y=gross_rental_yield、scope=nearby。「畫這個行政區的年度單價走勢」→ kind=line、x=time、y=price_wan_ping、scope=district、grain=year。「畫這附近近五年的單價走勢」→ kind=line、x=time、y=price_wan_ping、scope=nearby，grain 填 null（不指定，由系統決定）。「畫圖釘所在縣市各行政區的年化房價增幅和毛租金報酬率」→ kind=scatter、x=price_cagr、y=gross_rental_yield、scope=county。「畫鄰近縣市各行政區的單價和租金」→ kind=scatter、x=price_wan_ping、y=rent_per_ping、scope=county_and_neighbors。「畫全臺各行政區的單價和租金」→ kind=scatter、x=price_wan_ping、y=rent_per_ping、scope=mainland。「比較這附近與所在行政區的單價」→ kind=bars、x=scope、y=price_wan_ping、scope=nearby。「畫總價直方圖」→ kind=hist、x=total_wan。「各屋型的單價長條圖」→ kind=bars、x=building_type、y=price_wan_ping。
+rent_trend 只指比較兩條租售時間走勢。附近的租售指標散點圖可以回答。縣市或全臺的租金單價、毛租金報酬率比較是圖表，不是 rent_trend。
 依指定 JSON schema 輸出。"""
 
 
@@ -116,7 +118,6 @@ def given(patch: Patch) -> dict:
 
 HIST_DROPS = ("y", "stat", "grain", "color")  # inherited fields a histogram cannot use
 SCATTER_DROPS = ("stat", "grain", "bin_width", "percent")  # inherited fields a scatter cannot use
-AREA_ONLY_FIELDS = ("price_cagr", "gross_rental_yield", "rent_per_ping")  # regional only; price_wan_ping is valid in both
 
 
 def merge_chart(old: dict | None, new: dict) -> dict:
@@ -138,17 +139,19 @@ def merge_chart(old: dict | None, new: dict) -> dict:
             drops |= {"bin_width", "percent"}
         if old.get("kind") == "line" and inherited.get("color") == "scope":  # leaving a line
             drops.add("color")
-    scope = named.get("scope", old.get("scope"))
-    if scope in AREA_SCOPES and kind == "scatter" and inherited.get("color") != "county":
-        drops.add("color")
-    if "scope" not in named and old.get("scope") in AREA_SCOPES and kind != "scatter":
-        drops.add("scope")  # regional scopes only draw scatters
-        scope = None
+    if old.get("scope") in AREA_SCOPES and kind != "scatter":
+        drops.add("scope")
     for field in drops:
         inherited.pop(field, None)
-    if old.get("scope") in AREA_SCOPES and scope not in AREA_SCOPES:  # changing from a regional scope to a local one
-        inherited = {k: v for k, v in inherited.items() if not (k in ("x", "y") and v in AREA_ONLY_FIELDS)}
+    scope = named.get("scope", inherited.get("scope", "nearby"))
+    if kind != "scatter" or scope == "district":
+        for axis in ("x", "y"):
+            if area_metrics("nearby", inherited.get(axis), None):
+                inherited.pop(axis)
     merged = {**inherited, **named}
+    if kind == "scatter" and area_metrics(scope, merged.get("x"), merged.get("y")):
+        if "color" not in named and (scope == "nearby" or inherited.get("color") != "county"):
+            merged.pop("color", None)
     if "grain" not in named and merged.get("x") != "time":  # grain only applies to a time axis
         merged.pop("grain", None)
     if merged.get("stat") == "count" and "y" not in named:  # a count has no value axis
@@ -159,6 +162,8 @@ def merge_chart(old: dict | None, new: dict) -> dict:
 def merge(query: dict, patch: Patch) -> tuple[dict, list[str]]:
     current = copy.deepcopy(query)
     values = given(patch)
+    if values["radius_m"] is not None and (values["analysis"] or current["analysis"]) == "chart":
+        values["chart"] = {"scope": "nearby", **(values["chart"] or {})}
     for field in DEFAULT_QUERY:
         value = values[field]
         if value is None:
@@ -444,7 +449,8 @@ def chart_finding(chart: dict) -> str:
         share = f"{chart_num(top['y'])}%" if chart["percent"] else f"{fmt(top['n'])} 件"
         return f"最多的區間是 {top['x']}（{share}）。"
     if chart.get("estimate"):
-        return "每點代表一個行政區。租售樣本不同，區域毛租金報酬率僅供初篩。"
+        unit = "方格" if chart["scope"] == "nearby" else "行政區"
+        return f"每點代表一個{unit}。租售樣本不同，區域毛租金報酬率僅供初篩。"
     return "每點代表一筆交易。"
 
 
@@ -476,7 +482,7 @@ def chart_answer(result: dict, query: dict) -> str:
     notes = "".join(note if note.endswith("。") else note + "。" for note in chart["warnings"])
     if chart.get("missing"):
         notes += f"另有 {fmt(chart['missing'])} 筆缺少所需欄位，未納入圖表。"
-    return head + chart_finding(chart) + notes + f"圖表版本 {chart['revision']}。"
+    return head + chart_finding(chart) + notes
 
 
 ANSWERS = {"summary": summary_answer, "trend": trend_answer, "budget": budget_answer,
@@ -561,7 +567,7 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
                     {"label": "季包", "value": f"{result['releases']} 份"}]
             else:
                 sources = [
-                    {"label": "市場", "value": KIND_NAMES[query["kind"]]},
+                    {"label": "市場", "value": "成屋與整戶租賃" if chart.get("estimate") else KIND_NAMES[query["kind"]]},
                     {"label": "季包", "value": f"{result['releases']} 份"},
                     {"label": "座標來源", "value": "MOA 門牌定位"}]
             sample = [{"label": "圖表筆數", "value": chart_count(chart)},
@@ -569,7 +575,6 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
             freshness = [{"label": "季包下載日", "value": result["captured_on"] or "無資料"}]
             if not regional:
                 freshness.append({"label": "座標最後更新", "value": result["points_checked_at"] or "無資料"})
-            freshness.append({"label": "圖表版本", "value": chart["revision"]})
     else:
         spatial, sources, sample, freshness = not_run(), not_run(), not_run(), not_run()
     filters = filter_rows(query, state["changed"], state["touched"], state["patch"], months)
@@ -708,8 +713,15 @@ class Conversation:
                 started = now
         state = self.graph.get_state(config).values
         answered = state["status"] == "answered"
+        chart = dict(state["result"]["chart"]) if answered else {"kind": "none"}
+        revision = chart.pop("revision", None)
+        if revision:
+            thread = hashlib.sha256(thread_id.encode()).hexdigest()[:12]
+            logging.getLogger("uvicorn.error").info(
+                "ask thread_hash=%s turn=%d chart=%s scope=%s chart_revision=%s",
+                thread, state["turn"], chart["kind"], chart["scope"], revision)
         return {"thread_id": thread_id, "turn": state["turn"], "status": state["status"],
                 "answer": state["answer"], "changed": state["changed"], "query": state["current"],
-                "chart": state["result"]["chart"] if answered else {"kind": "none"},
+                "chart": chart,
                 "scopes": state["result"]["scopes"] if answered else None,
                 "evidence": evidence(state, trace)}

@@ -63,6 +63,16 @@ AREA_DIMS = {
     "price_wan_ping": {"萬元": 1, "坪": -1}, "rent_per_ping": {"元": 1, "坪": -1, "月": -1},
 }
 AREA_FORMULA_FIELDS = NUMERIC + tuple(AREA_FIELDS)
+AREA_ONLY_FIELDS = AREA_FIELDS.keys() - FIELDS.keys()
+
+
+def area_metrics(scope: str, x: str | None, y: str | None) -> bool:
+    """Nearby scatter uses individual deals unless either axis needs sales and leases by cell."""
+    return scope in AREA_SCOPES or (scope == "nearby" and any(
+        name in AREA_ONLY_FIELDS for axis in (x, y) for name in re.findall(r"[a-z_]+", axis or "")
+    ))
+
+
 MAX_RESULT = 1e12  # larger formula results are refused rather than sent to the chart
 
 _TOKEN = re.compile(r"(\d+(?:\.\d+)?)|([a-z_]+)|([-+*/()])")
@@ -83,20 +93,21 @@ class ChartRequest(BaseModel):
 
     @model_validator(mode="after")
     def _axis_text(self) -> "ChartRequest":
+        grouped = area_metrics(self.scope, self.x, self.y)
         for text in (self.x, self.y):
             if text is None or text in CATEGORIES or text in NUMERIC:
                 continue
             if text in AREA_FIELDS:
-                if self.scope not in AREA_SCOPES:
-                    raise ValueError(f"「{text}」只能在縣市比較範圍（county、county_and_neighbors、mainland）使用。")
+                if not grouped:
+                    raise ValueError(f"「{text}」請用圖釘附近的小區域或縣市比較。")
                 continue
             node = parse_formula(text, AREA_FORMULA_FIELDS)  # raises ValueError with the reason
             used = _fields_in(node)
-            if self.scope in AREA_SCOPES or any(name not in FIELDS for name in used):
-                if self.scope not in AREA_SCOPES:
-                    raise ValueError(f"「{text}」只能在縣市比較範圍（county、county_and_neighbors、mainland）使用。")
+            if grouped or any(name not in FIELDS for name in used):
+                if not grouped:
+                    raise ValueError(f"「{text}」請用圖釘附近的小區域或縣市比較。")
                 if any(name not in AREA_FIELDS for name in used):
-                    raise ValueError(f"縣市比較的公式只能使用區域欄位（{'、'.join(AREA_FIELDS)}），不能混入成交欄位。")
+                    raise ValueError(f"區域公式只能使用區域欄位（{'、'.join(AREA_FIELDS)}），不能混入成交欄位。")
                 _tree_dims(node, AREA_DIMS, "area")  # refuses + and - across different units
         return self
 
@@ -591,7 +602,7 @@ def _area_node(text: str) -> tuple:
     node = parse_formula(text, AREA_FORMULA_FIELDS)
     used = _fields_in(node)
     if not used or any(name not in AREA_FIELDS for name in used):
-        raise ValueError(f"縣市比較的 x、y 只能是：{'、'.join(AREA_FIELDS)}（可用 + - * / 組合）。")
+        raise ValueError(f"區域比較的 x、y 只能是：{'、'.join(AREA_FIELDS)}（可用 + - * / 組合）。")
     return node
 
 
@@ -605,15 +616,26 @@ def _area_axis(text: str, node: tuple) -> tuple[str, str]:
 
 def _area(con, req: ChartRequest, query: dict, place: dict, *, boundary, years) -> dict:
     if req.kind != "scatter":
-        raise ValueError("縣市、跨縣市與全臺比較只支援散點圖。")
+        raise ValueError("小區域、縣市與全臺比較只支援散點圖。")
     xnode, ynode = _area_node(req.x), _area_node(req.y)
-    if req.color not in (None, "county"):
-        raise ValueError("縣市比較只能用 county 分色。")
     if years is None:
         raise ValueError("完整年份不足，無法比較縣市或區域（至少需要兩個完整年度）。")
-    from app.chart_regions import district_metrics  # local import: the regions module is built separately and may import this package
-
-    records, exclusions, sql = district_metrics(con, query, place, req.scope, years[0], years[1], boundary)
+    grid = req.scope == "nearby"
+    if grid:
+        from app.chart_regions import GRID_CELL_M, grid_metrics
+        if req.color:
+            raise ValueError("附近方格可能跨行政區，請取消分色。")
+        records, exclusions, sql = grid_metrics(con, query, place, *years)
+        radius = query["radius_m"]
+        distance = "1 公里" if radius == 1000 else f"{radius} 公尺"
+        scope_label = f"圖釘 {distance}內，每格 {GRID_CELL_M} 公尺見方"
+    else:
+        from app.chart_regions import district_metrics
+        if req.color not in (None, "county"):
+            raise ValueError("縣市比較只能用 county 分色。")
+        records, exclusions, sql = district_metrics(con, query, place, req.scope, *years, boundary)
+        scope_label = {"county": place["county"], "county_and_neighbors": f"{place['county']}與鄰近縣市",
+                       "mainland": "全臺本島"}[req.scope]
     x_label, x_unit = _area_axis(req.x, xnode)
     y_label, y_unit = _area_axis(req.y, ynode)
     rows, missing, formula_excluded = [], 0, []
@@ -621,21 +643,24 @@ def _area(con, req: ChartRequest, query: dict, place: dict, *, boundary, years) 
         try:
             x_value, y_value = _evaluate(xnode, record), _evaluate(ynode, record)
         except _Undefined as reason:
-            formula_excluded.append({"county": record["county"], "town": record["town"], "reason": str(reason)})
+            region = {"label": record["label"]} if grid else {"county": record["county"], "town": record["town"]}
+            formula_excluded.append({**region, "reason": str(reason)})
             continue
         if x_value is None or y_value is None:
             missing += 1
             continue
-        county, town = record["county"], record["town"]
+        county, town = record.get("county"), record.get("town")
         rows.append({"x": x_value, "y": y_value, "n": int(record["n_end"]),
                      "color": county if req.color else None,
-                     "label": county if town == county else f"{county}{town}",
+                     "label": record["label"] if grid else county if town == county else f"{county}{town}",
                      "selected": bool(record["selected"]), "n_start": record["n_start"],
                      "n_end": record["n_end"], "n_rent": record["n_rent"],
                      "flag": "估計值，非預測" + ("；n<20" if min(record["n_start"], record["n_end"], record["n_rent"]) < MIN_SAMPLE_N else "")})
-    scope_label = {"county": place["county"], "county_and_neighbors": f"{place['county']}與鄰近縣市",
-                   "mainland": "全臺本島"}[req.scope]
     warnings = ["統計推估（估計值），非預測，不構成鑑價。"]
+    if grid:
+        warnings.append(f"只算半徑內已定位的交易。每格期初、期末成屋與期末租約各需 {MIN_SAMPLE_N} 筆。")
+        if not rows:
+            warnings.append("沒有可繪製的方格。" + ("可展開未納入的區域查看原因。" if exclusions else ""))
     if missing:
         warnings.append(f"{missing} 個區域缺少所選指標，未列入散點。")
     if xnode[0] != "field" or ynode[0] != "field":
@@ -659,7 +684,9 @@ def create_chart(con, req: ChartRequest, query: dict, place: dict, today: date, 
     _check(req)
     radius = int(query["radius_m"])
     district = place["town"] if place["town"] == place["county"] else f"{place['county']}{place['town']}"
-    if req.scope in AREA_SCOPES:
+    if area_metrics(req.scope, req.x, req.y):
+        if market != "resale":
+            raise ValueError("小區域與縣市比較只支援成屋搭配整戶租賃。")
         body = _area(con, req, query, place, boundary=boundary, years=years)
         return _safe({"kind": req.kind, "scope": req.scope, "market": market, "stat": None,
                       "percent": req.percent, **body})

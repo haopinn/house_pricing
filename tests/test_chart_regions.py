@@ -10,8 +10,8 @@ import pytest
 from shapely import box
 
 from app import chart_regions
-from app.analysis_query import DEAL_SCHEMA
-from app.chart_regions import complete_years, district_metrics
+from app.analysis_query import DEAL_SCHEMA, EXCLUDED_SCHEMA, MEMBER_SCHEMA, POINT_SCHEMA, DealBook, open_connection
+from app.chart_regions import complete_years, district_metrics, grid_metrics
 
 TODAY = date(2026, 12, 13)
 ALL = ["apartment", "midrise", "highrise"]
@@ -239,3 +239,84 @@ def test_non_season_paths_are_ignored_and_one_year_is_not_enough(columns_ok):
     rents = sold([2024])
     assert complete_years(mains, rents, TODAY, 60) is None
     assert complete_years(mains + sold([2025]), rents, TODAY, 60) is None   # 2025 has no rent: still one end year
+
+
+# ---------- grid metrics (500 m cells inside the pin's circle) ----------
+
+GRID_PIN = {"x": 0.0, "y": 0.0, "county": "臺北市", "town": "信義區"}   # cell (0, 0)
+GRID_QUERY = {"building_types": ALL, "radius_m": 1000}
+RECORD_KEYS = {"label", "price_cagr", "gross_rental_yield", "price_wan_ping", "rent_per_ping",
+               "n_start", "n_end", "n_rent", "selected"}
+
+
+def located(x, y, county, town, year, price, n, kind="resale", building="highrise"):
+    """n deals at one point. Returns (deal rows, member rows, point rows) for open_connection."""
+    deals, members, points = [], [], []
+    for _ in range(n):
+        deal_id = next(_IDS)
+        row_id = f"row-{deal_id}"
+        deals.append({"deal_id": deal_id, "county": county, "town": town, "building_type": building,
+                      "trade_date": date(year, 6, 1), "total_wan": 1000.0, "price_wan_ping": float(price),
+                      "area_ping": 30.0, "rooms": 3, "age_years": 10.0, "kind": kind})
+        members.append({"deal_id": deal_id, "release": "sha256-grid", "row_id": row_id})
+        points.append({"release": "sha256-grid", "row_id": row_id, "x": float(x), "y": float(y)})
+    return deals, members, points
+
+
+def sample(x, y, county, town, start_price, end_price, n=20):
+    """n resale deals in 2023 and 2025 and n rents in 2025 at one point."""
+    return [located(x, y, county, town, 2023, start_price, n), located(x, y, county, town, 2025, end_price, n),
+            located(x, y, county, town, 2025, 0.1, n, kind="rent")]
+
+
+def connect_located(batches):
+    parts = [part for batch in batches for part in batch]
+    book = DealBook(deals=pl.DataFrame([d for p in parts for d in p[0]], schema=DEAL_SCHEMA),
+                    members=pl.DataFrame([m for p in parts for m in p[1]], schema=MEMBER_SCHEMA),
+                    excluded=pl.DataFrame(schema=EXCLUDED_SCHEMA), releases=1, captured_on=None)
+    points = pl.DataFrame([q for p in parts for q in p[2]], schema=POINT_SCHEMA)
+    return open_connection(book, points)
+
+
+def test_grid_cells_get_relative_labels_and_the_circle_selects_them():
+    con = connect_located([sample(100, 100, "臺北市", "信義區", 100, 121),   # pin cell
+                           sample(600, 100, "臺北市", "大安區", 100, 121),   # 608 m, cell east of the pin
+                           sample(0, 500, "臺北市", "信義區", 100, 121),     # exactly 500 m north
+                           sample(800, 800, "臺北市", "信義區", 100, 121),   # 1131 m: outside
+                           sample(1001, 0, "臺北市", "信義區", 100, 121)])   # 1001 m: outside
+    records, exclusions, sql = grid_metrics(con, GRID_QUERY, GRID_PIN, 2023, 2025)
+    assert exclusions == []
+    assert {r["label"]: r["selected"] for r in records} == {"圖釘所在格": True, "東 1 格": False, "北 1 格": False}
+    for record in records:
+        assert set(record) == RECORD_KEYS                       # no county, town or coordinates
+        assert record["price_cagr"] == pytest.approx(10)
+        assert record["gross_rental_yield"] == pytest.approx(120 / 121)
+        assert record["price_wan_ping"] == pytest.approx(121)   # 萬元/坪
+        assert record["rent_per_ping"] == pytest.approx(1000)   # 元/坪/月
+        assert (record["n_start"], record["n_end"], record["n_rent"]) == (20, 20, 20)
+    assert [entry["name"] for entry in sql] == ["grid_deals"]
+    assert con.execute(sql[0]["sql"], sql[0]["params"]).fetchall()   # replays
+
+
+def test_radius_is_inclusive_and_the_circle_clips_cells_across_districts():
+    con = connect_located([sample(1000, 0, "臺北市", "信義區", 100, 121),   # exactly 1000 m: inside
+                           sample(1001, 0, "臺北市", "信義區", 100, 121),   # same cell, 1001 m: clipped
+                           sample(600, 600, "臺北市", "信義區", 100, 121),  # 849 m: inside
+                           sample(510, 510, "臺北市", "大安區", 100, 121),  # 721 m, other district, same cell
+                           sample(900, 900, "臺北市", "大安區", 100, 121)])  # 1273 m, same cell: clipped
+    records, exclusions, _sql = grid_metrics(con, GRID_QUERY, GRID_PIN, 2023, 2025)
+    assert exclusions == []
+    by_label = {r["label"]: r for r in records}
+    assert set(by_label) == {"東 2 格", "東 1 格、北 1 格"}
+    assert by_label["東 2 格"]["n_start"] == 20
+    assert by_label["東 1 格、北 1 格"]["n_start"] == 40      # both districts' inside deals, no outside ones
+
+
+def test_a_cell_with_nineteen_deals_is_excluded_with_its_counts():
+    con = connect_located([[located(100, 100, "臺北市", "信義區", 2023, 100, 19),
+                            located(100, 100, "臺北市", "信義區", 2025, 121, 19),
+                            located(100, 100, "臺北市", "信義區", 2025, 0.1, 19, kind="rent")]])
+    records, exclusions, _sql = grid_metrics(con, GRID_QUERY, GRID_PIN, 2023, 2025)
+    assert records == []
+    assert exclusions == [{"label": "圖釘所在格", "reason": "insufficient_sample",
+                           "counts": {"n_start": 19, "n_end": 19, "n_rent": 19}}]

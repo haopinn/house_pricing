@@ -29,7 +29,7 @@ def test_panel_markup(page):
     for removed in ("pin-form", "pin-center", "用地圖中心", "近五年的成交", "送出查詢"):
         assert removed not in html
     overview = panel[panel.index('id="pin-overview"'):]     # shown by itself once a pin is placed
-    for kept in ('id="pin-summary"', 'id="pin-chart"', 'id="pin-quarters"', "落釘範圍季度統計"):
+    for kept in ('id="pin-summary"', 'id="pin-chart"', 'id="pin-years"', "年度"):
         assert kept in overview
     assert re.search(r'<p[^>]*id="pin-status"[^>]*role="status"', panel) and "非正式鑑價" in panel
     textarea = re.search(r'<textarea[^>]*id="ask-input"[^>]*>', panel).group()
@@ -65,8 +65,7 @@ def test_rows_chart_contract(page):
     assert "Array.isArray(chart.rows)" in script and "askRowsFigure" in script
     for kept in ("chart.series", "chart.bins", "chart.groups", "chart.points", "ASK_CHARTS"):
         assert kept in script
-    # The revision shown in the figure is the one the answer prints; a gap is never plotted as zero.
-    assert "chart.revision" in script and "樣本不足" in script
+    assert "chart.revision" not in script and "樣本不足" in script
     assert "open = false" in script and "chart.excluded" in script
     for name in ("phase-path.md", "north-star.md"):
         assert "create_chart" in (Path(__file__).resolve().parents[1] / "docs" / name).read_text(encoding="utf-8")

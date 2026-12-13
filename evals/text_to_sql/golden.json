@@ -358,6 +358,23 @@
      }
     }
    }
+  },
+  {
+   "id": "chart-11",
+   "question": "畫圖釘一公里內各小區域的房價年化漲幅與毛租金報酬率散點圖",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "radius_m": 1000,
+     "chart": {
+      "kind": "scatter",
+      "x": "price_cagr",
+      "y": "gross_rental_yield",
+      "scope": "nearby"
+     }
+    }
+   }
   }
  ],
  "dialogues": [

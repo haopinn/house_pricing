@@ -625,14 +625,12 @@ ANALYSES = {"summary": _summary, "trend": _trend, "budget": _budget, "by_type": 
 
 def _chart(con, query: dict, place: dict, today: date, *, boundary, years) -> tuple[dict, list[dict]]:
     """The general chart tool on the analysis connection. Its SQL entries are the chart's own evidence."""
-    from app.charts import AREA_SCOPES, ChartRequest, create_chart  # local import: charts imports this module
+    from app.charts import ChartRequest, create_chart  # local import: charts imports this module
     if query.get("chart") is None:
         raise ValueError("chart analysis needs a chart spec")
     req = ChartRequest.model_validate(query["chart"])
-    if req.scope in AREA_SCOPES and query.get("kind", "resale") != "resale":
-        raise ValueError("縣市與區域比較只支援成屋。")
     chart = create_chart(con, req, query, place, today, boundary=boundary, years=years)
-    # Content digest: the same chart revision is shown in the answer and in the evidence.
+    # The question log records this digest without logging the question or coordinates.
     chart["revision"] = hashlib.sha256(json.dumps(chart, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
     return chart, chart["sql"]
 
@@ -661,7 +659,10 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
                              "total_p75": total_p75, "flag": "樣本不足" if n < MIN_SAMPLE_N else None}
             if last is not None:
                 latest.append(last)
-        chart_scope = "nearby" if scopes["nearby"]["n"] >= MIN_SAMPLE_N else "district"
+        # The fixed total/age charts also keep thin nearby samples. Only the legacy
+        # summaries can show the labelled district when no transaction has a point.
+        minimum = 1 if analysis in ("total_hist", "age_price") else MIN_SAMPLE_N
+        chart_scope = "nearby" if scopes["nearby"]["n"] >= minimum else "district"
         extra: dict[str, Any] = {}  # analysis-specific keys, merged into the result below
         if analysis == "chart":  # same connection as the other results: no second read of the deals
             chart, entries = _chart(con, query, place, today, boundary=boundary, years=years)
@@ -714,8 +715,9 @@ class LiveAnalysis:
         book = self._book(today)
         points, epoch = read_points(self._state)
         years = None
-        from app.charts import AREA_SCOPES  # local imports: charts imports this module
-        if query.get("analysis") == "chart" and (query.get("chart") or {}).get("scope") in AREA_SCOPES:
+        from app.charts import area_metrics
+        spec = query.get("chart") or {}
+        if query.get("analysis") == "chart" and area_metrics(spec.get("scope", "nearby"), spec.get("x"), spec.get("y")):
             # complete calendar years, needed only by regional comparisons
             from app.chart_regions import complete_years
             years = complete_years(self._mains, self._rents, today, int(query["months"]))

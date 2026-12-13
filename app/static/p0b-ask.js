@@ -801,7 +801,7 @@
     const excluded = chart.excluded || [];
     if (!excluded.length) return [];
     const rows = excluded.map((item) => [
-      item.town === item.county ? item.county : `${item.county}${item.town}`,
+      item.label ?? (item.town === item.county ? item.county : `${item.county}${item.town}`),
       Object.hasOwn(ASK_REASONS, item.reason) ? ASK_REASONS[item.reason] : '未納入（原因未註明）',
       askCell(item.counts?.n_start), askCell(item.counts?.n_end), askCell(item.counts?.n_rent),
     ]);
@@ -809,7 +809,7 @@
   }
 
   function askScatterDetails(chart) {
-    const area = chart.rows.some((row) => row.label != null);
+    const area = chart.estimate;
     const xHead = askAxisLabel(chart.x_label, chart.x_unit);
     const yHead = askAxisLabel(chart.y_label, chart.y_unit);
     const parts = area
@@ -830,13 +830,12 @@
     scatter: { draw: askRowsScatter, details: askScatterDetails },
   };
 
-  // Every rows chart gets a figure with the same parts: title, drawing or note, meta, details table, revision.
+  // Every rows chart gets a figure with the same parts: title, drawing or note, meta and details table.
   function askRowsFigure(chart) {
     if (!Object.hasOwn(ASK_ROWS, chart.kind)) return null;
     const { draw, details } = ASK_ROWS[chart.kind];
     const figure = askEl('figure', null, 'ask-chart');
     figure.append(askEl('figcaption', chart.title), ...draw(chart), ...askRowsMeta(chart), ...details(chart));
-    figure.append(askEl('p', `圖表版本 ${chart.revision}`, 'ask-revision'));
     return figure;
   }
 

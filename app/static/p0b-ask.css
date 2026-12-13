@@ -24,7 +24,6 @@
 .ask-plot text { font-family: inherit; }
 .ask-chart details { margin-block-start: .25rem; font-size: .75rem; }
 .ask-chart .ask-meta { margin: .2rem 0 0; font-size: .75rem; color: #465853; overflow-wrap: anywhere; }
-.ask-revision { margin: .25rem 0 0; font-size: .7rem; color: #465853; overflow-wrap: anywhere; }
 .ask-hint { margin: .3rem 0 0; font-size: .78rem; color: #465853; }
 .ask-chart summary, .ask-evidence summary { cursor: pointer; }
 .ask-table { overflow-x: auto; }

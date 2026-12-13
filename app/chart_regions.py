@@ -1,11 +1,11 @@
-"""Regional metrics for the pin chart's county comparison (scatter of county, county-and-neighbors or mainland towns).
+"""Investment scatter metrics for 500 m cells near the pin or administrative districts.
 
-Every number is computed by parameterised DuckDB SQL over the cleaned `deals` table, which includes deals without a
-coordinate. Deals are never joined to the pin's address. Prices stay in 萬元/坪 until the output, where rent is
-converted to 元/坪/月. The returned `sql` entries replay the numbers.
+Cells use located deals inside the circle. Districts include sales and rents without coordinates.
+Both use 萬元/坪 internally and report rent in 元/坪/月. Each result carries its parameterised SQL.
 """
 from __future__ import annotations
 
+import math
 import re
 from collections import defaultdict
 from datetime import date
@@ -54,6 +54,33 @@ SELECT county, town,
     count(*) FILTER (WHERE year(trade_date) = $end_year AND price_wan_ping <= 0) AS nonpositive
 FROM rents
 GROUP BY county, town"""
+
+
+# Grid: located resale at both endpoint years and located rent at the end year, inside the circle, grouped by
+# stable 500 m squares. Administrative boundaries are ignored. Nonpositive prices are counted, not medianed.
+GRID_CELL_M = 500
+GRID = f"""WITH pinned AS (
+    SELECT CAST(floor(x / {GRID_CELL_M}) AS BIGINT) AS cx,
+           CAST(floor(y / {GRID_CELL_M}) AS BIGINT) AS cy,
+           kind, price_wan_ping, trade_date
+    FROM located_deals
+    WHERE x IS NOT NULL
+      AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
+      AND list_contains($types, building_type)
+      AND ((kind = 'resale' AND year(trade_date) IN ($start_year, $end_year))
+           OR (kind = 'rent' AND year(trade_date) = $end_year))
+)
+SELECT cx, cy,
+    count(*) FILTER (WHERE kind = 'resale' AND year(trade_date) = $start_year AND price_wan_ping > 0) AS n_start,
+    quantile_cont(price_wan_ping, 0.5) FILTER (WHERE kind = 'resale' AND year(trade_date) = $start_year AND price_wan_ping > 0) AS first_median,
+    count(*) FILTER (WHERE kind = 'resale' AND year(trade_date) = $end_year AND price_wan_ping > 0) AS n_end,
+    quantile_cont(price_wan_ping, 0.5) FILTER (WHERE kind = 'resale' AND year(trade_date) = $end_year AND price_wan_ping > 0) AS last_median,
+    count(*) FILTER (WHERE kind = 'rent' AND price_wan_ping > 0) AS n_rent,
+    quantile_cont(price_wan_ping, 0.5) FILTER (WHERE kind = 'rent' AND price_wan_ping > 0) AS rent_median,
+    count(*) FILTER (WHERE price_wan_ping <= 0) AS nonpositive
+FROM pinned
+GROUP BY cx, cy
+ORDER BY cx, cy"""
 
 
 # ---------- complete years for the chart window ----------
@@ -179,6 +206,21 @@ def _reason(stats: dict) -> str | None:
     return None
 
 
+def _counts(cell: dict) -> dict:
+    return {"n_start": cell["n_start"], "n_end": cell["n_end"], "n_rent": cell["n_rent"]}
+
+
+def _figures(cell: dict, start_year: int, end_year: int, selected: bool) -> dict:
+    # 萬元/坪 for prices and monthly rent; 1 萬 = 10,000 元; yield = annual rent (×12) / price, in percent.
+    return {
+        "price_cagr": 100 * ((cell["last"] / cell["first"]) ** (1 / (end_year - start_year)) - 1),
+        "gross_rental_yield": 1200 * cell["rent"] / cell["last"],
+        "price_wan_ping": cell["last"],
+        "rent_per_ping": cell["rent"] * 10_000,
+        **_counts(cell), "selected": selected,
+    }
+
+
 def district_metrics(con, query: dict, place: dict, scope: str, start_year: int, end_year: int,
                      boundary: Boundary | None) -> tuple[list[dict], list[dict], list[dict]]:
     """Return (records, exclusions, sql_entries) for every county-town region in the scope.
@@ -211,17 +253,46 @@ def district_metrics(con, query: dict, place: dict, scope: str, start_year: int,
         cell = stats[key]
         reason = _reason(cell)
         if reason is not None:
-            counts = {"n_start": cell["n_start"], "n_end": cell["n_end"], "n_rent": cell["n_rent"]}
-            exclusions.append({"county": county, "town": town, "reason": reason, "counts": counts})
+            exclusions.append({"county": county, "town": town, "reason": reason, "counts": _counts(cell)})
             continue
-        # 萬元/坪 for prices and monthly rent; 1 萬 = 10,000 元; yield = annual rent (×12) / price, in percent.
-        records.append({
-            "county": county, "town": town,
-            "price_cagr": 100 * ((cell["last"] / cell["first"]) ** (1 / (end_year - start_year)) - 1),
-            "gross_rental_yield": 1200 * cell["rent"] / cell["last"],
-            "price_wan_ping": cell["last"],
-            "rent_per_ping": cell["rent"] * 10_000,
-            "n_start": cell["n_start"], "n_end": cell["n_end"], "n_rent": cell["n_rent"],
-            "selected": key == selected,
-        })
+        records.append({"county": county, "town": town,
+                        **_figures(cell, start_year, end_year, key == selected)})
     return records, exclusions, [sale_entry, rent_entry]
+
+
+def _grid_label(dx: int, dy: int) -> str:
+    """Traditional Chinese name of a cell from the pin's cell: 圖釘所在格, or 東 1 格、南 2 格 (east, north, ...)."""
+    if dx == 0 and dy == 0:
+        return "圖釘所在格"
+    parts = []
+    if dx:
+        parts.append(f"{'東' if dx > 0 else '西'} {abs(dx)} 格")
+    if dy:
+        parts.append(f"{'北' if dy > 0 else '南'} {abs(dy)} 格")
+    return "、".join(parts)
+
+
+def grid_metrics(con, query: dict, place: dict, start_year: int, end_year: int) -> tuple[list[dict], list[dict], list[dict]]:
+    """Return (records, exclusions, sql_entries) for every observed 500 m cell inside the pin's circle.
+
+    Cells ignore administrative boundaries and carry no county, town or coordinates; each is named by its offset
+    from the pin's cell. Thresholds, units and formulas are the same as district_metrics.
+    """
+    if end_year <= start_year:
+        raise ValueError("結束年必須晚於起始年。")
+    px, py = float(place["x"]), float(place["y"])
+    params = {"px": px, "py": py, "radius_m": float(query["radius_m"]), "types": list(query["building_types"]),
+              "start_year": start_year, "end_year": end_year}
+    rows, entry = _run(con, "grid_deals", GRID, params)
+    pin = (math.floor(px / GRID_CELL_M), math.floor(py / GRID_CELL_M))
+    records, exclusions = [], []
+    for cx, cy, n_start, first, n_end, last, n_rent, rent, nonpositive in rows:
+        cell = {"n_start": n_start, "first": first, "n_end": n_end, "last": last,
+                "n_rent": n_rent, "rent": rent, "nonpositive": nonpositive}
+        label = _grid_label(cx - pin[0], cy - pin[1])
+        reason = _reason(cell)
+        if reason is not None:
+            exclusions.append({"label": label, "reason": reason, "counts": _counts(cell)})
+            continue
+        records.append({"label": label, **_figures(cell, start_year, end_year, (cx, cy) == pin)})
+    return records, exclusions, [entry]

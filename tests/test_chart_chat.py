@@ -1,4 +1,6 @@
 """Multi-turn chart regression tests for the pin chat: create_chart runs inside analyze on the same connection."""
+import re
+
 import pytest
 
 from app.charts import ChartRequest
@@ -15,7 +17,7 @@ def nodes(reply):
 def test_year_chart_then_one_year_follow_up_is_quarterly():
     chat, _ = talk(patch(analysis="chart", chart=LINE, months=60), patch(months=12))
     first = chat.ask(None, "畫年度單價走勢", LON, LAT)
-    assert first["chart"]["grain"] == "year" and first["chart"]["revision"]
+    assert first["chart"]["grain"] == "year"
     assert nodes(first) == ["interpret", "merge", "create_chart", "respond"]
     second = chat.ask(first["thread_id"], "改近一年", LON, LAT)
     assert second["chart"]["grain"] == "quarter" and second["status"] == "answered"
@@ -81,16 +83,19 @@ def test_forecast_chart_is_refused_as_unsupported():
     assert "不預測未來價格" in reply["answer"]
 
 
-def test_chart_evidence_names_its_scope_period_and_revision():
+def test_chart_evidence_keeps_scope_and_logs_revision_privately(caplog):
+    caplog.set_level("INFO", logger="uvicorn.error")
     chat, _ = talk(patch(analysis="chart", chart=LINE, months=60))
     reply = chat.ask(None, "畫年度單價走勢", LON, LAT)
-    revision = reply["chart"]["revision"]
-    assert f"圖表版本 {revision}" in reply["answer"]
+    log = next(record.getMessage() for record in caplog.records if "chart_revision=" in record.getMessage())
+    assert re.search(r"turn=1 chart=line scope=district chart_revision=[0-9a-f]{12}$", log)
+    assert not any(value in log for value in ("畫年度單價走勢", reply["thread_id"], str(LON), str(LAT)))
+    assert "revision" not in reply["chart"] and "圖表版本" not in reply["answer"]
     scope = {item["label"]: item["value"] for item in section(reply, "Spatial Scope")["items"]}
     assert scope["圖表範圍"] == reply["chart"]["scope_label"] and "圖釘" not in scope
     assert scope["半徑"] == "不適用（範圍不是圖釘周圍）"
     freshness = {item["label"]: item["value"] for item in section(reply, "Data Freshness")["items"]}
-    assert freshness["圖表版本"] == revision
+    assert "圖表版本" not in freshness
     assert any(entry["name"] == "time" for entry in section(reply, "Generated SQL")["sql"])
 
 
@@ -211,3 +216,54 @@ def test_scope_comparison_names_both_scopes_even_when_asked_for_district():
     assert "圖釘周圍 1 公里 與 臺北市信義區（有座標）" in chart_answer(result, query)
     spatial = items_of(evidence_of(query, result), "Spatial Scope")
     assert spatial["圖表範圍"] == "圖釘周圍 1 公里 與 臺北市信義區（有座標）" and spatial["選取圖釘"]
+
+
+@pytest.mark.parametrize("spec", [
+    {"kind": "line", "x": "time", "y": "price_wan_ping"},
+    {"kind": "bars", "x": "building_type", "stat": "count"},
+    {"kind": "hist", "x": "total_wan"},
+    {"kind": "scatter", "x": "area_ping", "y": "total_wan"},
+])
+def test_unspecified_chart_scope_stays_within_pin_even_for_thin_samples(spec):
+    chat, _ = talk(patch(analysis="chart", chart=spec, months=12), patch(radius_m=500))
+    first = chat.ask(None, "畫圖", LON, LAT)
+    second = chat.ask(first["thread_id"], "縮小到五百公尺", LON, LAT)
+    for reply, count, radius in [(first, 3, "1 公里"), (second, 2, "500 公尺")]:
+        chart = reply["chart"]
+        assert chart["scope"] == "nearby" and chart["n"] == count
+        assert radius in chart["scope_label"] and radius in reply["answer"]
+
+
+def test_radius_after_county_comparison_keeps_metrics_and_uses_local_grid(monkeypatch):
+    from datetime import date
+    from app import analysis_query, chart_regions
+    from test_analysis_query import PLACE, X, Y, book, deal, points
+
+    rows, located = [], []
+    for distance in (10, 750):
+        for year, price, market in [(2023, 100, "resale"), (2025, 121, "resale"), (2025, 0.1, "rent")]:
+            for _ in range(20):
+                i = len(rows) + 1
+                rows.append(deal(i, "大安區", "highrise", date(year, 2, 1), 30 * price, price, market=market))
+                located.append(("r1", str(i), X + distance, Y))
+    data = book(rows, ())
+    monkeypatch.setattr(analysis_query, "locate_pin", lambda *_: PLACE)
+    monkeypatch.setattr(analysis_query, "read_points", lambda *_: (points(located), None))
+    monkeypatch.setattr(analysis_query.LiveAnalysis, "_book", lambda *_: data)
+    monkeypatch.setattr(chart_regions, "complete_years", lambda *_: (2023, 2025))
+    live = analysis_query.LiveAnalysis([], [], "unused", None)
+    spec = {**REGIONAL["chart"], "color": "county"}
+    chat, _ = talk(patch(analysis="chart", chart=spec), patch(radius_m=1000), patch(radius_m=500), query=live)
+    district = chat.ask(None, "本縣市各區分色", LON, LAT)
+    assert district["chart"]["n"] == 1 and district["chart"]["scope"] == "county"
+    nearby = chat.ask(district["thread_id"], "改看一公里", LON, LAT)
+    assert nearby["chart"]["n"] == 2 and "方格" in nearby["answer"]
+    assert "color" not in nearby["query"]["chart"]
+    assert all(r["x"] == pytest.approx(10) and r["y"] == pytest.approx(120 / 121) for r in nearby["chart"]["rows"])
+    assert section(nearby, "Generated SQL")["sql"][0]["name"] == "grid_deals"
+    sections = {s["title"]: s for s in nearby["evidence"]}
+    sources = items_of(sections, "Data Sources & Tables")
+    assert sources["市場"] == "成屋與整戶租賃" and sources["座標來源"] == "MOA 門牌定位"
+    assert items_of(sections, "Spatial Scope")["半徑"] == "1 公里"
+    smaller = chat.ask(nearby["thread_id"], "再縮小到五百公尺", LON, LAT)
+    assert smaller["chart"]["n"] == 1 and smaller["chart"]["rows"][0]["selected"]

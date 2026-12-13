@@ -143,7 +143,7 @@ def test_scope_colour_is_refused_outside_line_charts():
 
 
 def test_area_fields_are_refused_at_local_grain_and_unknown_fields_are_helpful():
-    with pytest.raises(ValueError, match="只能在縣市比較範圍"):
+    with pytest.raises(ValueError, match="請用圖釘附近的小區域或縣市比較"):
         build({"kind": "scatter", "x": "price_cagr", "y": "total_wan", "scope": "district"})
     with pytest.raises(ValueError, match="公式不能使用「bogus」"):
         build({"kind": "scatter", "x": "area_ping", "y": "total_wan / bogus", "scope": "district"})
@@ -217,7 +217,7 @@ def test_request_shape_is_strict():
     ({"kind": "bars", "x": "building_type", "y": "total_wan", "stat": "count"}, "統計為筆數時不需要 y"),
     ({"kind": "scatter", "x": "area_ping", "y": "total_wan + age_years"}, "單位不同"),
     ({"kind": "scatter", "x": "area_ping", "y": "total_wan - area_ping"}, "單位不同"),
-    ({"kind": "scatter", "x": "area_ping", "y": "total_wan", "scope": "county"}, "縣市比較的 x、y 只能是"),
+    ({"kind": "scatter", "x": "area_ping", "y": "total_wan", "scope": "county"}, "區域比較的 x、y 只能是"),
     ({"kind": "line", "x": "time", "y": "total_wan", "scope": "mainland"}, "只支援散點圖"),
 ])
 def test_incompatible_combinations_fail_with_a_chinese_reason(req, message):
@@ -297,7 +297,7 @@ def test_regional_formulas_are_accepted_and_evaluated_per_region():
     ("price_cagr - area_ping", "county", "不能混入成交欄位"),
     ("price_cagr - rent_per_ping", "county", "單位不同"),             # % minus 元/坪/月
     ("price_cagr + price_wan_ping", "county", "單位不同"),            # % plus 萬元/坪
-    ("price_cagr - gross_rental_yield", "district", "只能在縣市比較範圍"),
+    ("price_cagr - gross_rental_yield", "district", "請用圖釘附近的小區域或縣市比較"),
 ])
 def test_regional_formulas_refuse_wrong_grain_and_incompatible_units(x, scope, message):
     with pytest.raises(ValueError, match=message):
@@ -320,3 +320,19 @@ def test_regional_formula_result_above_the_display_limit_is_refused():
     with pytest.raises(ValueError, match="超過顯示上限"):
         build_regions({"kind": "scatter", "scope": "county", "x": "price_cagr",
                        "y": "price_wan_ping * 1000000 * 1000000"}, *groups)
+
+
+def test_nearby_investment_scatter_omits_thin_cells_without_district_substitution():
+    req = {"kind": "scatter", "x": "price_cagr", "y": "gross_rental_yield"}
+    result = build(req, years=(2023, 2025), months=60)
+    assert result["n"] == 0 and result["scope"] == "nearby"
+    assert result["excluded"][0]["reason"] == "insufficient_sample"
+    assert result["excluded"][0]["label"] == "圖釘所在格"
+    assert any("沒有可繪製的方格" in note for note in result["warnings"])
+
+
+@pytest.mark.parametrize("analysis", ["total_hist", "age_price"])
+def test_fixed_charts_keep_small_nearby_samples(analysis):
+    from test_analysis_query import run
+    result = run(analysis=analysis)
+    assert result["chart"]["scope"] == "nearby"
