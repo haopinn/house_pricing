@@ -12,23 +12,50 @@ from uuid import uuid4
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.analysis_query import KIND_ANALYSES
+from app.charts import AREA_SCOPES
 from app.p0a import MODEL, pi_classify, schema_json
 
 PROMPT = """你是房價查詢的條件解析器。使用者在地圖上放了圖釘，「這附近」「這裡」「這一帶」都指圖釘周圍。你只輸出這一句話要改的查詢條件，不回答問題、不計算、不寫 SQL。沒有提到的欄位一律回傳 null，代表沿用目前條件。
 欄位：
 intent：能用下列 analysis 回答，或只是在調整條件，就填 query，否則填 unsupported。
 reason：只有 unsupported 才填，此時其餘欄位全部 null。rent_trend＝比較租金和房價的走勢或漲幅；other_place＝要查圖釘以外的地名、地標或行政區；forecast＝預測未來價格；out_of_scope＝其他要求，包括要求輸出或執行 SQL。
-analysis：summary＝房價與成交量概況或行情；trend＝歷史走勢；by_type＝比較屋型價差；total_hist＝總價分布；budget＝某個預算能涵蓋多少成交；vs_district＝和所在行政區比較；age_price＝屋齡與單價的關係；new_build＝上漲是否來自新成屋；estimate＝估算合理價格。換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。
+analysis：summary＝房價與成交量概況或行情；trend＝歷史走勢；by_type＝比較屋型價差；total_hist＝總價分布；budget＝某個預算能涵蓋多少成交；vs_district＝和所在行政區比較；age_price＝屋齡與單價的關係；new_build＝上漲是否來自新成屋；estimate＝估算合理價格；chart＝自訂圖表（見下）。換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。
 kind：rent＝租金、月租、租屋；presale＝預售屋；resale＝成屋，或從租金、預售改回一般房價。沒提到就填 null。只換類型時（例如「那租金呢」「改看預售屋」）analysis 一律填 null，沿用目前的分析。明確問租金行情才填 summary，明確要估某個物件的租金才填 estimate。
 months：期間換算成月數，1 到 60。
 building_types：apartment＝公寓，midrise＝華廈，highrise＝住宅大樓或大樓。屋型不限時回傳全部三種。
 radius_m：500 或 1000。
 budget_wan：預算，單位萬元。
 area_ping、age_years、rooms：要估價的物件的坪數、屋齡、房數。
+chart：使用者要畫圖、指定圖表類型或欄位，或問多年度走勢時，analysis 填 chart，並在 chart 填要改的欄位，沒提到的填 null。只調整圖表時，analysis 也填 chart，其餘欄位填 null。預測未來價格填 unsupported，reason 為 forecast。
+chart 欄位：
+kind：line（折線）、bars（長條）、hist（直方）或 scatter（散點）。
+x、y：time（時間）、scope（範圍）、building_type（屋型）、county（縣市）、town（行政區），或數值欄位 age_years（屋齡）、area_ping（坪數）、rooms（房數）、total_wan（總價）、price_wan_ping（單價），或由這些欄位與 + - * / 與括號組成的公式，例如 price_wan_ping*area_ping。交換 x 與 y 就把兩者對調。
+區域指標只能用在 scope 為 county、county_and_neighbors 或 mainland 的散點圖，且只能是成屋：price_cagr（年化房價增幅，%，以整年度計）、gross_rental_yield（毛租金報酬率，%）、price_wan_ping（期末年的成交單價中位數，萬元/坪）、rent_per_ping（租金單價，元/坪/月）。區域指標與一般的 price_wan_ping（圖釘周圍或行政區近幾個月的成交單價中位數）不同；問縣市、跨縣市或全臺的比較時才用區域指標。
+stat：median（中位數）、mean（平均數）、p25、p75 或 count（筆數）。stat 為 count 時不需要 y。
+color：building_type、county、town 或 scope，依該欄位分色。color 為 scope 時，各範圍（圖釘周圍、行政區…）各畫一組，只能用於折線圖。color 填 none 表示取消目前的分色。
+scope：nearby（圖釘周圍）、district（圖釘所在行政區）、county（圖釘所在縣市，每個行政區一個點，不含其他縣市）、county_and_neighbors（圖釘所在縣市與相鄰縣市，每個行政區一個點）、mainland（全臺本島，每個行政區一個點）。county、county_and_neighbors、mainland 只用於區域指標的散點圖。說「這附近、這一帶、這裡」用 nearby；說「這個行政區」用 district；說「這個縣市」用 county；說「鄰近縣市」用 county_and_neighbors；說「全臺」用 mainland。「各縣市」或「臺北市與新北市」不是 county（county 只有圖釘所在縣市），要跨縣市比較用 county_and_neighbors 或 mainland。
+grain：year（年）、quarter（季）或 auto。使用者明確說「年度、每年、按年、逐年」時填 year；明確說「季」時填 quarter；沒有指定時填 null，不要填 auto。
+bin_width：直方圖的分組寬度，整數。percent：true 讓直方圖改為占比。
+範例：「畫這個行政區的年度單價走勢」→ kind=line、x=time、y=price_wan_ping、scope=district、grain=year。「畫這附近近五年的單價走勢」→ kind=line、x=time、y=price_wan_ping、scope=nearby，grain 填 null（不指定，由系統決定）。「畫圖釘所在縣市各行政區的年化房價增幅和毛租金報酬率」→ kind=scatter、x=price_cagr、y=gross_rental_yield、scope=county。「畫鄰近縣市各行政區的單價和租金」→ kind=scatter、x=price_wan_ping、y=rent_per_ping、scope=county_and_neighbors。「畫全臺各行政區的單價和租金」→ kind=scatter、x=price_wan_ping、y=rent_per_ping、scope=mainland。「比較這附近與所在行政區的單價」→ kind=bars、x=scope、y=price_wan_ping、scope=nearby。「畫總價直方圖」→ kind=hist、x=total_wan。「各屋型的單價長條圖」→ kind=bars、x=building_type、y=price_wan_ping。
+rent_trend 只指單一位置上「租金和房價的走勢或漲幅」的比較，回答不了。縣市或全臺的租金單價、毛租金報酬率比較是圖表，不是 rent_trend。
 依指定 JSON schema 輸出。"""
+
+
+class ChartPatch(BaseModel):
+    """Chart fields for app.charts.ChartRequest, same names and values. Null keeps the saved value."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["line", "bars", "hist", "scatter"] | None = None
+    x: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    y: Annotated[str, Field(min_length=1, max_length=80)] | None = None
+    color: Literal["building_type", "county", "town", "scope", "none"] | None = None  # "none" removes the saved color
+    scope: Literal["nearby", "district", "county", "county_and_neighbors", "mainland"] | None = None
+    grain: Literal["auto", "year", "quarter"] | None = None
+    stat: Literal["median", "mean", "p25", "p75", "count"] | None = None
+    bin_width: Annotated[int, Field(gt=0, le=1_000_000)] | None = None
+    percent: bool | None = None
 
 
 class Patch(BaseModel):
@@ -37,7 +64,7 @@ class Patch(BaseModel):
     intent: Literal["query", "unsupported"]
     reason: Literal["rent_trend", "other_place", "forecast", "out_of_scope"] | None
     analysis: Literal["summary", "trend", "by_type", "total_hist", "budget", "vs_district", "age_price",
-                      "new_build", "estimate"] | None
+                      "new_build", "estimate", "chart"] | None
     kind: Literal["resale", "presale", "rent"] | None
     months: Annotated[int, Field(ge=1, le=60)] | None
     building_types: Annotated[list[Literal["apartment", "midrise", "highrise"]], Field(min_length=1)] | None
@@ -46,14 +73,18 @@ class Patch(BaseModel):
     area_ping: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None
     age_years: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None
     rooms: Annotated[int, Field(ge=0, le=20)] | None
+    chart: ChartPatch | None
 
 
 PATCH_SCHEMA = schema_json(Patch)
 DEFAULT_QUERY = {"analysis": None, "kind": "resale", "months": 60, "building_types": ["apartment", "midrise", "highrise"],
-                 "radius_m": 1000, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None}
+                 "radius_m": 1000, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None, "chart": None}
 ANALYSIS_NAMES = {"summary": "房價概況", "trend": "歷史走勢", "by_type": "屋型價差", "total_hist": "總價分布",
                   "budget": "預算涵蓋", "vs_district": "與行政區比較", "age_price": "屋齡與單價",
-                  "new_build": "新成屋上漲", "estimate": "合理價估算"}
+                  "new_build": "新成屋上漲", "estimate": "合理價估算", "chart": "自訂圖表"}
+CHART_KINDS = {"line": "折線圖", "bars": "長條圖", "hist": "直方圖", "scatter": "散點圖"}
+CHART_FIELDS = (("x", "x 軸"), ("y", "y 軸"), ("color", "分色"), ("scope", "範圍"), ("grain", "粒度"),
+                ("stat", "統計"), ("bin_width", "分組寬度"), ("percent", "占比"))
 TYPE_NAMES = {"apartment": "公寓", "midrise": "華廈", "highrise": "住宅大樓"}
 KIND_NAMES = {"resale": "成屋", "presale": "預售屋", "rent": "租金"}
 KIND_HINTS = {"rent": "租金目前可以問概況和合理租金。", "presale": "預售屋目前可以問合理價。走勢圖上的虛線是預售屋。"}
@@ -75,16 +106,70 @@ def interpret_question(question: str, query: dict | None) -> Patch:
     return pi_classify(PROMPT, f"問題：{question}\n目前條件：{current}\n{PATCH_SCHEMA}", Patch)
 
 
+def given(patch: Patch) -> dict:
+    """The patch values that were actually set; a chart with no fields set counts as no chart."""
+    values = patch.model_dump()
+    if values["chart"] is not None:
+        values["chart"] = {k: v for k, v in values["chart"].items() if v is not None} or None
+    return values
+
+
+HIST_DROPS = ("y", "stat", "grain", "color")  # inherited fields a histogram cannot use
+SCATTER_DROPS = ("stat", "grain", "bin_width", "percent")  # inherited fields a scatter cannot use
+AREA_ONLY_FIELDS = ("price_cagr", "gross_rental_yield", "rent_per_ping")  # regional only; price_wan_ping is valid in both
+
+
+def merge_chart(old: dict | None, new: dict) -> dict:
+    """A follow-up changes only the fields it names. Inherited fields that the new chart cannot use are dropped;
+    fields named in this turn are kept as given, so an invalid one is still refused."""
+    old = old or {}
+    # color "none" removes the saved color; it is not a ChartRequest value, so it is never passed on.
+    removed = {"color"} if new.get("color") == "none" else set()
+    named = {k: v for k, v in new.items() if k not in removed}
+    inherited = {k: v for k, v in old.items() if k not in named and k not in removed}
+    kind = named.get("kind", old.get("kind"))
+    drops: set[str] = set()
+    if kind != old.get("kind"):  # switching chart kind
+        if kind == "hist":
+            drops |= set(HIST_DROPS)
+        if kind == "scatter":
+            drops |= set(SCATTER_DROPS)
+        if old.get("kind") == "hist":  # leaving a histogram
+            drops |= {"bin_width", "percent"}
+        if old.get("kind") == "line" and inherited.get("color") == "scope":  # leaving a line
+            drops.add("color")
+    scope = named.get("scope", old.get("scope"))
+    if scope in AREA_SCOPES and kind == "scatter" and inherited.get("color") != "county":
+        drops.add("color")
+    if "scope" not in named and old.get("scope") in AREA_SCOPES and kind != "scatter":
+        drops.add("scope")  # regional scopes only draw scatters
+        scope = None
+    for field in drops:
+        inherited.pop(field, None)
+    if old.get("scope") in AREA_SCOPES and scope not in AREA_SCOPES:  # changing from a regional scope to a local one
+        inherited = {k: v for k, v in inherited.items() if not (k in ("x", "y") and v in AREA_ONLY_FIELDS)}
+    merged = {**inherited, **named}
+    if "grain" not in named and merged.get("x") != "time":  # grain only applies to a time axis
+        merged.pop("grain", None)
+    if merged.get("stat") == "count" and "y" not in named:  # a count has no value axis
+        merged.pop("y", None)
+    return merged
+
+
 def merge(query: dict, patch: Patch) -> tuple[dict, list[str]]:
     current = copy.deepcopy(query)
-    values = patch.model_dump()
+    values = given(patch)
     for field in DEFAULT_QUERY:
         value = values[field]
         if value is None:
             continue
         if field == "building_types":
             value = [t for t in DEFAULT_QUERY["building_types"] if t in value]
+        if field == "chart":  # a follow-up changes only the fields it names
+            value = merge_chart(current["chart"], value)
         current[field] = value
+    if current["analysis"] != "chart":  # a saved chart is cleared when the question moves to another analysis
+        current["chart"] = None
     return current, [field for field in DEFAULT_QUERY if current[field] != query[field]]
 
 
@@ -94,6 +179,8 @@ def missing_text(query: dict) -> str | None:
         return KIND_HINTS[kind]
     if query["analysis"] is None:
         return f"請問您想看哪一項分析？目前可以問：{ASK_TOPICS}。"
+    if query["analysis"] == "chart" and "kind" not in (query["chart"] or {}):
+        return "請指定圖表類型：折線（line）、長條（bars）、直方（hist）或散點（scatter）。"
     if query["analysis"] == "budget" and query["budget_wan"] is None:
         return "請提供預算金額（萬元），例如 1500。"
     if query["analysis"] == "estimate":
@@ -310,17 +397,106 @@ def new_build_answer(result: dict, query: dict) -> str:
     return text + excluded
 
 
+def chart_spec_text(spec: dict) -> str:
+    parts = [CHART_KINDS[spec["kind"]]] if spec.get("kind") in CHART_KINDS else []
+    parts += [f"{label} {spec[key]}" for key, label in CHART_FIELDS if spec.get(key) not in (None, False)]
+    return "，".join(parts) or "未指定"
+
+
+def chart_period(chart: dict) -> str:
+    window = chart.get("window") or {}
+    if "start_year" in window:  # regional comparisons use whole calendar years
+        return f"{window['start_year']} 至 {window['end_year']} 年（完整年度）"
+    return f"{window['start']} 至 {window['end']}"
+
+
+def chart_num(value: float) -> str:
+    """Readable chart number: thousands separators and at most two decimals."""
+    return fmt(round(value, 2))
+
+
+def chart_finding(chart: dict) -> str:
+    """Describes the rows the chart shows; every number is a row value, never computed here."""
+    rows = [row for row in chart["rows"] if row["y"] is not None]
+    if not rows and chart["kind"] != "scatter":
+        return "這個範圍沒有可顯示的統計值。"
+    unit = chart["y_unit"]
+    if chart["kind"] == "line":
+        series: dict[str, list[dict]] = {}
+        for row in chart["rows"]:
+            series.setdefault(TYPE_NAMES.get(row["color"], row["color"]) or chart["y_label"], []).append(row)
+        parts = []
+        for name, items in series.items():
+            known = [row for row in items if row["y"] is not None]
+            if not known:
+                parts.append(f"{name}各期樣本不足，不計統計值")
+            elif len(known) == 1:
+                parts.append(f"{name}在 {known[0]['x']} 為 {chart_num(known[0]['y'])}{unit}")
+            else:
+                parts.append(f"{name}從 {known[0]['x']} 的 {chart_num(known[0]['y'])} 到 "
+                             f"{known[-1]['x']} 的 {chart_num(known[-1]['y'])}{unit}")
+        gap = "缺資料或樣本不足的期間留空。" if len(rows) < len(chart["rows"]) else ""
+        return "；".join(parts) + "。" + gap
+    if chart["kind"] == "bars":
+        return "；".join(f"{r['x']} {TYPE_NAMES.get(r['color'], r['color'] or '')} {chart_num(r['y'])}{unit}" for r in rows) + "。"
+    if chart["kind"] == "hist":
+        top = max(rows, key=lambda row: row["n"])
+        share = f"{chart_num(top['y'])}%" if chart["percent"] else f"{fmt(top['n'])} 件"
+        return f"最多的區間是 {top['x']}（{share}）。"
+    if chart.get("estimate"):
+        return "每點代表一個行政區。租售樣本不同，區域毛租金報酬率僅供初篩。"
+    return "每點代表一筆交易。"
+
+
+def chart_count(chart: dict) -> str:
+    if chart["n"] is None:  # each row is its own group, and the groups may overlap
+        return "各組分列，範圍可能重疊"
+    if chart.get("estimate"):  # regional comparisons: n counts regions, not deals
+        return f"共 {fmt(chart['n'])} 個區域"
+    return f"共 {fmt(chart['n'])} 筆"
+
+
+def compares_scopes(spec: dict) -> bool:
+    """Charts that put the nearby and district scopes side by side (n is None); both scopes must be named.
+    `spec` is the query's chart request, which is where x and color are kept."""
+    return spec.get("x") == "scope" or spec.get("color") == "scope"
+
+
+def chart_scope(result: dict, query: dict) -> str:
+    chart = result["chart"]
+    if compares_scopes(query["chart"] or {}):
+        scopes = result["scopes"]
+        return f"{scopes['nearby']['label']} 與 {scopes['district']['label']}（有座標）"
+    return chart["scope_label"]
+
+
+def chart_answer(result: dict, query: dict) -> str:
+    chart = result["chart"]
+    head = f"{chart['title']}（{chart_scope(result, query)}，{chart_period(chart)}，{chart_count(chart)}）。"
+    notes = "".join(note if note.endswith("。") else note + "。" for note in chart["warnings"])
+    if chart.get("missing"):
+        notes += f"另有 {fmt(chart['missing'])} 筆缺少所需欄位，未納入圖表。"
+    return head + chart_finding(chart) + notes + f"圖表版本 {chart['revision']}。"
+
+
 ANSWERS = {"summary": summary_answer, "trend": trend_answer, "budget": budget_answer,
            "by_type": by_type_answer, "total_hist": total_hist_answer, "vs_district": vs_district_answer,
-           "age_price": age_price_answer, "new_build": new_build_answer, "estimate": estimate_answer}
+           "age_price": age_price_answer, "new_build": new_build_answer, "estimate": estimate_answer,
+           "chart": chart_answer}
 
 
 def filter_rows(query: dict, changed: list[str], touched: list[str], patch: dict, months: int) -> list[dict]:
+    chart = query["chart"] or {}
+    # Only the nearby scope uses the radius; county, district and mainland comparisons do not.
+    uses_pin = query["analysis"] != "chart" or chart.get("scope", "nearby") == "nearby" or compares_scopes(chart)
+    radius = radius_text(query["radius_m"]) if uses_pin else "不適用（範圍不是圖釘周圍）"
     rows = [("分析", ANALYSIS_NAMES.get(query["analysis"], "未指定"), "analysis"),
             ("類型", KIND_NAMES[query["kind"]], "kind"),
             ("期間", f"近 {months} 個月", "months"),
             ("屋型", "、".join(TYPE_NAMES[t] for t in query["building_types"]), "building_types"),
-            ("半徑", radius_text(query["radius_m"]), "radius_m")]
+            ("半徑", radius, "radius_m")]
+    if query["analysis"] == "chart" and query["chart"] is not None:
+        rows.append(("圖表", chart_spec_text(query["chart"]), "chart"))
     if query["analysis"] == "budget" and query["budget_wan"] is not None:
         rows.append(("預算", f"{fmt(query['budget_wan'])} 萬元", "budget_wan"))
     if query["analysis"] == "estimate":
@@ -366,14 +542,45 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
             {"label": "最近成交日", "value": result["latest_trade_date"] or "無資料"},
             {"label": "季包下載日", "value": result["captured_on"] or "無資料"},
             {"label": "座標最後更新", "value": result["points_checked_at"] or "無資料"}]
+        if result["analysis"] == "chart":  # the chart's own evidence; the pin and its 1 km stats only when the chart uses them
+            chart = result["chart"]
+            regional = chart["scope"] in AREA_SCOPES  # administrative grouping: deal coordinates are not used
+            uses_pin = chart["scope"] == "nearby" or compares_scopes(query["chart"] or {})
+            spatial = [{"label": "圖表範圍", "value": chart_scope(result, query)}]
+            if uses_pin:
+                spatial.append({"label": "選取圖釘", "value": f"{place['latitude']:.5f}, {place['longitude']:.5f}"})
+                spatial.append({"label": "半徑", "value": radius_text(query["radius_m"])})
+            else:
+                spatial.append({"label": "半徑", "value": "不適用（範圍不是圖釘周圍）"})
+            if not regional:
+                spatial.append({"label": "選取圖釘所在行政區", "value": scopes["district"]["label"]})
+                spatial.append({"label": "座標系", "value": "EPSG:3826"})
+            if regional:
+                sources = [
+                    {"label": "市場", "value": "成屋與整戶租賃"},
+                    {"label": "季包", "value": f"{result['releases']} 份"}]
+            else:
+                sources = [
+                    {"label": "市場", "value": KIND_NAMES[query["kind"]]},
+                    {"label": "季包", "value": f"{result['releases']} 份"},
+                    {"label": "座標來源", "value": "MOA 門牌定位"}]
+            sample = [{"label": "圖表筆數", "value": chart_count(chart)},
+                      {"label": "圖表期間", "value": chart_period(chart)}]
+            freshness = [{"label": "季包下載日", "value": result["captured_on"] or "無資料"}]
+            if not regional:
+                freshness.append({"label": "座標最後更新", "value": result["points_checked_at"] or "無資料"})
+            freshness.append({"label": "圖表版本", "value": chart["revision"]})
     else:
         spatial, sources, sample, freshness = not_run(), not_run(), not_run(), not_run()
+    filters = filter_rows(query, state["changed"], state["touched"], state["patch"], months)
+    if ran and result["analysis"] == "chart" and "start_year" in (result["chart"].get("window") or {}):
+        filters.append({"label": "有效年度", "value": chart_period(result["chart"]), "origin": "分析規則"})
+    sql = result["chart"]["sql"] if ran and result["analysis"] == "chart" else (result["sql"] if ran else [])
     return [
-        {"title": "Generated SQL", "sql": result["sql"] if ran else []},
+        {"title": "Generated SQL", "sql": sql},
         {"title": "Spatial Scope", "items": spatial},
         {"title": "Data Sources & Tables", "items": sources},
-        {"title": "Applied Filters",
-         "items": filter_rows(query, state["changed"], state["touched"], state["patch"], months)},
+        {"title": "Applied Filters", "items": filters},
         {"title": "Sample Size", "items": sample},
         {"title": "Data Freshness", "items": freshness},
         {"title": "Model Version", "items": [
@@ -384,7 +591,18 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
 
 
 def route(state: dict) -> str:
-    return "respond" if state.get("status") in ("unsupported", "clarify") else "query"
+    if state.get("status") in ("unsupported", "clarify"):
+        return "respond"
+    return "create_chart" if state["current"]["analysis"] == "chart" else "query"
+
+
+def chart_problem(error: ValueError) -> str:
+    """Chinese reason for a chart that cannot be drawn; pydantic's English wrapper is dropped."""
+    if isinstance(error, ValidationError):
+        messages = [str(item["msg"]).removeprefix("Value error, ") for item in error.errors()]
+    else:
+        messages = [str(error)]
+    return "".join(m if m.endswith("。") else m + "。" for m in messages) + "請調整圖表設定後再問，上一張圖維持不變。"
 
 
 class State(TypedDict, total=False):
@@ -401,6 +619,9 @@ class State(TypedDict, total=False):
     result: dict | None
     status: str | None
     answer: str | None
+    problem: str | None  # why a chart was refused; shown instead of the missing-field text
+    saved: dict | None  # the query before this turn, restored when a chart is refused
+    saved_touched: list[str]
 
 
 class Conversation:
@@ -412,11 +633,14 @@ class Conversation:
         builder.add_node("interpret", self._interpret)
         builder.add_node("merge", self._merge)
         builder.add_node("query", self._query)
+        builder.add_node("create_chart", self._create_chart)
         builder.add_node("respond", self._respond)
         builder.add_edge(START, "interpret")
         builder.add_edge("interpret", "merge")
-        builder.add_conditional_edges("merge", route, {"query": "query", "respond": "respond"})
+        builder.add_conditional_edges("merge", route, {"query": "query", "create_chart": "create_chart",
+                                                       "respond": "respond"})
         builder.add_edge("query", "respond")
+        builder.add_edge("create_chart", "respond")
         builder.add_edge("respond", END)
         # shortcut: threads live in memory until restart, add a persistent checkpointer if conversations must survive it
         self.graph = builder.compile(checkpointer=InMemorySaver())
@@ -431,20 +655,30 @@ class Conversation:
         previous = DEFAULT_QUERY if saved is None else saved
         touched = state.get("touched", [])
         turn = state.get("turn", 0) + 1
+        # Kept so a refused chart can put the previous query back.
+        kept = {"saved": copy.deepcopy(previous), "saved_touched": touched}
         if patch.intent == "unsupported":
             return {"current": copy.deepcopy(previous), "changed": [], "touched": touched, "pin": pin,
-                    "turn": turn, "status": "unsupported"}
+                    "turn": turn, "status": "unsupported", **kept}
         current, changed = merge(previous, patch)
-        values = patch.model_dump()
+        values = given(patch)
         touched = sorted(set(touched) | {field for field in DEFAULT_QUERY if values[field] is not None})
         previous_pin = state.get("pin")
         if previous_pin is not None and previous_pin != pin:
             changed.append("pin")
         return {"current": current, "changed": changed, "touched": touched, "pin": pin, "turn": turn,
-                "status": "clarify" if missing_text(current) else None}
+                "status": "clarify" if missing_text(current) else None, **kept}
 
     def _query(self, state: State) -> dict:
         result = self.run_query(state["current"], state["longitude"], state["latitude"], self.today())
+        return {"result": result, "status": "outside" if result is None else "answered"}
+
+    def _create_chart(self, state: State) -> dict:
+        try:
+            result = self.run_query(state["current"], state["longitude"], state["latitude"], self.today())
+        except ValueError as error:  # invalid chart: no plot, and the previous good query stays in effect
+            return {"status": "clarify", "problem": chart_problem(error), "result": None, "changed": [],
+                    "current": copy.deepcopy(state["saved"]), "touched": state["saved_touched"]}
         return {"result": result, "status": "outside" if result is None else "answered"}
 
     def _respond(self, state: State) -> dict:
@@ -456,7 +690,7 @@ class Conversation:
         elif status == "unsupported":
             text = UNSUPPORTED[state["patch"]["reason"] or "out_of_scope"]
         else:
-            text = missing_text(query)
+            text = state.get("problem") or missing_text(query)
         return {"answer": text}
 
     def ask(self, thread_id: str | None, question: str, longitude: float, latitude: float) -> dict:
@@ -464,7 +698,7 @@ class Conversation:
         config = {"configurable": {"thread_id": thread_id}}
         # Per-turn keys are reset on every turn so nothing from the previous turn leaks into this one.
         payload = {"question": question, "longitude": longitude, "latitude": latitude,
-                   "patch": None, "changed": [], "result": None, "status": None, "answer": None}
+                   "patch": None, "changed": [], "result": None, "status": None, "answer": None, "problem": None}
         trace = []
         with tracing_context(enabled=False):
             started = time.perf_counter()

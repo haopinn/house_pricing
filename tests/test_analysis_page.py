@@ -57,6 +57,21 @@ def test_deal_details_are_wired_and_never_inject_markup(page):
             assert subprocess.run([node, "--check", str(STATIC / name)], capture_output=True).returncode == 0
 
 
+def test_rows_chart_contract(page):
+    _, html = page
+    assert 'id="ask-hint"' in html and "畫" in html
+    script = (STATIC / "p0b-ask.js").read_text(encoding="utf-8")
+    # create_chart rows are routed by shape; the older kinds keep their own renderers.
+    assert "Array.isArray(chart.rows)" in script and "askRowsFigure" in script
+    for kept in ("chart.series", "chart.bins", "chart.groups", "chart.points", "ASK_CHARTS"):
+        assert kept in script
+    # The revision shown in the figure is the one the answer prints; a gap is never plotted as zero.
+    assert "chart.revision" in script and "樣本不足" in script
+    assert "open = false" in script and "chart.excluded" in script
+    for name in ("phase-path.md", "north-star.md"):
+        assert "create_chart" in (Path(__file__).resolve().parents[1] / "docs" / name).read_text(encoding="utf-8")
+
+
 def test_scripts_never_inject_markup_and_parse():
     script = (STATIC / "p0b-ask.js").read_text(encoding="utf-8")
     for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):

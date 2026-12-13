@@ -25,7 +25,7 @@ SECTIONS = ["Generated SQL", "Spatial Scope", "Data Sources & Tables", "Applied 
 def patch(**changes):
     return Patch(**{"intent": "query", "reason": None, "analysis": None, "months": None, "building_types": None,
                     "radius_m": None, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None, "kind": None,
-                    **changes})
+                    "chart": None, **changes})
 
 
 class Interpreter:
@@ -190,7 +190,7 @@ def test_patch_contract_is_strict_and_lists_every_field():
         with pytest.raises(ValidationError):
             patch(**bad)
     schema = json.loads(PATCH_SCHEMA)
-    assert set(schema["required"]) == set(schema["properties"]) and len(schema["properties"]) == 11
+    assert set(schema["required"]) == set(schema["properties"]) and len(schema["properties"]) == 12
 
 
 def pi_reply():

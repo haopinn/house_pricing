@@ -6,6 +6,8 @@ Every result carries the SQL and parameters that produced it, so the displayed n
 from __future__ import annotations
 
 import calendar
+import hashlib
+import json
 import math
 from collections import Counter
 from contextlib import closing
@@ -40,7 +42,7 @@ MIN_SAMPLE_N = 20
 # 實價登錄 files every deal in these cities under the city name instead of the district.
 CITIES_WITHOUT_DISTRICTS = ("新竹市", "嘉義市")
 FRACTIONS = [round(i / 50, 2) for i in range(51)]  # 0.0, 0.02, ..., 1.0
-KIND_ANALYSES = {"rent": ("summary", "estimate"), "presale": ("estimate",)}  # resale offers every analysis
+KIND_ANALYSES = {"rent": ("summary", "estimate", "chart"), "presale": ("estimate", "chart")}  # resale offers every analysis
 TREE_SCHEMA = {"county": pl.String, "town": pl.String, "building_type": pl.String, "kind": pl.String,
                "trade_date": pl.Date, "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64,
                "x": pl.Float64, "y": pl.Float64}
@@ -621,10 +623,24 @@ ANALYSES = {"summary": _summary, "trend": _trend, "budget": _budget, "by_type": 
             "new_build": _new_build, "estimate": _estimate}
 
 
+def _chart(con, query: dict, place: dict, today: date, *, boundary, years) -> tuple[dict, list[dict]]:
+    """The general chart tool on the analysis connection. Its SQL entries are the chart's own evidence."""
+    from app.charts import AREA_SCOPES, ChartRequest, create_chart  # local import: charts imports this module
+    if query.get("chart") is None:
+        raise ValueError("chart analysis needs a chart spec")
+    req = ChartRequest.model_validate(query["chart"])
+    if req.scope in AREA_SCOPES and query.get("kind", "resale") != "resale":
+        raise ValueError("縣市與區域比較只支援成屋。")
+    chart = create_chart(con, req, query, place, today, boundary=boundary, years=years)
+    # Content digest: the same chart revision is shown in the answer and in the evidence.
+    chart["revision"] = hashlib.sha256(json.dumps(chart, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    return chart, chart["sql"]
+
+
 def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, today: date,
-            model: dict | None = None) -> dict:
+            model: dict | None = None, *, boundary=None, years: tuple[int, int] | None = None) -> dict:
     analysis = query["analysis"]
-    if analysis not in ANALYSES:
+    if analysis not in ANALYSES and analysis != "chart":
         raise ValueError(f"unknown analysis: {analysis}")
     months = NEW_BUILD_MONTHS if analysis == "new_build" else int(query["months"])
     start = _months_before(today, months)
@@ -647,7 +663,10 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
                 latest.append(last)
         chart_scope = "nearby" if scopes["nearby"]["n"] >= MIN_SAMPLE_N else "district"
         extra: dict[str, Any] = {}  # analysis-specific keys, merged into the result below
-        chart, entries = ANALYSES[analysis](con, base, query, scopes, chart_scope, extra, model)
+        if analysis == "chart":  # same connection as the other results: no second read of the deals
+            chart, entries = _chart(con, query, place, today, boundary=boundary, years=years)
+        else:
+            chart, entries = ANALYSES[analysis](con, base, query, scopes, chart_scope, extra, model)
         presale_rows, presale_entry = _run(con, "presale", PRESALE, dict(base))
 
     district = scopes["district"]
@@ -694,7 +713,13 @@ class LiveAnalysis:
             return None
         book = self._book(today)
         points, epoch = read_points(self._state)
-        result = analyze(book, points, query, place, today, self._model)
+        years = None
+        from app.charts import AREA_SCOPES  # local imports: charts imports this module
+        if query.get("analysis") == "chart" and (query.get("chart") or {}).get("scope") in AREA_SCOPES:
+            # complete calendar years, needed only by regional comparisons
+            from app.chart_regions import complete_years
+            years = complete_years(self._mains, self._rents, today, int(query["months"]))
+        result = analyze(book, points, query, place, today, self._model, boundary=self._boundary, years=years)
         result.update(
             place={"county": place["county"], "town": place["town"], "longitude": longitude,
                    "latitude": latitude, "x": place["x"], "y": place["y"], "radius_m": int(query["radius_m"])},
