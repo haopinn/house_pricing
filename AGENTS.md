@@ -20,7 +20,7 @@
 ## 常用指令
 
 ```sh
-uv run --with pytest python -m pytest -q tests          # 測試（pytest 不在 runtime deps）
+uv run --locked --all-extras --with pytest python -m pytest -q tests   # 測試（與 CI 相同；需要 extras）
 uv run --locked python -m scripts.run_lvr_pipeline      # 最新 release：download → Parquet → dbt build
 uv run --locked python -m scripts.backfill_lvr_sales    # 季包回補（--start/--end）
 .venv/bin/python -m scripts.geocode_moa_locations --status   # geocoding 進度（唯讀）
