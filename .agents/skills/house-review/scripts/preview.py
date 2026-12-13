@@ -11,7 +11,7 @@ def check_questions(cards):
     errors = []
     required = set()
     sections = re.split(r"^## ", cards, flags=re.MULTILINE)[1:]
-    for role in ("P1", "P2", "P3"):
+    for role in ("P1", "P2", "P3", "P4"):
         matches = [section for section in sections if section.startswith(role + " ")]
         if len(matches) != 1:
             errors.append(f"{role} 角色卡缺少或重複")
