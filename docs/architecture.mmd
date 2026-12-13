@@ -1,0 +1,46 @@
+%% Source of docs/architecture.png (README). Re-render after editing.
+flowchart TB
+  subgraph SRC["① Open data"]
+    direction LR
+    LVR["MOI 實價登錄 ZIP<br/>sales · rent · presale"]
+    MOA["MOA address geocoder"]
+    NLSC["NLSC village boundaries"]
+    LVR ~~~ MOA ~~~ NLSC
+  end
+
+  subgraph DE["② ③ Data engineering — scripts + systemd"]
+    direction LR
+    DL["download / backfill<br/>SHA-256 addressed<br/>never overwritten"]
+    PQ["release-scoped Parquet<br/>lineage columns<br/>unknown schema → fail closed"]
+    DBT["dbt-duckdb staging<br/>single release<br/>not yet consumed"]
+    GEO["building-level geocoding<br/>district guard<br/>live SQLite (mutable)"]
+    DL --> PQ --> DBT
+    PQ --> GEO
+  end
+
+  subgraph ML["⑤ Modeling — offline"]
+    direction LR
+    TRAIN["one GBM for<br/>resale · presale · rent<br/>public = later of deal + 90 d<br/>or first release"]
+    VER["verify gate (manual CLI)<br/>temporal · 2 km spatial · ST holdout<br/>80% interval calibration"]
+    JSON["published model JSON<br/>numpy inference · no pickle"]
+    TRAIN --> VER --> JSON
+  end
+
+  subgraph APP["⑥ ⑦ ⑧ P0b service — FastAPI on loopback"]
+    direction LR
+    MAP["MapLibre explorer<br/>villages · pin"]
+    AG["LangGraph chat<br/>interpret → merge<br/>→ query → respond"]
+    SQL["parameterized DuckDB SQL<br/>n &lt; 5 → no median"]
+    EVD["Analysis Evidence<br/>SQL · params · n<br/>revision · trace"]
+    MAP --> AG --> SQL --> EVD
+  end
+
+  LLM(["LLM via Pi CLI<br/>outputs changed fields only<br/>never numbers or SQL"])
+  EVAL[["⑨ multi-turn golden questions"]]
+
+  SRC --> DE
+  DE -- "Parquet + geocodes" --> ML
+  DE -- "Parquet + committed geocodes (revision)" --> APP
+  ML -- "model JSON" --> APP
+  APP <--> LLM
+  EVAL -.-> APP
