@@ -28,6 +28,8 @@ QUESTIONS = {
                                      area_ping=40, rooms=3, age_years=10),
     "近一年走勢": patch(analysis="trend", months=12),
     "房價真的漲，還是新建案占比改變？": patch(analysis="new_build"),
+    "這附近過去五年的房價走勢？": patch(analysis="trend", months=60),
+    "未來 5–10 年哪些區域看漲，值得投資？": patch(intent="unsupported", reason="forecast"),
 }
 
 
@@ -68,6 +70,12 @@ def check(app):
         assert client.post("/api/pin-overview", headers=ORIGIN, json=point).json()["n"] == 9
         data = client.post("/api/ask", headers=ORIGIN, json={**point, "question": "1500萬能涵蓋多少？"}).json()
         assert data["scopes"]["nearby"]["share_within_budget"] == round(5 / 9, 3)
+        history = client.post("/api/ask", headers=ORIGIN, json={**point, "question": "這附近過去五年的房價走勢？"}).json()
+        assert history["query"]["months"] == 60 and history["chart"]["kind"] == "line"
+        followup = {**point, "thread_id": history["thread_id"], "question": "未來 5–10 年哪些區域看漲，值得投資？"}
+        reply = client.post("/api/ask", headers=ORIGIN, json=followup).json()
+        assert reply["status"] == "unsupported" and "不預測" in reply["answer"]
+        assert reply["chart"] == {"kind": "none"} and reply["scopes"] is None
 
 
 def main():

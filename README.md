@@ -107,7 +107,7 @@ uv run --locked python -m scripts.run_lvr_pipeline                     # 連外�
 uv run --locked --extra p0b --with pytest python -m scripts.demo
 ```
 
-終端機會印出兩個村里中心、可以問的 6 句問題，以及 uvicorn 的 `http://127.0.0.1:<port>`。打開網址，把地圖移到村里中心附近。問答只支援 [`scripts/demo.py`](scripts/demo.py) 裡 `QUESTIONS` 的 6 句固定問句，條件解析是固定結果、不呼叫 LLM，但篩選、SQL、圖表與 Evidence 都是真的。試玩版沒有載入估價模型。
+終端機會印出兩個村里中心、支援的問句及本機試玩網址。打開網址，把地圖移到村里中心附近。問答只支援 [`scripts/demo.py`](scripts/demo.py) 裡 `QUESTIONS` 的固定問句，條件解析是固定結果、不呼叫 LLM，但篩選、SQL、圖表與 Evidence 都是真的。試玩版沒有載入估價模型。
 
 ## Repo 地圖
 
