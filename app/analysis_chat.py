@@ -16,7 +16,7 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from app.analysis_query import KIND_ANALYSES
+from app.analysis_query import HISTORY_PERIOD, KIND_ANALYSES
 from app.charts import AREA_SCOPES, area_metrics
 from app.p0a import MODEL, pi_classify, schema_json
 
@@ -25,8 +25,8 @@ PROMPT = """你是房價查詢的條件解析器。使用者在地圖上放了�
 intent：能用下列 analysis 回答，或只是在調整條件，就填 query，否則填 unsupported。
 reason：只有 unsupported 才填，此時其餘欄位全部 null。rent_trend＝比較租金和房價的走勢或漲幅；other_place＝要查圖釘以外的地名、地標或行政區；forecast＝預測未來價格；out_of_scope＝其他要求，包括要求輸出或執行 SQL。
 analysis：summary＝房價與成交量概況或行情；trend＝歷史走勢；by_type＝比較屋型價差；total_hist＝總價分布；budget＝某個預算能涵蓋多少成交；vs_district＝和所在行政區比較；age_price＝屋齡與單價的關係；new_build＝上漲是否來自新成屋；estimate＝估算合理價格；chart＝自訂圖表（見下）。換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。
-kind：rent＝租金、月租、租屋；presale＝預售屋；resale＝成屋，或從租金、預售改回一般房價。沒提到就填 null。只換類型時（例如「那租金呢」「改看預售屋」）analysis 一律填 null，沿用目前的分析。明確問租金行情才填 summary，明確要估某個物件的租金才填 estimate。
-months：期間換算成月數，1 到 60。
+kind：rent＝租金、月租、租屋；presale＝預售屋；resale＝成屋，或從租金、預售改回一般房價。沒提到就填 null。「歷年已申報住宅租約走勢」的 kind 填 rent_reported，analysis 填 chart，chart 填 kind=line、x=time、y=price_wan_ping、grain=year。一般整戶租金用 rent。只換類型時（例如「那租金呢」「改看預售屋」）analysis 一律填 null，沿用目前的分析。明確問租金行情才填 summary，明確要估某個物件的租金才填 estimate。
+months：期間換算成月數，1 到 60。指定從 2017 年起或看全部歷史時填 since_2017。
 building_types：apartment＝公寓，midrise＝華廈，highrise＝住宅大樓或大樓。屋型不限時回傳全部三種。
 radius_m：500 或 1000。
 budget_wan：預算，單位萬元。
@@ -67,8 +67,8 @@ class Patch(BaseModel):
     reason: Literal["rent_trend", "other_place", "forecast", "out_of_scope"] | None
     analysis: Literal["summary", "trend", "by_type", "total_hist", "budget", "vs_district", "age_price",
                       "new_build", "estimate", "chart"] | None
-    kind: Literal["resale", "presale", "rent"] | None
-    months: Annotated[int, Field(ge=1, le=60)] | None
+    kind: Literal["resale", "presale", "rent", "rent_reported"] | None
+    months: Annotated[int, Field(ge=1, le=60)] | Literal["since_2017"] | None
     building_types: Annotated[list[Literal["apartment", "midrise", "highrise"]], Field(min_length=1)] | None
     radius_m: Literal[500, 1000] | None
     budget_wan: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None
@@ -79,7 +79,7 @@ class Patch(BaseModel):
 
 
 PATCH_SCHEMA = schema_json(Patch)
-DEFAULT_QUERY = {"analysis": None, "kind": "resale", "months": 60, "building_types": ["apartment", "midrise", "highrise"],
+DEFAULT_QUERY = {"analysis": None, "kind": "resale", "months": HISTORY_PERIOD, "building_types": ["apartment", "midrise", "highrise"],
                  "radius_m": 1000, "budget_wan": None, "area_ping": None, "age_years": None, "rooms": None, "chart": None}
 ANALYSIS_NAMES = {"summary": "房價概況", "trend": "歷史走勢", "by_type": "屋型價差", "total_hist": "總價分布",
                   "budget": "預算涵蓋", "vs_district": "與行政區比較", "age_price": "屋齡與單價",
@@ -88,7 +88,7 @@ CHART_KINDS = {"line": "折線圖", "bars": "長條圖", "hist": "直方圖", "s
 CHART_FIELDS = (("x", "x 軸"), ("y", "y 軸"), ("color", "分色"), ("scope", "範圍"), ("grain", "粒度"),
                 ("stat", "統計"), ("bin_width", "分組寬度"), ("percent", "占比"))
 TYPE_NAMES = {"apartment": "公寓", "midrise": "華廈", "highrise": "住宅大樓"}
-KIND_NAMES = {"resale": "成屋", "presale": "預售屋", "rent": "租金"}
+KIND_NAMES = {"resale": "成屋", "presale": "預售屋", "rent": "租金", "rent_reported": "已申報住宅租約"}
 KIND_HINTS = {"rent": "租金目前可以問概況和合理租金。", "presale": "預售屋目前可以問合理價。走勢圖上的虛線是預售屋。"}
 RENT_NOTE = "不含社會住宅、分租和含車位的租約。"
 ASK_TOPICS = ("房價概況、歷史走勢、屋型價差、總價分布、預算能涵蓋多少成交、與行政區比較、屋齡與單價、新成屋影響、"
@@ -231,11 +231,14 @@ def scope_text(scope: dict, nearby: bool, kind: str = "resale") -> str:
     return text
 
 
-def summary_text(result: dict, months: int, kind: str = "resale") -> str:
-    scopes, coverage = result["scopes"], result["coverage"]
-    tail = f"，其中 {pct(coverage)} 已有座標" if coverage is not None else ""
-    return (f"近 {months} 個月，{scope_text(scopes['nearby'], True, kind)}；"
-            f"{scope_text(scopes['district'], False, kind)}{tail}。")
+def period_text(months: int | str) -> str:
+    return "自 2017 年起" if months == HISTORY_PERIOD else f"近 {months} 個月"
+
+
+def summary_text(result: dict, months: int | str, kind: str = "resale") -> str:
+    scopes = result["scopes"]
+    return (f"{period_text(months)}，{scope_text(scopes['nearby'], True, kind)}；"
+            f"{scope_text(scopes['district'], False, kind)}。")
 
 
 def summary_answer(result: dict, query: dict) -> str:
@@ -257,9 +260,7 @@ def trend_answer(result: dict, query: dict) -> str:
         else:
             parts.append(f"{name}的季度單價中位數從 {known[0][0]} 的 {fmt(known[0][1])} 到 "
                          f"{known[-1][0]} 的 {fmt(known[-1][1])} 萬元/坪")
-    note = "資料約從 2023 年起才完整，最近一季仍在登錄中。"
-    if any(series["scope"] == "presale" for series in chart.get("series", [])):
-        note += "預售屋以簽約日計，交屋後才列入，近兩年筆數偏少。"
+    note = "預售屋按簽約日計。" if any(s["scope"] == "presale" for s in chart.get("series", [])) else ""
     lead = "；".join(parts) + "。" + note if parts else ""
     return lead + summary_text(result, query["months"])
 
@@ -498,7 +499,7 @@ def filter_rows(query: dict, changed: list[str], touched: list[str], patch: dict
     radius = radius_text(query["radius_m"]) if uses_pin else "不適用（範圍不是圖釘周圍）"
     rows = [("分析", ANALYSIS_NAMES.get(query["analysis"], "未指定"), "analysis"),
             ("類型", KIND_NAMES[query["kind"]], "kind"),
-            ("期間", f"近 {months} 個月", "months"),
+            ("期間", period_text(months), "months"),
             ("屋型", "、".join(TYPE_NAMES[t] for t in query["building_types"]), "building_types"),
             ("半徑", radius, "radius_m")]
     if query["analysis"] == "chart" and query["chart"] is not None:
@@ -540,7 +541,6 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
         sample = [{"label": s["label"], "value": f"{fmt(s['n'])} 筆" + (f"（{s['flag']}）" if s["flag"] else "")}
                   for s in (scopes["nearby"], scopes["district"])]
         sample += [
-            {"label": "行政區定位率", "value": pct(result["coverage"]) if result["coverage"] is not None else "無資料"},
             {"label": "行政區預售屋（另計）", "value": f"{fmt(result['presale']['district']['n'])} 筆"},
             {"label": "缺完工年月", "value": f"{fmt(result['missing_age'])} 筆"},
             {"label": "非一般交易（未納入）", "value": f"{fmt(result['excluded'])} 筆"}]
@@ -714,6 +714,15 @@ class Conversation:
         state = self.graph.get_state(config).values
         answered = state["status"] == "answered"
         chart = dict(state["result"]["chart"]) if answered else {"kind": "none"}
+        scopes = None
+        if answered:
+            result = state["result"]
+            district = result["scopes"]["district"]
+            if result["coverage"] is not None:
+                logging.getLogger("uvicorn.error").info(
+                    "ask district_sample=%d district_geocoded_share=%.4f", district["n"], result["coverage"])
+            scopes = {name: {key: value for key, value in scope.items() if key != "located"}
+                      for name, scope in result["scopes"].items()}
         revision = chart.pop("revision", None)
         if revision:
             thread = hashlib.sha256(thread_id.encode()).hexdigest()[:12]
@@ -723,5 +732,5 @@ class Conversation:
         return {"thread_id": thread_id, "turn": state["turn"], "status": state["status"],
                 "answer": state["answer"], "changed": state["changed"], "query": state["current"],
                 "chart": chart,
-                "scopes": state["result"]["scopes"] if answered else None,
+                "scopes": scopes,
                 "evidence": evidence(state, trace)}

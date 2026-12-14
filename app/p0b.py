@@ -389,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
                             help="serve the champion of each market from data/mlflow; markets without one abstain")
     parser.add_argument("--presale-points", type=Path, help="official presale point CSV")
     parser.add_argument("--hedonic", type=Path, help="valuation model JSON from scripts.hedonic_model or scripts.tree_model")
+    parser.add_argument("--history", type=Path, help="validated P0b historical market manifest")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
@@ -403,7 +404,10 @@ def main(argv: list[str] | None = None) -> int:
         model = load_hedonic(args.hedonic)
         if args.hedonic is not None and model is None:
             print("WARNING: 估價模型無法使用，估價功能停用。", file=sys.stderr)
-        live = LiveAnalysis(mains, archives, STATE, boundary, model=model, rents=release_paths(RENT_RELEASES))
+        from app.analysis_history import history_inputs
+        history = history_inputs(args.history) if args.history is not None else None
+        live = LiveAnalysis(mains, archives, STATE, boundary, model=model, rents=release_paths(RENT_RELEASES),
+                            history=history)
         live._book(taipei_today())  # build the deal book now so the first pin of the day does not wait for it
         conversation = Conversation(interpret_question, live, taipei_today)
     except BuildError as error:

@@ -192,6 +192,6 @@ def test_presale_is_explained_in_the_answer_and_the_evidence():
     assert sample["行政區預售屋（另計）"] == "1,200 筆" and sample["缺完工年月"] == "3 筆"
     assert sample["非一般交易（未納入）"] == "0 筆"
     second = chat.ask(first["thread_id"], "走勢", LON, LAT)
-    assert "臺北市信義區預售屋" in second["answer"] and "預售屋以簽約日計，交屋後才列入，近兩年筆數偏少。" in second["answer"]
+    assert "臺北市信義區預售屋" in second["answer"] and "預售屋按簽約日計。" in second["answer"]
     quiet = answer([("highrise", RECENT, 1000, 50, 5.0)] * 30, analysis="trend")
     assert "預售屋" not in quiet["answer"]

@@ -124,3 +124,19 @@ def test_the_ridge_model_never_trains_on_rents(monkeypatch, tmp_path):
         "status": "unavailable", "reason": "x", "metrics": {}, "effects": []})
     assert hedonic_model.main(["--output", str(tmp_path / "m.json"), "--as-of", "2026-12-10"]) == 0
     assert {row["kind"] for row in seen["rows"]} == {"resale"}
+
+
+def test_historical_rent_chart_combines_reported_leases_without_polluting_whole_home(tmp_path):
+    old = {k: v for k, v in lease(1, "OLD", **{"租賃年月日": "1060601"}).items()
+           if k not in ("出租型態", "租賃住宅服務")}
+    old_rows = [{**old, "編號": f"OLD{i}", "source_row_id": f"c:{i}", "總額元": str(28000 + 2800 * i)}
+                for i in range(5)]
+    mains, archives, rents = sources(tmp_path, old_rows, [lease(1, "NEW")])
+    loaded = load_book(mains, archives, TODAY, rents=rents, presales=[])
+    assert rents_of(loaded).height == 1
+    result = analyze(loaded, points([]), query(analysis="chart", kind="rent_reported", months="since_2017",
+                     chart={"kind": "line", "x": "time", "y": "price_wan_ping", "scope": "district"}), PLACE, TODAY)
+    assert result["chart"]["grain"] == "year" and result["chart"]["y_unit"] == "元/坪/月"
+    assert result["chart"]["rows"][0]["x"] == "2017"
+    assert result["chart"]["rows"][0]["y"] == 1200
+    assert result["chart"]["rows"][0]["n"] == 5 and result["chart"]["n"] == 6

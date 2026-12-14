@@ -20,11 +20,11 @@ from app.analysis_query import (
     SCOPED,
     TYPE_LABELS,
     TYPE_ORDER,
-    _months_before,
+    period_start,
     _nearby_label,
 )
 
-KINDS = ("resale", "presale", "rent")
+KINDS = ("resale", "presale", "rent", "rent_reported")
 AREA_SCOPES = ("county", "county_and_neighbors", "mainland")
 CATEGORIES = ("time", "scope", "building_type", "county", "town")
 CATEGORY_LABELS = {"time": "時間", "scope": "範圍", "building_type": "屋型", "county": "縣市", "town": "行政區"}
@@ -216,7 +216,7 @@ def _fields_in(node: tuple) -> list[str]:
 
 def _dims_of(node: tuple, market: str) -> dict[str, int]:
     field_dims = {name: dict(spec[2]) for name, spec in FIELDS.items()}
-    if market == "rent":
+    if market in ("rent", "rent_reported"):
         for name in RENT_PER_MONTH:
             field_dims[name]["月"] = -1
     return _tree_dims(node, field_dims, market)
@@ -242,7 +242,7 @@ def _clean_dims(dims: dict[str, int]) -> dict[str, int]:
 
 
 def _unit_text(dims: dict[str, int], market: str) -> str:
-    names = {"money": "元" if market == "rent" else "萬元"}
+    names = {"money": "元" if market in ("rent", "rent_reported") else "萬元"}
     dims = _clean_dims(dims)
     if not dims:
         return "無單位"
@@ -505,7 +505,7 @@ def _hist(con, req: ChartRequest, market: str, params: dict[str, Any], labels: d
     expr, unit, x_label = _axis(req.x, market, params)
     width = req.bin_width
     if width is None:
-        width = DEFAULT_BIN.get(req.x) if market != "rent" else None
+        width = DEFAULT_BIN.get(req.x) if market not in ("rent", "rent_reported") else None
         if width is None:
             raise ValueError(f"請指定 bin_width（{x_label} 沒有預設分組寬度）。")
     params["w"] = float(width)
@@ -682,6 +682,8 @@ def create_chart(con, req: ChartRequest, query: dict, place: dict, today: date, 
     if market not in KINDS:
         raise ValueError(f"不支援的市場「{market}」；可用 resale、presale、rent。")
     _check(req)
+    if market == "rent_reported" and (req.kind != "line" or req.x != "time"):
+        raise ValueError("已申報住宅租約提供年度租金走勢。")
     radius = int(query["radius_m"])
     district = place["town"] if place["town"] == place["county"] else f"{place['county']}{place['town']}"
     if area_metrics(req.scope, req.x, req.y):
@@ -690,15 +692,19 @@ def create_chart(con, req: ChartRequest, query: dict, place: dict, today: date, 
         body = _area(con, req, query, place, boundary=boundary, years=years)
         return _safe({"kind": req.kind, "scope": req.scope, "market": market, "stat": None,
                       "percent": req.percent, **body})
-    months = int(query["months"])
-    start = _months_before(today, months)
+    months = query["months"]
+    start = period_start(today, months)
     params: dict[str, Any] = {
         "start": start.isoformat(), "end": today.isoformat(), "types": list(query["building_types"]),
         "px": float(place["x"]), "py": float(place["y"]), "radius_m": radius, "county": place["county"],
         "town": place["town"], "kind": market, "chart_scope": req.scope}
     labels = {"nearby": _nearby_label(radius, market), "district": district}
     warnings: list[str] = []
-    grain = _grain(req, months)
+    grain = _grain(req, months if isinstance(months, int) else 36)
+    if market == "rent_reported":
+        grain = "year"
+        labels = {key: f"{value}（已申報住宅租約）" for key, value in labels.items()}
+        warnings.append("單價為已申報住宅租約的每坪月租。本系列包含不同出租型態。")
     if req.kind == "line" or (req.kind == "bars" and req.x == "time"):
         body = _time(con, req, market, params, grain, start, today, labels, warnings)
     elif req.kind == "bars":

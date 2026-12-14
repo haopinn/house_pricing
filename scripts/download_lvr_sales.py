@@ -45,10 +45,17 @@ def _is_regular_resale_file(name: str) -> bool:
     ) is not None
 
 
+def canonical_header(fields: list[str]) -> list[str]:
+    """Observed legacy spelling of the same square-metre column."""
+    return ["車位移轉總面積平方公尺" if field == "車位移轉總面積(平方公尺)" else field
+            for field in fields]
+
+
 def validate_archive(
     fileobj: BinaryIO,
     *,
     regular_sales_only: bool = False,
+    sales_main_only: bool = False,
 ) -> dict[str, Any]:
     """Validate ZIP integrity, Manifest references, schemas, and CSV row widths."""
     try:
@@ -152,7 +159,8 @@ def validate_archive(
             if suffix == ".csv":
                 if schema_fields is None:
                     raise ArchiveValidationError(f"CSV {item['name']!r} has no usable schema")
-                if regular_sales_only and not _is_regular_resale_file(item["name"]):
+                if regular_sales_only and (not _is_regular_resale_file(item["name"]) or
+                                           (sales_main_only and not item["name"].lower().endswith("_a.csv"))):
                     counts["csv_ignored_by_sales_filter"] += 1
                     data_file_count += 1
                     continue
@@ -171,7 +179,7 @@ def validate_archive(
                                 f"CSV {item['name']!r} has {len(chinese_header)} columns; "
                                 f"schema {schema_name!r} has {len(schema_fields)}"
                             )
-                        if chinese_header != schema_fields:
+                        if canonical_header(chinese_header) != canonical_header(schema_fields):
                             raise ArchiveValidationError(
                                 f"CSV {item['name']!r} Chinese header differs from {schema_name!r}"
                             )
@@ -224,6 +232,7 @@ def download_latest(
     max_bytes: int = MAX_DOWNLOAD_BYTES,
     allow_octet_stream: bool = False,
     regular_sales_only: bool = False,
+    sales_main_only: bool = False,
 ) -> dict[str, Any]:
     """Download, validate, and atomically persist a content-addressed ZIP snapshot."""
     output_dir = Path(output_dir)
@@ -276,7 +285,7 @@ def download_latest(
             )
 
         with temp_path.open("rb") as archive_file:
-            inspection = validate_archive(archive_file, regular_sales_only=regular_sales_only)
+            inspection = validate_archive(archive_file, regular_sales_only=regular_sales_only, sales_main_only=sales_main_only)
 
         sha256 = digest.hexdigest()
         release_id = f"sha256-{sha256}"

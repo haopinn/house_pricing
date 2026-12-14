@@ -17,7 +17,7 @@ from typing import Any
 
 import polars as pl
 
-from scripts.download_lvr_sales import DEFAULT_OUTPUT_DIR, validate_archive
+from scripts.download_lvr_sales import DEFAULT_OUTPUT_DIR, canonical_header, validate_archive
 
 DEFAULT_PARQUET_ROOT = Path("data/parquet/moi_lvr/sales")
 # Rent stays out of the sales tree: sales readers glob sales*/ and expect the four sales tables.
@@ -33,6 +33,8 @@ TABLE_FILES = {"main": "main.parquet", "build": "build.parquet", "land": "land.p
 COHORTS = {
     # Regular resale (買賣) files; presale (_b) and rent (_c) never match this pattern.
     "sales": (r"[a-z]_lvr_land_a(?:_(?:build|land|park))?\.csv", TABLE_SCHEMA, TABLE_FILES),
+    "sales_main": (r"[a-z]_lvr_land_a\.csv", {"main": "schema-main.csv"}, {"main": "main.parquet"}),
+    "presale": (r"[a-z]_lvr_land_b\.csv", {"main": "schema-main-sale.csv"}, {"main": "main.parquet"}),
     # Rent (租賃) main table only.
     "rent": (r"[a-z]_lvr_land_c\.csv", {"main": "schema-main-rent.csv"}, {"main": "main.parquet"}),
 }
@@ -105,21 +107,34 @@ def _read_table_file(
     source_release_id: str,
     description: str,
     ingested_at_utc: str,
+    skipped: list[int] | None = None,
 ) -> pl.DataFrame:
     if RESERVED_COLUMNS.intersection(schema_fields):
         raise ValueError(f"source schema collides with generated lineage columns: {filename}")
     member = next(name for name in archive.namelist() if Path(name).name.casefold() == filename.casefold())
     records: list[list[str]] = []
+    row_numbers: list[int] = []
     with archive.open(member) as binary:
         reader = csv.reader(io.TextIOWrapper(binary, encoding="utf-8-sig", newline=""))
         header = next(reader)
         _english_header = next(reader)  # second line is the English alias header, not a data row
-        if header != schema_fields:
+        # Some historical presale files omit the trailing project name from their own schema.
+        if (re.fullmatch(r"[a-z]_lvr_land_b\.csv", filename, re.I)
+                and schema_fields[-1:] == ["建案名稱"] and header == schema_fields[:-1]):
+            schema_fields = schema_fields[:-1]
+        if canonical_header(header) != canonical_header(schema_fields):
             raise ValueError(f"source header changed after validation: {filename}")
+        if len(_english_header) != len(header):
+            raise ValueError(f"{filename} has mismatched header widths")
+        schema_fields = canonical_header(schema_fields)
         for record_number, row in enumerate(reader, start=1):
             if len(row) != len(header):
+                if skipped is not None:
+                    skipped.append(record_number)
+                    continue
                 raise ValueError(f"{filename} record {record_number} has an unexpected number of fields")
             records.append(row)
+            row_numbers.append(record_number)
 
     frame = pl.DataFrame(
         records,
@@ -127,7 +142,6 @@ def _read_table_file(
         orient="row",
     )
     source_file = Path(filename).name
-    row_numbers = list(range(1, len(records) + 1))
     return frame.with_columns(
         pl.lit(source_release_id).alias("source_release_id"),
         pl.lit(source_file).alias("source_file"),
@@ -173,20 +187,23 @@ def convert_archive_to_parquet(
     archive_path = Path(archive_path)
     source_sha256 = sha256_file(archive_path)
     source_release_id = f"sha256-{source_sha256}"
-    parquet_root = Path(parquet_root or (DEFAULT_PARQUET_ROOT if cohort == "sales" else DEFAULT_RENT_ROOT))
+    default_root = {"sales": DEFAULT_PARQUET_ROOT, "rent": DEFAULT_RENT_ROOT}.get(
+        cohort, DEFAULT_PARQUET_ROOT.with_name(cohort))
+    parquet_root = Path(parquet_root or default_root)
     parquet_root.mkdir(parents=True, exist_ok=True)
     output_dir = parquet_root / source_release_id
     if output_dir.exists():
         return _verify_existing(output_dir, source_sha256, cohort)
 
     with archive_path.open("rb") as archive_file:
-        archive_summary = validate_archive(archive_file, regular_sales_only=True)
+        archive_summary = validate_archive(archive_file, regular_sales_only=True, sales_main_only=cohort != "sales")
 
     staging_dir = Path(tempfile.mkdtemp(prefix=f".{source_release_id}.", dir=parquet_root))
     try:
         frames: dict[str, list[pl.DataFrame]] = defaultdict(list)
         schemas: dict[str, list[str]] = {}
         table_sources: dict[str, list[str]] = defaultdict(list)
+        quarantined: dict[str, list[int] | str] = {}
         with zipfile.ZipFile(archive_path) as archive:
             manifest_rows = _load_manifest(archive)
             for table, schema_filename in table_schema.items():
@@ -204,14 +221,19 @@ def convert_archive_to_parquet(
                         f"{cohort} file {filename!r} references {item['schema']!r}; "
                         f"expected {expected_schema!r}"
                     )
-                frame = _read_table_file(
-                    archive,
-                    filename,
-                    schemas[table],
-                    source_release_id,
-                    item["description"],
-                    ingested_at_utc,
-                )
+                skipped = [] if cohort == "presale" else None
+                try:
+                    frame = _read_table_file(
+                        archive, filename, schemas[table], source_release_id, item["description"],
+                        ingested_at_utc, skipped,
+                    )
+                except csv.Error:
+                    if skipped is None:
+                        raise
+                    quarantined[filename] = "unreadable_csv"
+                    continue
+                if skipped:
+                    quarantined[filename] = skipped
                 frames[table].append(frame)
                 table_sources[table].append(filename)
 
@@ -243,6 +265,7 @@ def convert_archive_to_parquet(
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "archive_validation": archive_summary,
             "tables": table_manifest,
+            "quarantined": quarantined,
         }
         (staging_dir / "manifest.json").write_text(
             json.dumps(release_manifest, ensure_ascii=False, indent=2) + "\n",

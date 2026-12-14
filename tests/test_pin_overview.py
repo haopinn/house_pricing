@@ -28,7 +28,7 @@ def test_overview_counts_every_building_type_within_one_kilometre(live):
     assert sum(f["properties"]["n"] for f in result["points"]["features"]) == 4
     assert len(result["range"]["features"]) == 1
     years = {row["year"]: row for row in result["years"]}
-    assert [row["year"] for row in result["years"]] == list(range(2021, 2027))
+    assert [row["year"] for row in result["years"]] == list(range(2017, 2027))
     assert (years[2026]["n"], years[2026]["mean"]) == (3, 86.7)                        # 60, 80 and 120
     assert years[2026]["lower"] is None                                                # fewer than 10 sites
     assert (years[2025]["n"], years[2025]["mean"]) == (1, 50.0)                       # 50, on 2025-12-09
@@ -49,6 +49,7 @@ def test_overview_draws_presale_as_a_second_history(live, monkeypatch):
     assert (result["n"], result["sites"], result["latest_trade_date"]) == (4, 3, "2026-10-01")     # unchanged by presale
     assert sum(f["properties"]["n"] for f in result["points"]["features"]) == 4
     assert result["presale"]["n"] == 2
+    assert result["presale"]["latest_trade_date"] == "2024-02-01"
     by_year = {row["year"]: row for row in result["presale"]["years"]}
     assert list(by_year) == [row["year"] for row in result["years"]]
     assert (by_year[2024]["n"], by_year[2024]["mean"]) == (2, 75.0)
@@ -68,16 +69,15 @@ def test_yearly_mean_pools_uneven_quarters_instead_of_averaging_them():
     # Two January deals (20 and 40) and one July deal (120): pooled mean 60. Averaging quarterly medians would give 75.
     rows = [row(date(2025, 1, 20), 20.0, "a"), row(date(2025, 1, 25), 40.0, "b"), row(date(2025, 7, 1), 120.0, "c")]
     result = history(rows, X, Y, date(2026, 12, 14), [row(date(2025, 4, 1), 101.0, "p")])
-    assert result["years"][-2] == {"year": 2025, "n": 3, "sites": 3, "mean": 60.0, "lower": None, "upper": None,
-                                   "partial": False}
+    assert result["years"][-2] == {"year": 2025, "n": 3, "sites": 3, "mean": 60.0, "lower": None, "upper": None}
     assert result["years"][-1]["n"] == 0 and result["years"][-1]["mean"] is None
     assert result["presale"]["years"][-2]["mean"] == 101.0
 
 
-def test_rolling_window_flags_partial_endpoint_years_and_keeps_gaps():
+def test_history_starts_in_2017_and_keeps_gaps():
     years = history([], X, Y, date(2026, 12, 14), [])["years"]
-    assert [row["year"] for row in years] == list(range(2021, 2027))
-    assert years[0]["partial"] and years[-1]["partial"] and not years[-2]["partial"]
+    assert [row["year"] for row in years] == list(range(2017, 2027))
+    assert all("partial" not in row for row in years)
     assert all(row["n"] == 0 and row["mean"] is None for row in years)
 
 
@@ -113,3 +113,18 @@ def test_overview_endpoint(tmp_path):
         with client(pin_overview) as session:
             response = session.post("/api/pin-overview", headers=ORIGIN, json=body)
             assert response.status_code == 503 and "secret" not in response.text
+
+
+def test_live_overview_filters_pre_2017_and_unlocated_deals(live, monkeypatch):
+    rows = [deal(i, "信義區", "highrise", day, 1200, price, market=market)
+            for i, day, price, market in [(1, date(2016, 12, 31), 100, "resale"),
+                (2, date(2017, 1, 1), 40, "resale"), (3, date(2017, 6, 5), 60, "resale"),
+                (4, date(2017, 4, 3), 75, "presale"), (5, date(2017, 3, 1), 99, "resale")]]
+    located = points([("r1", str(i), X + 50, Y) for i in range(1, 5)])
+    monkeypatch.setattr(LiveAnalysis, "_book", lambda *_: book(rows, ()))
+    monkeypatch.setattr(analysis_query, "read_points", lambda *_: (located, None))
+    result = live.overview(121.5, 25.0, TODAY)
+    assert result["n"] == 2 and result["years"][0]["mean"] == 50
+    assert result["latest_trade_date"] == "2017-06-05"
+    assert result["presale"]["years"][0]["mean"] == 75
+    assert result["presale"]["latest_trade_date"] == "2017-04-03"

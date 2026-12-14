@@ -19,7 +19,7 @@ from typing import Any
 import duckdb
 import polars as pl
 
-from app.pin_investigation import RADIUS_M, overview, window_start
+from app.pin_investigation import HISTORY_START, RADIUS_M, overview
 from scripts.hedonic_model import TREE_KIND, predict_log
 from scripts.moa_villages import Boundary
 from scripts.tree_model import predict_log as predict_tree_log
@@ -42,7 +42,7 @@ MIN_SAMPLE_N = 20
 # 實價登錄 files every deal in these cities under the city name instead of the district.
 CITIES_WITHOUT_DISTRICTS = ("新竹市", "嘉義市")
 FRACTIONS = [round(i / 50, 2) for i in range(51)]  # 0.0, 0.02, ..., 1.0
-KIND_ANALYSES = {"rent": ("summary", "estimate", "chart"), "presale": ("estimate", "chart")}  # resale offers every analysis
+KIND_ANALYSES = {"rent": ("summary", "estimate", "chart"), "presale": ("estimate", "chart"), "rent_reported": ("chart",)}  # resale offers every analysis
 TREE_SCHEMA = {"county": pl.String, "town": pl.String, "building_type": pl.String, "kind": pl.String,
                "trade_date": pl.Date, "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64,
                "x": pl.Float64, "y": pl.Float64}
@@ -68,16 +68,22 @@ class DealBook:
 
 
 def load_book(mains, archives, today: date, counties: tuple[str, ...] = ALL_COUNTIES, rents=(),
-              clean: bool = True) -> DealBook:
+              clean: bool = True, *, presales=None) -> DealBook:
     index = _archive_index(archives)
     released = {release: captured for release, (_path, captured) in index.items()}
-    stats = {"resale": Counter(), "rent": Counter()}
+    stats = {market: Counter() for market in ("resale", "rent", "presale")}
     rows: list[dict] = []
     for path in mains:
         rows += _resale_candidates(Path(path), {}, released, today, stats, types=TYPES, counties=counties,
                                    require_age=False, clean=clean)
+    if presales is not None:
+        rows = [row for row in rows if row["kind"] != "presale"]
+        for path in presales:
+            rows += _resale_candidates(Path(path), {}, released, today, stats, types=TYPES, counties=counties,
+                                       require_age=False, clean=clean, market="presale")
     for path in rents:  # rents are always clean
-        rows += _rent_candidates(Path(path), released, today, stats, types=TYPES, counties=counties)
+        rows += _rent_candidates(Path(path), released, today, stats, types=TYPES, counties=counties,
+                                 include_reported=presales is not None)
     if clean:
         leave_out_special(rows)
     _select(rows)
@@ -174,7 +180,7 @@ def open_connection(book: DealBook, points: pl.DataFrame) -> duckdb.DuckDBPyConn
 OVERVIEW = """SELECT trade_date, price_wan_ping, x, y, kind
 FROM located_deals
 WHERE x IS NOT NULL
-  AND kind <> 'rent'
+  AND kind IN ('resale', 'presale')
   AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
   AND trade_date BETWEEN $start AND $end
 ORDER BY deal_id"""
@@ -183,20 +189,20 @@ ORDER BY deal_id"""
 # `kind` is the market being analysed (resale, presale or rent); `scoped` keeps only that kind, `all_scoped` keeps all.
 # Rents are stored per month in 萬元/坪 like sales; all_scoped scales them to 元/坪/月 and 元/月.
 SCOPED = """WITH all_scoped AS (
-    SELECT 'nearby' AS scope, deal_id, building_type, trade_date, total_wan * CASE WHEN kind = 'rent' THEN 10000 ELSE 1 END AS total_wan, price_wan_ping * CASE WHEN kind = 'rent' THEN 10000 ELSE 1 END AS price_wan_ping, age_years, area_ping, TRUE AS located, kind
+    SELECT 'nearby' AS scope, deal_id, building_type, trade_date, total_wan * CASE WHEN kind IN ('rent', 'rent_reported') THEN 10000 ELSE 1 END AS total_wan, price_wan_ping * CASE WHEN kind IN ('rent', 'rent_reported') THEN 10000 ELSE 1 END AS price_wan_ping, age_years, area_ping, TRUE AS located, kind
     FROM located_deals
     WHERE x IS NOT NULL
       AND power(x - $px, 2) + power(y - $py, 2) <= power($radius_m, 2)
       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
-      AND list_contains($types, building_type)
+      AND ($kind = 'rent_reported' OR list_contains($types, building_type))
     UNION ALL
-    SELECT 'district', deal_id, building_type, trade_date, total_wan * CASE WHEN kind = 'rent' THEN 10000 ELSE 1 END, price_wan_ping * CASE WHEN kind = 'rent' THEN 10000 ELSE 1 END, age_years, area_ping, x IS NOT NULL, kind
+    SELECT 'district', deal_id, building_type, trade_date, total_wan * CASE WHEN kind IN ('rent', 'rent_reported') THEN 10000 ELSE 1 END, price_wan_ping * CASE WHEN kind IN ('rent', 'rent_reported') THEN 10000 ELSE 1 END, age_years, area_ping, x IS NOT NULL, kind
     FROM located_deals
     WHERE county = $county AND town = $town
       AND trade_date BETWEEN CAST($start AS DATE) AND CAST($end AS DATE)
-      AND list_contains($types, building_type)
+      AND ($kind = 'rent_reported' OR list_contains($types, building_type))
 ), scoped AS (
-    SELECT * FROM all_scoped WHERE kind = $kind
+    SELECT * FROM all_scoped WHERE kind = $kind OR ($kind = 'rent_reported' AND kind = 'rent')
 )"""
 
 SUMMARY = f"""SELECT s.scope,
@@ -350,6 +356,13 @@ ESTIMATE_LEVEL = 0.8  # the model's half width is the 80% quantile of calibratio
 AGE_EFFECT = "屋齡多 1 年"
 
 
+HISTORY_PERIOD = "since_2017"
+
+
+def period_start(today: date, months: int | str) -> date:
+    return HISTORY_START if months == HISTORY_PERIOD else _months_before(today, int(months))
+
+
 def _months_before(day: date, months: int) -> date:
     year, month0 = divmod(day.year * 12 + day.month - 1 - months, 12)
     month = month0 + 1
@@ -358,7 +371,7 @@ def _months_before(day: date, months: int) -> date:
 
 def _nearby_label(radius_m: int, kind: str) -> str:
     distance = f"{radius_m // 1000} 公里" if radius_m % 1000 == 0 else f"{radius_m} 公尺"
-    return f"圖釘 {distance}內有座標的{'租約' if kind == 'rent' else '成交'}"
+    return f"圖釘 {distance}內有座標的{'租約' if kind in ('rent', 'rent_reported') else '成交'}"
 
 
 def _quarters(start: date, end: date) -> list[str]:
@@ -640,8 +653,10 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
     analysis = query["analysis"]
     if analysis not in ANALYSES and analysis != "chart":
         raise ValueError(f"unknown analysis: {analysis}")
-    months = NEW_BUILD_MONTHS if analysis == "new_build" else int(query["months"])
-    start = _months_before(today, months)
+    months = NEW_BUILD_MONTHS if analysis == "new_build" else query["months"]
+    if analysis == "estimate" and months == HISTORY_PERIOD:
+        months = 60
+    start = period_start(today, months)
     radius = int(query["radius_m"])
     base = {"start": start.isoformat(), "end": today.isoformat(), "types": list(query["building_types"]),
             "px": float(place["x"]), "py": float(place["y"]), "radius_m": radius,
@@ -694,33 +709,50 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
 class LiveAnalysis:
     """Per-request analysis over pinned releases and the live MOA points. One DealBook per `today`."""
 
-    def __init__(self, mains, archives, state, boundary, model=None, rents=()):
-        self._mains = list(mains)
+    def __init__(self, mains, archives, state, boundary, model=None, rents=(), *, history=None):
+        history_sales, presales, history_rents = history if history is not None else ([], None, [])
+        self._mains = [*mains, *history_sales]
+        self._presales = presales
+        self._history_paths = list(dict.fromkeys([*history_sales, *(presales or []), *history_rents]))
+        self._history_points = None
         self._archives = list(archives)
         self._state = Path(state)
         self._boundary = boundary
         self._model = model
-        self._rents = list(rents)
+        self._rents = list(dict.fromkeys([*rents, *history_rents]))
         self._books: dict[date, DealBook] = {}
 
     def _book(self, today: date) -> DealBook:
         if today not in self._books:
-            self._books = {today: load_book(self._mains, self._archives, today, rents=self._rents)}
+            options = {"presales": self._presales} if self._presales is not None else {}
+            self._books.clear()
+            self._books[today] = load_book(self._mains, self._archives, today, rents=self._rents, **options)
+        if self._history_paths and self._history_points is None:
+            from app.analysis_history import matched_history_points
+            self._history_points = matched_history_points(
+                self._history_paths, self._state, self._boundary, today, POINT_SCHEMA)
         return self._books[today]
+
+    def _points(self):
+        points, epoch = read_points(self._state)
+        if self._history_points is not None:
+            points = pl.concat([points, self._history_points]).unique(
+                subset=["release", "row_id"], keep="first")
+        return points, epoch
 
     def __call__(self, query: dict, longitude: float, latitude: float, today: date) -> dict | None:
         place = locate_pin(self._boundary, longitude, latitude)
         if place is None:
             return None
         book = self._book(today)
-        points, epoch = read_points(self._state)
+        points, epoch = self._points()
         years = None
         from app.charts import area_metrics
         spec = query.get("chart") or {}
         if query.get("analysis") == "chart" and area_metrics(spec.get("scope", "nearby"), spec.get("x"), spec.get("y")):
             # complete calendar years, needed only by regional comparisons
             from app.chart_regions import complete_years
-            years = complete_years(self._mains, self._rents, today, int(query["months"]))
+            years = complete_years(self._mains, self._rents, today, query["months"])
         result = analyze(book, points, query, place, today, self._model, boundary=self._boundary, years=years)
         result.update(
             place={"county": place["county"], "town": place["town"], "longitude": longitude,
@@ -732,14 +764,15 @@ class LiveAnalysis:
         return result
 
     def overview(self, longitude: float, latitude: float, today: date) -> dict | None:
-        """Shown when a pin is placed: five years of located deals within 1 km, the same deals the chat counts."""
+        """Shown when a pin is placed: located deals since 2017 within 1 km, the same deals the chat counts."""
         place = locate_pin(self._boundary, longitude, latitude)
         if place is None:
             return None
-        points, _epoch = read_points(self._state)
-        with closing(open_connection(self._book(today), points)) as con:
+        book = self._book(today)
+        points, _epoch = self._points()
+        with closing(open_connection(book, points)) as con:
             found = con.execute(OVERVIEW, {"px": place["x"], "py": place["y"], "radius_m": RADIUS_M,
-                                           "start": window_start(today), "end": today}).fetchall()
+                                           "start": HISTORY_START, "end": today}).fetchall()
         rows = [{"trade_date": day, "price_wan_ping": price, "x": x, "y": y, "location_group": (round(x), round(y))}
                 for day, price, x, y, kind in found if kind != "presale"]
         presale = [{"trade_date": day, "price_wan_ping": price, "x": x, "y": y, "location_group": (round(x), round(y))}

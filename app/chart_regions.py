@@ -14,7 +14,7 @@ from typing import Any
 
 import polars as pl
 
-from app.analysis_query import CITIES_WITHOUT_DISTRICTS, MIN_SAMPLE_N, _months_before
+from app.analysis_query import CITIES_WITHOUT_DISTRICTS, MIN_SAMPLE_N, period_start
 from scripts.moa_villages import Boundary
 from scripts.pin_valuation_data import ALL_COUNTIES, RENT_LEASE, RENT_REQUIRED
 
@@ -114,13 +114,13 @@ def _columns_ok(path: str) -> bool:
     return set(RENT_REQUIRED + RENT_LEASE) <= set(fields)
 
 
-def complete_years(mains, rents, today: date, months: int) -> tuple[int, int] | None:
+def complete_years(mains, rents, today: date, months: int | str) -> tuple[int, int] | None:
     """(start_year, end_year) for the regional comparison, or None when fewer than two years are usable.
 
     Start is the earliest complete resale year inside the window. End is the latest year that is complete for
     resale and rent, where every rent release of that year has the needed columns. Only schemas are read.
     """
-    start = _months_before(today, months)
+    start = period_start(today, months)
     resale = {year for year in _complete(mains) if start <= date(year, 1, 1) and year < today.year}
     if not resale:
         return None

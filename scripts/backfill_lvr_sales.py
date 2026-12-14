@@ -46,6 +46,7 @@ def backfill(
     end: str = "115S3",
     raw_root: Path = DEFAULT_RAW_ROOT,
     parquet_root: Path = DEFAULT_PARQUET_ROOT,
+    main_only: bool = False,
 ) -> list[dict[str, object]]:
     results: list[dict[str, object]] = []
     for season in iter_seasons(start, end):
@@ -58,10 +59,12 @@ def backfill(
             Path(raw_root) / f"season={season}",
             allow_octet_stream=True,
             regular_sales_only=True,
+            **({"sales_main_only": True} if main_only else {}),
         )
         converted = convert_archive_to_parquet(
             Path(downloaded["archive_path"]),
             Path(parquet_root) / f"season={season}",
+            **({"cohort": "sales_main"} if main_only else {}),
         )
         result: dict[str, object] = {
             "season": season,
@@ -91,9 +94,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--end", default="115S3", help="last quarter, default 115S3 (latest verified catalog entry)")
     parser.add_argument("--raw-root", type=Path, default=DEFAULT_RAW_ROOT)
     parser.add_argument("--parquet-root", type=Path, default=DEFAULT_PARQUET_ROOT)
+    parser.add_argument("--main-only", action="store_true", help="validate and convert only the sales main tables")
     args = parser.parse_args(argv)
     try:
-        results = backfill(args.start, args.end, args.raw_root, args.parquet_root)
+        results = backfill(args.start, args.end, args.raw_root, args.parquet_root, **({"main_only": True} if args.main_only else {}))
     except Exception as exc:
         parser.exit(1, f"ERROR: {exc}\n")
     print(f"completed seasons: {len(results)}")

@@ -387,3 +387,16 @@ def test_one_parameter_switches_every_number_to_another_kind():
     district, nearby = result["scopes"]["district"], result["scopes"]["nearby"]
     assert (district["n"], district["median"], nearby["n"], nearby["median"]) == (5, 60.0, 2, None)
     assert result["coverage"] == pytest.approx(0.4)
+
+
+def test_official_historical_presale_uses_contract_and_excludes_transfer_proxy(tmp_path):
+    proxy = source_row("a:1", "PROXY", **{"交易年月日": "1060601", "建築完成年月": "1100101"})
+    old = source_row("b:1", "CONTRACT", **{"交易年月日": "1060201", "建築完成年月": "",
+                                           "source_area_description": "臺北市預售屋買賣"})
+    other = source_row("b:2", "CANCELLED", **{"交易年月日": "1060301", "解約情形": "是"})
+    paths, raw = write_batches(tmp_path, [[proxy], [old], [other]])
+    loaded = load_book(paths[:1], raw, TODAY, presales=paths[1:])
+    assert loaded.deals.select("kind", "trade_date", "price_wan_ping").rows() == [
+        ("presale", date(2017, 2, 1), 50.0)
+    ]
+    assert loaded.members["row_id"].to_list() == ["b:1"]

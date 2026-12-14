@@ -21,6 +21,7 @@ from scripts.pin_mlflow import load_champions, record_pin
 from scripts.pin_valuation_data import live_transactions
 from scripts.pin_valuation_model import MARKETS, RADIUS_M, features, interval_log, predict_log
 
+HISTORY_START = date(2017, 1, 1)
 SCHEMA_VERSION = 1
 CELL_M = 100.0
 MIN_LOCATIONS = 20
@@ -160,7 +161,7 @@ def _mean_band(sums: np.ndarray, counts: np.ndarray, seed: int) -> tuple[float, 
     return float(lower), float(upper)
 
 
-def _year(year: int, rows: list[dict], partial: bool, band: bool) -> dict:
+def _year(year: int, rows: list[dict], band: bool) -> dict:
     totals: dict[object, list[float]] = {}  # location group -> [price sum, row count]
     for row in rows:
         total = totals.setdefault(row["location_group"], [0.0, 0])
@@ -173,19 +174,17 @@ def _year(year: int, rows: list[dict], partial: bool, band: bool) -> dict:
         sums, counts = (np.array(column, dtype=float) for column in zip(*totals.values()))
         lower, upper = (_display(v) for v in _mean_band(sums, counts, SEED))
     return {"year": year, "n": n, "sites": len(totals), "mean": _display(mean) if mean is not None else None,
-            "lower": lower, "upper": upper, "partial": partial}
+            "lower": lower, "upper": upper}
 
 
 def _years(start: date, today: date, rows: list[dict], band: bool) -> list[dict]:
-    """Calendar years from the window's first year to today's year. A year is partial when the window does not
-    cover all of it, which can only happen at the two endpoints. Years with no deals stay in as gaps."""
+    """Years with no deals stay in the series as gaps."""
     by_year: dict[int, list[dict]] = {}
     for row in rows:
         by_year.setdefault(row["trade_date"].year, []).append(row)
     years = []
     for year in range(start.year, today.year + 1):
-        partial = date(year, 1, 1) < start or date(year, 12, 31) > today
-        years.append(_year(year, by_year.get(year, []), partial, band))
+        years.append(_year(year, by_year.get(year, []), band))
     return years
 
 
@@ -219,13 +218,15 @@ def _range(x0: float, y0: float) -> dict:
 
 def overview(rows: list[dict], x0: float, y0: float, today: date, presale: list[dict]) -> dict:
     """History around a pin without an estimate. Rows: trade_date, price_wan_ping, x, y, location_group.
-    Yearly arithmetic means over the rolling five-year window; resale carries a 95% band, presale does not.
+    Yearly arithmetic means since 2017; resale carries a 95% band, presale does not.
     `presale` has the same shape and is reported apart, so the counts above stay existing homes only."""
-    start = window_start(today)
+    start = HISTORY_START
     return {"n": len(rows), "sites": len({row["location_group"] for row in rows}),
             "latest_trade_date": max((row["trade_date"] for row in rows)).isoformat() if rows else None,
             "points": _points(rows), "range": _range(x0, y0), "years": _years(start, today, rows, band=True),
-            "presale": {"n": len(presale), "years": _years(start, today, presale, band=False)}}
+            "presale": {"n": len(presale),
+                        "latest_trade_date": max((row["trade_date"] for row in presale)).isoformat() if presale else None,
+                        "years": _years(start, today, presale, band=False)}}
 
 
 def _estimate(models: ApprovedModels, request: PinRequest, rows: list[dict], x0: float, y0: float,
