@@ -8,6 +8,10 @@
 
 核心原則是 **LLM 只負責理解問題，從不計算數字**。畫面上的每個數字都來自參數化 SQL、確定性計算或通過驗證的模型；每個查詢結果都附上 SQL、參數、樣本數 `n` 與資料範圍，可以逐一追查。
 
+![落釘問答出圖：附近與行政區的年度走勢、追問「改成每季」、跨縣市各行政區的年化漲幅與毛租金報酬率散點，最後展開 Analysis Evidence 的 SQL](docs/screenshots/pin-charts.gif)
+
+<sub>落釘後用自然語言要圖，追問時沿用前一輪條件；跨區散點列出納入與未納入的行政區。真實資料與真實 LLM 解析（2026-12-14），每題等待 LLM 的約 8 秒已剪成 1 秒。</sub>
+
 ![落釘問答：圖釘 1 公里內的季度走勢、與行政區的比較，以及展開的 Analysis Evidence（SQL 與參數）](docs/screenshots/ask.png)
 
 <sub>落釘後問「近一年走勢」：答案、季度圖表與 Analysis Evidence（SQL、參數、樣本數）。</sub>
@@ -29,7 +33,7 @@
 | **The LLM never computes numbers** | Each turn the LLM returns only a `Patch`: the query fields this sentence changes. `Patch` is a strict Pydantic model with enum or bounded fields and no extra keys, so a prompt injection can at most change a filter. Program code merges state, runs SQL and writes the answer from templates. | [`app/analysis_chat.py`](app/analysis_chat.py) |
 | **Refuses when it should** | Code enforces: pins off the main island are refused, `n < 5` gives no median, `n < 20` is flagged, missing inputs trigger a follow-up question. Forecasts, other places and requests for raw SQL are classified as unsupported and answered without running a query. | [`app/analysis_query.py`](app/analysis_query.py) |
 | **Every answer is traceable** | Each query answer expands into Analysis Evidence: SQL and parameters, spatial scope, where each filter came from (this turn / carried over / default), `n`, data freshness, model version and an execution trace. Offline builds are reproducible from SHA-256 manifests. | [Phase Path](docs/phase-path.md#p0b-落釘多輪問答) |
-| **Whitelisted charts** | `create_chart` draws only line, bar, histogram and scatter charts, from the same parameterized query as the answer. | [`app/analysis_chat.py`](app/analysis_chat.py) |
+| **Whitelisted charts** | The LLM fills only a typed `Patch.chart`; `create_chart` draws line, bar, histogram and scatter charts from the same parameterized query as the answer. Follow-ups edit the chart ("改成每季"), and a district-level scatter compares annualized price growth with gross rental yield across neighbouring counties, listing the districts left out and why. | [`app/charts.py`](app/charts.py) · [`app/chart_regions.py`](app/chart_regions.py) |
 | **Point-in-time evaluation** | A deal counts as public on the later of its deal date + 90 days and the end of the quarter its release first appeared. Temporal backtests and interval calibration use only deals public before the valuation date. | [Single model](research/single_model.md) |
 | **Immutable raw data** | Raw ZIPs are stored by SHA-256 and written via temp file + replace; Parquet is partitioned by release; a header or schema mismatch fails closed. | [`scripts/`](scripts/) |
 | **Gates set before results** | Release thresholds are written into code before a run; a model that misses them is not shipped, and the result is still recorded in the research notes. | [Decision log](docs/north-star.md#8-決策紀錄與-backlog) |
