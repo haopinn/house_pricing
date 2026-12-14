@@ -27,15 +27,11 @@ function intervalText(row) {
   return row.lower == null ? '—' : `${pinText(row.lower)}–${pinText(row.upper)}`;
 }
 
-function yearText(row) {
-  return row.partial ? `${row.year}（部分）` : `${row.year}`;
-}
-
 function renderYears(rows, presale) {
   pinYears.replaceChildren(...rows.map((row, index) => {
     const tr = document.createElement('tr');
     const sale = presale[index] || {};
-    const cells = [yearText(row), pinText(row.n), pinText(row.sites),
+    const cells = [String(row.year), pinText(row.n), pinText(row.sites),
       row.mean == null ? '—' : pinText(row.mean), intervalText(row),
       pinText(sale.n ?? 0), sale.mean == null ? '—' : pinText(sale.mean)];
     cells.forEach((text, index) => {
@@ -94,7 +90,7 @@ function drawChart(years, presale) {
   const step = Math.max(1, Math.ceil(40 * lastIndex / plotW));
   years.forEach((row, i) => {
     if (i === lastIndex || (i % step === 0 && xAt(lastIndex) - xAt(i) > 37)) {
-      ctx.fillText(String(row.year) + (row.partial ? '*' : ''), xAt(i), h - pad.b + 16);
+      ctx.fillText(String(row.year), xAt(i), h - pad.b + 16);
     }
   });
   ctx.textAlign = 'left';
@@ -181,12 +177,17 @@ function homeSummaryText(data) {
   if (!data.n) return '1 公里內沒有已定位的成屋成交。';
   const few = data.sites < 20 ? '位置不足 20 處，僅供參考。' : '';
   return `1 公里內已定位成屋成交 ${pinText(data.n)} 筆（${pinText(data.sites)} 處位置），含公寓、華廈和住宅大樓。`
-    + `${few}最近成交日 ${data.latest_trade_date}。`;
+    + `${few}成屋成交至 ${latestMonth(data.latest_trade_date)}。`;
+}
+
+function latestMonth(day) {
+  const [year, month] = day.split('-');
+  return `${year} 年 ${Number(month)} 月`;
 }
 
 function summaryText(data) {
   const home = homeSummaryText(data);
-  return data.presale?.n > 0 ? `${home}另有預售屋 ${pinText(data.presale.n)} 筆，以虛線表示。` : home;
+  return data.presale?.n > 0 ? `${home}另有預售屋 ${pinText(data.presale.n)} 筆，預售簽約至 ${latestMonth(data.presale.latest_trade_date)}。` : home;
 }
 
 // Runs whenever the pin lands somewhere. A newer pin cancels the older request.

@@ -70,7 +70,7 @@ def test_five_turns_change_only_the_named_field():
     first = chat.ask(None, "這附近最近一年的房價和成交量是多少？", LON, LAT)
     assert first["status"] == "answered" and first["turn"] == 1
     assert first["query"] == {**DEFAULT_QUERY, "analysis": "summary", "months": 12}
-    for fragment in ("3 筆", "樣本不足", "信義區", "5 筆", "80", "60%"):
+    for fragment in ("3 筆", "樣本不足", "信義區", "5 筆", "80"):
         assert fragment in first["answer"]
     assert "成交量" not in first["answer"]           # located counts are never called volume
     previous = first
@@ -159,16 +159,16 @@ def test_evidence_has_eight_sections_in_order():
     assert [step["node"] for step in trace] == ["interpret", "merge", "query", "respond"]
     assert all(step["ms"] >= 0 and step["status"] == "ok" for step in trace)
     text = json.dumps(first["evidence"], ensure_ascii=False)
-    for fragment in (MODEL, "未使用", "EPSG:3826", "2026-11-24", "2026-12-10 15:27", "2026-10-01", "60%"):
+    for fragment in (MODEL, "未使用", "EPSG:3826", "2026-11-24", "2026-12-10 15:27", "2026-10-01"):
         assert fragment in text
 
 
 def test_naming_a_default_value_is_not_shown_as_inherited():
-    chat, _ = talk(patch(analysis="summary", months=60), patch(radius_m=500))
-    first = chat.ask(None, "過去五年的房價", LON, LAT)
-    assert filters(first)["期間"] == ("近 60 個月", "本輪指定")
+    chat, _ = talk(patch(analysis="summary", months="since_2017"), patch(radius_m=500))
+    first = chat.ask(None, "從 2017 年起的房價", LON, LAT)
+    assert filters(first)["期間"] == ("自 2017 年起", "本輪指定")
     second = chat.ask(first["thread_id"], "500 公尺", LON, LAT)
-    assert filters(second)["期間"] == ("近 60 個月", "沿用") and filters(second)["半徑"] == ("500 公尺", "本輪修改")
+    assert filters(second)["期間"] == ("自 2017 年起", "沿用") and filters(second)["半徑"] == ("500 公尺", "本輪修改")
 
 
 def test_percent_rounds_like_the_chart():
@@ -248,3 +248,26 @@ def test_ask_endpoint_rejects_bad_requests_and_hides_failures(tmp_path):
         assert response.status_code == 503 and "secret" not in response.text
     with client(tmp_path / "third", None) as session:
         assert session.post("/api/ask", headers=ORIGIN, json=body).status_code == 503
+
+
+def test_geocode_coverage_is_private_in_ask_response(tmp_path, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error")
+    chat, _ = talk(patch(analysis="summary", months=12))
+    with client(tmp_path, chat) as session:
+        response = session.post("/api/ask", headers=ORIGIN, json={
+            "longitude": LON, "latitude": LAT, "question": "12 個月成交"})
+    assert response.status_code == 200
+    data = response.json()
+    assert "60%" not in str(data) and "行政區定位率" not in str(data)
+    assert "located" not in data["scopes"]["district"]
+    assert "district_sample=5 district_geocoded_share=0.6000" in caplog.text
+
+
+def test_history_default_can_be_shortened_and_restored():
+    chat, _ = talk(patch(analysis="summary"), patch(months=12), patch(months="since_2017"))
+    first = chat.ask(None, "附近成交", LON, LAT)
+    second = chat.ask(first["thread_id"], "近一年", LON, LAT)
+    third = chat.ask(first["thread_id"], "從 2017 年開始", LON, LAT)
+    assert first["query"]["months"] == third["query"]["months"] == "since_2017"
+    assert "自 2017 年起" in first["answer"] and "近 12 個月" in second["answer"]
+    assert section(third, "Generated SQL")["sql"][0]["params"]["start"] == "2017-01-01"

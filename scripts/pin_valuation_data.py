@@ -363,7 +363,7 @@ def _gate(record_id: str, trade: date | None, released: date | None, as_of: date
 
 def _candidate(row: dict, *, market: str, county: str, release: str, released: date | None, as_of: date,
                has_status: bool, types: dict[str, str] = BUILDING_TYPES, require_age: bool = True,
-               clean: bool = False) -> dict:
+               clean: bool = False, historical_presale: bool = False) -> dict:
     """One in-scope source row. `reason` stays None only for a row that may enter valuation."""
     record_id = _text(row, "編號")
     trade = roc_date(_text(row, "交易年月日"))
@@ -375,7 +375,7 @@ def _candidate(row: dict, *, market: str, county: str, release: str, released: d
             "kind": market, "special": False}
     if clean:
         cand["special"] = any(note in _text(row, REMARK) for note in SPECIAL_NOTES)
-    if market == "presale" and not has_status:
+    if market == "presale" and not has_status and not historical_presale:
         cand["reason"] = "no_status_column"  # older schema: cancellation status cannot be verified
     elif (gate := _gate(record_id, trade, released, as_of)) is not None:
         cand["reason"] = gate
@@ -396,28 +396,30 @@ def _candidate(row: dict, *, market: str, county: str, release: str, released: d
 def _resale_candidates(path: Path, links: dict, released: dict, as_of: date, stats: dict,
                        types: dict[str, str] = BUILDING_TYPES,
                        counties: tuple[str, ...] = COUNTIES, require_age: bool = True,
-                       clean: bool = False) -> list[dict]:
+                       clean: bool = False, *, market: str = "resale") -> list[dict]:
     release = path.parent.name
     try:
         fields = pl.read_parquet_schema(path)
     except (OSError, pl.exceptions.PolarsError):
         raise BuildError(f"source schema fault: unreadable {release}") from None
     required = RESALE_REQUIRED + ((REMARK,) if clean else ())
+    if market == "presale":
+        required = tuple(name for name in required if name != "建築完成年月")
     _require(fields, required, release)
     if any(fields[c] != pl.String for c in required):
         raise BuildError(f"source schema fault in {release}: required columns must be text")
     has_status = CANCEL in fields
     frame = pl.read_parquet(path, columns=list(required) + ([CANCEL] if has_status else []))
-    kept = _in_scope(frame, stats["resale"], types)
+    kept = _in_scope(frame, stats[market], types)
     out = []
     for row in kept.iter_rows(named=True):
         county = _county(_text(row, "source_area_description"), counties)
         if county is None:
-            stats["resale"]["out_of_county"] += 1
+            stats[market]["out_of_county"] += 1
             continue
-        cand = _candidate(row, market="resale", county=county, release=release,
+        cand = _candidate(row, market=market, county=county, release=release,
                           released=released.get(release), as_of=as_of, has_status=has_status, types=types,
-                          require_age=require_age, clean=clean)
+                          require_age=require_age, clean=clean, historical_presale=market == "presale")
         cand["point"] = _resale_point(links.get((release, cand["row_id"])), as_of)
         out.append(cand)
     return out
@@ -444,7 +446,7 @@ def _rent_candidate(row: dict, *, county: str, release: str, released: date | No
         return cand
     area, total_wan = area_sqm / PING_SQM, total / 10000
     price = total_wan / area
-    building = types[_text(row, "建物型態")]
+    building = types.get(_text(row, "建物型態"), "other")
     rooms = _int(_text(row, "建物現況格局-房"))
     age = age_years(roc_date(_text(row, "建築完成年月")), trade)
     cand.update(building_type=building, area_ping=area, rooms=rooms, age_years=age, price_wan_ping=price,
@@ -458,29 +460,31 @@ def _rent_candidate(row: dict, *, county: str, release: str, released: date | No
 
 
 def _rent_candidates(path: Path, released: dict, as_of: date, stats: dict,
-                     types: dict[str, str] = BUILDING_TYPES, counties: tuple[str, ...] = COUNTIES) -> list[dict]:
-    """Whole-home or whole-unit leases for housing use, cleaned as in resale. Old releases without the lease type give none."""
+                     types: dict[str, str] = BUILDING_TYPES, counties: tuple[str, ...] = COUNTIES,
+                     *, include_reported: bool = False) -> list[dict]:
+    """Select verified whole-home leases and optionally retain other reported residential leases."""
     release = path.parent.name
     try:
         fields = pl.read_parquet_schema(path)
     except (OSError, pl.exceptions.PolarsError):
         raise BuildError(f"source schema fault: unreadable {release}") from None
     _require(fields, RENT_REQUIRED, release)
-    if any(column not in fields for column in RENT_LEASE):
-        return []  # rooms cannot be told from whole homes, so nothing from this release is a rent
-    if any(fields[c] != pl.String for c in RENT_REQUIRED + RENT_LEASE):
+    has_lease_fields = all(column in fields for column in RENT_LEASE)
+    if not has_lease_fields and not include_reported:
+        return []
+    required = RENT_REQUIRED + (RENT_LEASE if has_lease_fields else ())
+    if any(fields[c] != pl.String for c in required):
         raise BuildError(f"source schema fault in {release}: required columns must be text")
-    frame = pl.read_parquet(path, columns=list(RENT_REQUIRED + RENT_LEASE))
+    frame = pl.read_parquet(path, columns=list(required))
     counter = stats["rent"]
     counter["source_rows"] += frame.height
-    cleaned = frame.with_columns(pl.all().fill_null("").str.strip_chars())  # null cells count as empty text
-    kept = cleaned.filter(
-        pl.col("交易標的").is_in(list(RENT_OBJECTS))
-        & pl.col("主要用途").is_in(list(RENT_USES))
-        & pl.col("建物型態").is_in(list(types))
-        & (pl.col("出租型態") == RENT_WHOLE)
-        & ~pl.col("租賃住宅服務").str.contains(SOCIAL_HOUSING, literal=True)
-    )
+    cleaned = frame.with_columns(pl.all().fill_null("").str.strip_chars())
+    whole = ((pl.col("出租型態") == RENT_WHOLE)
+             & ~pl.col("租賃住宅服務").str.contains(SOCIAL_HOUSING, literal=True)) if has_lease_fields else pl.lit(False)
+    kept = cleaned.filter(pl.col("交易標的").is_in(list(RENT_OBJECTS)) & pl.col("主要用途").is_in(list(RENT_USES)))
+    kept = kept.with_columns((whole & pl.col("建物型態").is_in(list(types))).alias("verified_whole"))
+    if not include_reported:
+        kept = kept.filter("verified_whole")
     counter["out_of_scope"] += frame.height - kept.height
     out = []
     for row in kept.iter_rows(named=True):
@@ -488,8 +492,11 @@ def _rent_candidates(path: Path, released: dict, as_of: date, stats: dict,
         if county is None:
             counter["out_of_county"] += 1
             continue
-        out.append(_rent_candidate(row, county=county, release=release, released=released.get(release),
-                                   as_of=as_of, types=types))
+        cand = _rent_candidate(row, county=county, release=release, released=released.get(release),
+                               as_of=as_of, types=types)
+        if not row["verified_whole"]:
+            cand["kind"] = "rent_reported"
+        out.append(cand)
     return out
 
 
@@ -564,7 +571,7 @@ def _select(candidates: list[dict]) -> None:
                 c["reason"] = blocked
             continue
         ranked = sorted(valid, key=lambda c: (
-            c["point"] is None, max(c["released"], c["point"][2]) if c["point"] else c["released"],
+            c["kind"] == "rent_reported", c["point"] is None, max(c["released"], c["point"][2]) if c["point"] else c["released"],
             c["release"], c["row_id"],
         ))
         for c in ranked[1:]:
