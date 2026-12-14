@@ -13,7 +13,7 @@
   const ASK_SCOPE_COLOR = { nearby: '#1f5f9e', district: '#8b4326', presale: '#6a4c93' };
   const ASK_FIELD_NAMES = {
     analysis: '分析', kind: '類型', months: '期間', building_types: '屋型', radius_m: '半徑', budget_wan: '預算',
-    area_ping: '坪數', age_years: '屋齡', rooms: '房數', pin: '位置',
+    area_ping: '坪數', age_years: '屋齡', rooms: '房數', pin: '位置', chart: '圖表',
   };
   const ASK_NO_RUN = '本輪沒有執行查詢';
 
@@ -55,7 +55,7 @@
     return el;
   }
 
-  function askTable(head, rows) {
+  function askTable(head, rows, summary = '圖表資料') {
     const table = askEl('table');
     const thead = askEl('thead');
     const headRow = askEl('tr');
@@ -75,7 +75,7 @@
     const wrap = askEl('div', null, 'ask-table');
     wrap.append(table);
     const details = askEl('details');
-    details.append(askEl('summary', '圖表資料'), wrap);
+    details.append(askEl('summary', summary), wrap);
     return details;
   }
 
@@ -112,7 +112,7 @@
 
   // About four round ticks that cover [lo, hi].
   function askTicks(lo, hi, count = 4) {
-    if (lo === hi) {
+    if (hi - lo < Number.EPSILON * Math.max(1, Math.abs(lo), Math.abs(hi)) * 16) {
       lo -= 1;
       hi += 1;
     }
@@ -141,7 +141,7 @@
   }
 
   function askColor(item) {
-    return ASK_SCOPE_COLOR[item.scope] || ASK_MUTED;
+    return item.color || ASK_SCOPE_COLOR[item.scope] || ASK_MUTED;
   }
 
   // Entries wrap to a new row before they would pass the right edge; a row is 14 units tall.
@@ -287,15 +287,18 @@
     return width;
   }
 
-  // Labels from left to right, each centred on its x. The last one is anchored to its end when it would pass
-  // the right edge, and left out when that would overlap the label before it.
+  // Reserve space for the final tick before thinning intermediate labels.
   function askXLabels(svg, labels, y) {
+    if (!labels.length) return;
+    const last = labels[labels.length - 1];
+    const w = askTextWidth(last.text);
+    const limit = last.x - (last.x + w / 2 > ASK_W ? w : w / 2);
     let right = -Infinity;
     labels.forEach(({ x, text }, index) => {
       const width = askTextWidth(text);
       const edge = index === labels.length - 1 && x + width / 2 > ASK_W;
       const left = edge ? x - width : x - width / 2;
-      if (left < right + 4) return;
+      if (left < right + 4 || (index > 0 && index < labels.length - 1 && left + width + 4 > limit)) return;
       svg.append(askSvgText(x, y, text, { 'text-anchor': edge ? 'end' : 'middle' }));
       right = edge ? x : x + width / 2;
     });
@@ -531,10 +534,308 @@
     bars: askBarsChart, scatter: askScatterChart };
 
   function askChart(chart) {
-    if (!chart || !Object.hasOwn(ASK_CHARTS, chart.kind)) return null;
+    if (!chart) return null;
+    // create_chart payloads carry chart.rows; the older kinds below keep their own shapes.
+    if (Array.isArray(chart.rows)) return askRowsFigure(chart);
+    if (!Object.hasOwn(ASK_CHARTS, chart.kind)) return null;
     const figure = askEl('figure', null, 'ask-chart');
     figure.append(askEl('figcaption', chart.title));
     figure.append(...ASK_CHARTS[chart.kind](chart));
+    return figure;
+  }
+
+  // ---- create_chart rows (落釘問答出圖) ----
+  // Reads chart.rows only. A null y is a gap: the line breaks and no bar is drawn. It is never plotted as zero.
+
+  const ASK_TYPE_NAMES = { apartment: '公寓', midrise: '華廈', highrise: '住宅大樓' };
+  const ASK_TYPE_COLORS = { 公寓: '#1f5f9e', 華廈: '#8b4326', 住宅大樓: '#2e7d5b' };
+  const ASK_PALETTE = ['#6a4c93', '#a0522d', '#3b7f8c', '#7a6a1f', '#9c3d6b', '#2f6b3a', '#5a5f9e', '#8a5a00'];
+  const ASK_HIST_COLOR = '#1f5f9e';
+  const ASK_REASONS = {
+    no_data: '沒有成交或租約資料',
+    nonpositive_price: '單價含零或負值',
+    insufficient_sample: '某一年或租約少於 20 筆',
+  };
+
+  // Building-type keys become their Chinese labels; other values are shown as they are.
+  function askLabel(value) {
+    return Object.hasOwn(ASK_TYPE_NAMES, value) ? ASK_TYPE_NAMES[value] : String(value);
+  }
+
+  function askSeriesName(row) {
+    return row.color == null ? '' : askLabel(row.color);
+  }
+
+  // Building-type labels keep fixed colours; other names hash into the palette, so one name keeps one colour.
+  function askNameColor(name) {
+    if (!name) return ASK_SCOPE_COLOR.nearby;
+    if (Object.hasOwn(ASK_TYPE_COLORS, name)) return ASK_TYPE_COLORS[name];
+    let hash = 0;
+    for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)) % 9973;
+    return ASK_PALETTE[hash % ASK_PALETTE.length];
+  }
+
+  // The unit is added to a label only when the label does not already name it.
+  function askAxisLabel(label, unit) {
+    return unit && !String(label).includes(unit) ? `${label}（${unit}）` : String(label);
+  }
+
+  function askPlotLabel(label, unit) {
+    const text = askAxisLabel(label, unit);
+    return askTextWidth(text) > ASK_W - 60 ? '公式（詳見圖表資料）' : text;
+  }
+
+  function askCell(value) {
+    return askIsNum(value) ? askNum(value) : '—';
+  }
+
+  // Rows keyed by x and series, so a combination that has no row reads as absent, not as zero.
+  function askGrid(rows) {
+    const xs = [...new Set(rows.map((row) => row.x))];
+    const names = [...new Set(rows.map(askSeriesName))];
+    const cells = new Map(rows.map((row) => [JSON.stringify([askSeriesName(row), row.x]), row]));
+    return { xs, names, at: (name, x) => cells.get(JSON.stringify([name, x])) };
+  }
+
+  function askRowTip(chart, row, name) {
+    const head = [name, row.x].filter((part) => part != null && part !== '').join(' ');
+    const value = askIsNum(row.y) ? `${askNum(row.y)} ${chart.y_unit || ''}`.trim() : '樣本不足';
+    return `${head}：${value}，n ${row.n ?? '—'}`;
+  }
+
+  function askRowsLine(chart) {
+    const grid = askGrid(chart.rows);
+    const values = chart.rows.map((row) => row.y).filter(askIsNum);
+    if (!values.length) return [askEl('p', '各期樣本不足，不計統計值，因此不畫線。', 'ask-note')];
+    const legend = grid.names.length > 1 ? askLegendLayout(grid.names.map((name) => ({ name, color: askNameColor(name) })))
+      : null;
+    const pad = askPadding(legend ? legend.rows : 0);
+    const ticks = askTicks(Math.min(...values), Math.max(...values));
+    const yAt = askLinear(ticks[0], ticks[ticks.length - 1], ASK_H - pad.b, pad.t);
+    const n = grid.xs.length;
+    const xAt = (i) => (n > 1 ? pad.l + (i * (ASK_W - pad.l - pad.r)) / (n - 1) : (pad.l + ASK_W - pad.r) / 2);
+
+    const svg = askSvg(chart.title);
+    if (legend) svg.append(askLegend(legend));
+    askAxes(svg, pad, ticks, yAt, askNum, chart.y_unit || '');
+    // The first and last periods are always labelled; the rest are thinned so labels never touch.
+    const step = Math.max(1, Math.ceil(n / 5));
+    askXLabels(svg, grid.xs.map((x, i) => ({ x: xAt(i), text: x ?? '—' }))
+      .filter((_, i) => i % step === 0 || i === n - 1), ASK_H - pad.b + 14);
+
+    for (const name of grid.names) {
+      const color = askNameColor(name);
+      let d = '';
+      let open = false;
+      grid.xs.forEach((x, i) => {
+        const row = grid.at(name, x);
+        if (!row || !askIsNum(row.y)) {
+          open = false;  // a gap ends the run
+          return;
+        }
+        d += `${open ? 'L' : 'M'}${xAt(i)} ${yAt(row.y)}`;
+        open = true;
+      });
+      if (d) svg.append(askSvgEl('path', { d, fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linejoin': 'round' }));
+      grid.xs.forEach((x, i) => {
+        const row = grid.at(name, x);
+        if (!row || !askIsNum(row.y)) return;
+        const cx = xAt(i);
+        const cy = yAt(row.y);
+        svg.append(askSvgEl('circle', { cx, cy, r: 3.5, fill: color, stroke: '#fff', 'stroke-width': 1.5 }));
+        svg.append(askTitled(askSvgEl('circle', { cx, cy, r: 9, fill: 'transparent' }), askRowTip(chart, row, name)));
+      });
+    }
+    return [svg];
+  }
+
+  function askRowsBars(chart) {
+    const grid = askGrid(chart.rows);
+    const values = chart.rows.map((row) => row.y).filter(askIsNum);
+    if (!values.length) return [askEl('p', '樣本不足，不計統計值，因此不畫長條。', 'ask-note')];
+    // One series keeps the metric name as its bar name; several series get a legend.
+    const series = grid.names.map((name) => ({ name: name || chart.y_label, color: askNameColor(name) }));
+    const groups = grid.xs.map((x) => ({
+      label: x ?? '—',
+      bars: series.map((item, i) => {
+        const row = grid.at(grid.names[i], x);
+        return { name: item.name, color: item.color, value: row && askIsNum(row.y) ? row.y : null,
+          n: row ? row.n : null };
+      }),
+    }));
+    const ticks = askTicks(Math.min(0, ...values), Math.max(0, ...values));
+    const svg = askSvg(chart.title);
+    const shim = { unit: chart.y_unit || '' };
+    const legend = series.length > 1 ? series : [];
+    if (groups.length > 4) askBarRows(svg, shim, groups, legend, ticks);
+    else askBarColumns(svg, shim, groups, legend, ticks);
+    return [svg];
+  }
+
+  function askRowsHist(chart) {
+    const bins = chart.rows;
+    if (!bins.some((bin) => bin.n > 0)) return [askEl('p', '此範圍沒有符合條件的成交，不畫直方圖。', 'ask-note')];
+    const pad = askPadding(false);
+    const ticks = askTicks(0, Math.max(1, ...bins.map((bin) => bin.y)));
+    const yAt = askLinear(ticks[0], ticks[ticks.length - 1], ASK_H - pad.b, pad.t);
+    const slot = (ASK_W - pad.l - pad.r) / bins.length;
+    const base = yAt(0);
+
+    const svg = askSvg(chart.title);
+    askAxes(svg, pad, ticks, yAt, askNum, chart.y_unit || '');
+    bins.forEach((bin, i) => {
+      const top = yAt(bin.y);
+      const tip = `${askNum(bin.from)}–${askNum(bin.to)}${chart.x_unit || ''}：${askNum(bin.n)} 筆`;
+      svg.append(askTitled(askSvgEl('rect', { x: pad.l + slot * i + 1, y: top, width: Math.max(1, slot - 2),
+        height: base - top, fill: ASK_HIST_COLOR }), tip));
+    });
+    // Bin edges: the first and last edge are always labelled, the rest are thinned.
+    const n = bins.length;
+    const cut = Math.max(1, Math.ceil((n + 1) / 6));
+    const edges = bins.map((bin, i) => ({ x: pad.l + slot * i, text: askNum(bin.from), i }));
+    edges.push({ x: ASK_W - pad.r, text: askNum(bins[n - 1].to), i: n });
+    askXLabels(svg, edges.filter(({ i }) => i % cut === 0 || i === n).map(({ x, text }) => ({ x, text })),
+      ASK_H - pad.b + 14);
+    svg.append(askSvgText(ASK_W - pad.r, ASK_H - 4, askPlotLabel(chart.x_label, chart.x_unit), { 'text-anchor': 'end' }));
+    return [svg];
+  }
+
+  function askRowsScatter(chart) {
+    const points = chart.rows.filter((row) => askIsNum(row.x) && askIsNum(row.y));
+    if (!points.length) return [askEl('p', '沒有可畫的點，見下方圖表資料。', 'ask-note')];
+    const names = [...new Set(points.map(askSeriesName))];
+    const legend = names.length > 1 ? askLegendLayout(names.map((name) => ({ name, color: askNameColor(name) }))) : null;
+    const pad = askPadding(legend ? legend.rows : 0);
+    const xTicks = askTicks(Math.min(...points.map((row) => row.x)), Math.max(...points.map((row) => row.x)));
+    const yTicks = askTicks(Math.min(...points.map((row) => row.y)), Math.max(...points.map((row) => row.y)));
+    const xAt = askLinear(xTicks[0], xTicks[xTicks.length - 1], pad.l, ASK_W - pad.r);
+    const yAt = askLinear(yTicks[0], yTicks[yTicks.length - 1], ASK_H - pad.b, pad.t);
+
+    const svg = askSvg(chart.title);
+    if (legend) svg.append(askLegend(legend));
+    askAxes(svg, pad, yTicks, yAt, askNum, askPlotLabel(chart.y_label, chart.y_unit));
+    // Dashed zero lines where an axis crosses zero, so negative values read against them.
+    if (xTicks[0] < 0 && xTicks[xTicks.length - 1] > 0) {
+      const x0 = xAt(0);
+      svg.append(askSvgEl('line', { x1: x0, x2: x0, y1: pad.t, y2: ASK_H - pad.b, stroke: ASK_MUTED, 'stroke-width': 1,
+        'stroke-dasharray': '3 3' }));
+    }
+    if (yTicks[0] < 0 && yTicks[yTicks.length - 1] > 0) {
+      const y0 = yAt(0);
+      svg.append(askSvgEl('line', { x1: pad.l, x2: ASK_W - pad.r, y1: y0, y2: y0, stroke: ASK_MUTED, 'stroke-width': 1,
+        'stroke-dasharray': '3 3' }));
+    }
+    askXLabels(svg, xTicks.map((tick) => ({ x: xAt(tick), text: askNum(tick) })), ASK_H - pad.b + 14);
+    svg.append(askSvgText(ASK_W - pad.r, ASK_H - 4, askPlotLabel(chart.x_label, chart.x_unit), { 'text-anchor': 'end' }));
+
+    // Selected area drawn last so it sits on top; its label is only written for that point.
+    const sorted = [...points].sort((a, b) => Number(a.selected === true) - Number(b.selected === true));
+    for (const row of sorted) {
+      const cx = xAt(row.x);
+      const cy = yAt(row.y);
+      const selected = row.selected === true;
+      const dot = askSvgEl('circle', { cx, cy, r: selected ? 6 : 3.5, fill: askNameColor(askSeriesName(row)),
+        'fill-opacity': selected ? 1 : 0.6, stroke: selected ? ASK_INK : '#fff', 'stroke-width': selected ? 2 : 1 });
+      svg.append(askTitled(dot, askPointTip(chart, row)));
+      if (selected && row.label) {
+        const right = cx > (pad.l + ASK_W - pad.r) / 2;
+        const ty = cy - 9 > pad.t ? cy - 9 : cy + 17;
+        svg.append(askSvgText(right ? cx - 8 : cx + 8, ty, row.label, { 'text-anchor': right ? 'end' : 'start',
+          fill: ASK_INK, 'font-weight': 700 }));
+      }
+    }
+    return [svg];
+  }
+
+  function askPointTip(chart, row) {
+    const place = row.label ? `${row.label}：` : '';
+    const counts = row.label ? `期初 n ${row.n_start}、期末 n ${row.n_end}、租約 n ${row.n_rent}` : `n ${row.n ?? '—'}`;
+    const picked = row.selected ? '（圖釘所在）' : '';
+    return `${place}${askNum(row.x)}${chart.x_unit || ''}，${askNum(row.y)}${chart.y_unit || ''}，${counts}${picked}`;
+  }
+
+  // Count, period, scope and notes. Counts are not added up when the chart's n is null (overlapping scopes).
+  function askRowsMeta(chart) {
+    const span = chart.window || {};
+    const period = 'start_year' in span ? `${span.start_year} 至 ${span.end_year} 年（完整年度）`
+      : span.start ? `${span.start} 至 ${span.end}` : null;
+    const count = chart.n == null ? '各組分列，範圍可能重疊，不加總'
+      : chart.estimate ? `共 ${askNum(chart.n)} 個區域` : `共 ${askNum(chart.n)} 筆`;
+    const lines = [];
+    if (period) lines.push(`期間：${period}`);
+    lines.push(`範圍：${chart.n == null ? '各組分別列示' : chart.scope_label}`);
+    lines.push(count);
+    const picked = chart.rows.find((row) => row.selected === true);
+    if (picked) lines.push(`圖釘所在：${picked.label}，期初 n ${picked.n_start}、期末 n ${picked.n_end}、租約 n ${picked.n_rent}`);
+    const nodes = lines.map((text) => askEl('p', text, 'ask-meta'));
+    if (chart.missing) {
+      nodes.push(askEl('p', chart.estimate ? `${askNum(chart.missing)} 個區域缺少所選指標，未列入散點。`
+        : `另有 ${askNum(chart.missing)} 筆缺少所需欄位，未納入圖表。`, 'ask-note'));
+    }
+    for (const warning of chart.warnings || []) nodes.push(askEl('p', warning, 'ask-note'));
+    if (chart.bin_rule) nodes.push(askEl('p', `分組規則：${chart.bin_rule}`, 'ask-note'));
+    return nodes;
+  }
+
+  function askGridDetails(chart) {
+    const grid = askGrid(chart.rows);
+    const head = [chart.x_label || '分組'];
+    for (const name of grid.names) {
+      const lead = name ? `${name}　` : '';
+      head.push(`${lead}n`, `${lead}${askAxisLabel(chart.y_label, chart.y_unit)}`);
+    }
+    const rows = grid.xs.map((x) => [x ?? '—', ...grid.names.flatMap((name) => {
+      const row = grid.at(name, x);
+      if (!row) return ['—', '—'];
+      return [askCell(row.n), askIsNum(row.y) ? askNum(row.y) : '樣本不足'];
+    })]);
+    return [askTable(head, rows)];
+  }
+
+  function askHistDetails(chart) {
+    const rows = chart.rows.map((bin) => [`${askNum(bin.from)}–${askNum(bin.to)}`, askCell(bin.n), askCell(bin.y)]);
+    return [askTable([askAxisLabel(chart.x_label, chart.x_unit), 'n', askAxisLabel(chart.y_label, chart.y_unit)], rows)];
+  }
+
+  function askExcludedDetails(chart) {
+    const excluded = chart.excluded || [];
+    if (!excluded.length) return [];
+    const rows = excluded.map((item) => [
+      item.label ?? (item.town === item.county ? item.county : `${item.county}${item.town}`),
+      Object.hasOwn(ASK_REASONS, item.reason) ? ASK_REASONS[item.reason] : '未納入（原因未註明）',
+      askCell(item.counts?.n_start), askCell(item.counts?.n_end), askCell(item.counts?.n_rent),
+    ]);
+    return [askTable(['區域', '未納入原因', '期初 n', '期末 n', '租約 n'], rows, `未納入的區域（${excluded.length}）`)];
+  }
+
+  function askScatterDetails(chart) {
+    const area = chart.estimate;
+    const xHead = askAxisLabel(chart.x_label, chart.x_unit);
+    const yHead = askAxisLabel(chart.y_label, chart.y_unit);
+    const parts = area
+      ? [askTable(['區域', '圖釘所在', xHead, yHead, '期初 n', '期末 n', '租約 n'], chart.rows.map((row) => [
+        row.label ?? '—', row.selected ? '是' : '', askCell(row.x), askCell(row.y),
+        askCell(row.n_start), askCell(row.n_end), askCell(row.n_rent),
+      ]))]
+      : [askTable([xHead, yHead, '分組'], chart.rows.map((row) => [
+        askCell(row.x), askCell(row.y), askSeriesName(row) || '—',
+      ]))];
+    return [...parts, ...askExcludedDetails(chart)];
+  }
+
+  const ASK_ROWS = {
+    line: { draw: askRowsLine, details: askGridDetails },
+    bars: { draw: askRowsBars, details: askGridDetails },
+    hist: { draw: askRowsHist, details: askHistDetails },
+    scatter: { draw: askRowsScatter, details: askScatterDetails },
+  };
+
+  // Every rows chart gets a figure with the same parts: title, drawing or note, meta and details table.
+  function askRowsFigure(chart) {
+    if (!Object.hasOwn(ASK_ROWS, chart.kind)) return null;
+    const { draw, details } = ASK_ROWS[chart.kind];
+    const figure = askEl('figure', null, 'ask-chart');
+    figure.append(askEl('figcaption', chart.title), ...draw(chart), ...askRowsMeta(chart), ...details(chart));
     return figure;
   }
 

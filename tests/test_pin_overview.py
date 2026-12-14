@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 import app.analysis_query as analysis_query
 import app.p0b as p0b
 from app.analysis_query import LiveAnalysis, analyze
+from app.pin_investigation import overview as history
 from scripts.moa_villages import load_boundary
 from test_analysis_query import DEALS, PLACE, TODAY, X, Y, POINTS, book, deal, points, query
 from test_p0b_service import ORIGIN, live_world
@@ -26,11 +27,12 @@ def test_overview_counts_every_building_type_within_one_kilometre(live):
     assert (result["n"], result["sites"], result["latest_trade_date"]) == (4, 3, "2026-10-01")
     assert sum(f["properties"]["n"] for f in result["points"]["features"]) == 4
     assert len(result["range"]["features"]) == 1
-    quarters = {row["quarter"]: row for row in result["quarters"]}
-    assert len(quarters) == 21 and result["quarters"][0]["quarter"] == "2021-Q4"
-    assert (quarters["2026-Q4"]["n"], quarters["2026-Q4"]["median"]) == (2, 90.0)     # 60 and 120
-    assert quarters["2026-Q4"]["lower"] is None                                        # fewer than 10 sites
-    assert quarters["2024-Q1"]["n"] == 0 and quarters["2024-Q1"]["median"] is None
+    years = {row["year"]: row for row in result["years"]}
+    assert [row["year"] for row in result["years"]] == list(range(2021, 2027))
+    assert (years[2026]["n"], years[2026]["mean"]) == (3, 86.7)                        # 60, 80 and 120
+    assert years[2026]["lower"] is None                                                # fewer than 10 sites
+    assert (years[2025]["n"], years[2025]["mean"]) == (1, 50.0)                       # 50, on 2025-12-09
+    assert years[2024]["n"] == 0 and years[2024]["mean"] is None
 
 
 def test_overview_and_chat_count_the_same_deals(live):
@@ -47,14 +49,45 @@ def test_overview_draws_presale_as_a_second_history(live, monkeypatch):
     assert (result["n"], result["sites"], result["latest_trade_date"]) == (4, 3, "2026-10-01")     # unchanged by presale
     assert sum(f["properties"]["n"] for f in result["points"]["features"]) == 4
     assert result["presale"]["n"] == 2
-    by_quarter = {row["quarter"]: row for row in result["presale"]["quarters"]}
-    assert list(by_quarter) == [row["quarter"] for row in result["quarters"]]
-    assert (by_quarter["2024-Q1"]["n"], by_quarter["2024-Q1"]["median"]) == (2, 75.0)
-    assert by_quarter["2026-Q4"]["n"] == 0 and by_quarter["2026-Q4"]["median"] is None
+    by_year = {row["year"]: row for row in result["presale"]["years"]}
+    assert list(by_year) == [row["year"] for row in result["years"]]
+    assert (by_year[2024]["n"], by_year[2024]["mean"]) == (2, 75.0)
+    assert by_year[2026]["n"] == 0 and by_year[2026]["mean"] is None
+    assert by_year[2024]["lower"] is None                                                         # presale has no band
 
 
 def test_overview_outside_the_supported_area(live):
     assert live.overview(120.2, 23.0, TODAY) is None
+
+
+def row(day, price, group):
+    return {"trade_date": day, "price_wan_ping": price, "x": X, "y": Y, "location_group": group}
+
+
+def test_yearly_mean_pools_uneven_quarters_instead_of_averaging_them():
+    # Two January deals (20 and 40) and one July deal (120): pooled mean 60. Averaging quarterly medians would give 75.
+    rows = [row(date(2025, 1, 20), 20.0, "a"), row(date(2025, 1, 25), 40.0, "b"), row(date(2025, 7, 1), 120.0, "c")]
+    result = history(rows, X, Y, date(2026, 12, 14), [row(date(2025, 4, 1), 101.0, "p")])
+    assert result["years"][-2] == {"year": 2025, "n": 3, "sites": 3, "mean": 60.0, "lower": None, "upper": None,
+                                   "partial": False}
+    assert result["years"][-1]["n"] == 0 and result["years"][-1]["mean"] is None
+    assert result["presale"]["years"][-2]["mean"] == 101.0
+
+
+def test_rolling_window_flags_partial_endpoint_years_and_keeps_gaps():
+    years = history([], X, Y, date(2026, 12, 14), [])["years"]
+    assert [row["year"] for row in years] == list(range(2021, 2027))
+    assert years[0]["partial"] and years[-1]["partial"] and not years[-2]["partial"]
+    assert all(row["n"] == 0 and row["mean"] is None for row in years)
+
+
+def test_resale_band_brackets_the_mean_and_presale_has_none():
+    rows = [row(date(2025, 3, 1), float(price), f"site{price}") for price in range(10, 22)]   # 12 sites, mean 15.5
+    result = history(rows, X, Y, date(2026, 12, 14), [row(date(2025, 4, 1), 101.0, "p")])
+    entry = result["years"][-2]
+    assert entry["sites"] == 12 and entry["mean"] == 15.5
+    assert entry["lower"] < entry["mean"] < entry["upper"]
+    assert result["presale"]["years"][-2]["lower"] is None
 
 
 def test_overview_endpoint(tmp_path):

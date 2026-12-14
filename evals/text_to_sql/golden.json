@@ -204,9 +204,240 @@
      ]
     }
    }
+  },
+  {
+   "id": "chart-01",
+   "question": "畫這附近成交總價的直方圖",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "hist",
+      "x": "total_wan",
+      "scope": "nearby"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-02",
+   "question": "畫未來三年的預測單價",
+   "expect": {
+    "intent": "unsupported",
+    "reason": "forecast"
+   }
+  },
+  {
+   "id": "chart-03",
+   "question": "用散點圖比較圖釘所在縣市各行政區的單價和租金",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "scatter",
+      "x": "price_wan_ping",
+      "y": "rent_per_ping",
+      "scope": "county"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-04",
+   "question": "畫這附近每年的單價中位數折線圖",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "line",
+      "x": "time",
+      "y": "price_wan_ping",
+      "scope": "nearby",
+      "grain": "year"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-05",
+   "question": "畫這附近近五年的單價走勢",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "months": 60,
+     "chart": {
+      "kind": "line",
+      "x": "time",
+      "y": "price_wan_ping",
+      "scope": "nearby"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-06",
+   "question": "畫這個行政區各年度的單價走勢",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "line",
+      "x": "time",
+      "y": "price_wan_ping",
+      "scope": "district",
+      "grain": "year"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-07",
+   "question": "比較這附近與所在行政區的成交單價中位數長條圖",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "bars",
+      "x": "scope",
+      "y": "price_wan_ping",
+      "scope": "nearby"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-08",
+   "question": "畫圖釘所在縣市各行政區的年化房價增幅和毛租金報酬率散點圖",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "scatter",
+      "x": "price_cagr",
+      "y": "gross_rental_yield",
+      "scope": "county"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-09",
+   "question": "用散點圖比較鄰近縣市各行政區的單價和租金",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "scatter",
+      "x": "price_wan_ping",
+      "y": "rent_per_ping",
+      "scope": "county_and_neighbors"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-10",
+   "question": "畫全臺本島各行政區的年化房價增幅和毛租金報酬率散點圖",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "scatter",
+      "x": "price_cagr",
+      "y": "gross_rental_yield",
+      "scope": "mainland"
+     }
+    }
+   }
+  },
+  {
+   "id": "chart-11",
+   "question": "畫圖釘一公里內各小區域的房價年化漲幅與毛租金報酬率散點圖",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "radius_m": 1000,
+     "chart": {
+      "kind": "scatter",
+      "x": "price_cagr",
+      "y": "gross_rental_yield",
+      "scope": "nearby"
+     }
+    }
+   }
   }
  ],
  "dialogues": [
+  {
+   "id": "C-chart-follow-up",
+   "turns": [
+    {
+     "question": "畫這個行政區的年度單價走勢",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "analysis": "chart",
+       "months": 60,
+       "chart": {
+        "kind": "line",
+        "x": "time",
+        "y": "price_wan_ping",
+        "scope": "district",
+        "grain": "year"
+       }
+      }
+     }
+    },
+    {
+     "question": "改近一年",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "months": 12
+      }
+     }
+    },
+    {
+     "question": "改成長條圖",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "chart": {
+        "kind": "bars",
+        "x": "time",
+        "y": "price_wan_ping",
+        "scope": "district",
+        "grain": "year"
+       }
+      }
+     }
+    },
+    {
+     "question": "x 軸改成屋型",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "chart": {
+        "kind": "bars",
+        "x": "building_type",
+        "y": "price_wan_ping",
+        "scope": "district"
+       }
+      }
+     }
+    }
+   ]
+  },
   {
    "id": "A-five-turns",
    "turns": [

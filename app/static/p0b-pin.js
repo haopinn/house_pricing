@@ -1,4 +1,4 @@
-// The pin: one draggable marker. Placing it shows the quarterly history within 1 km at once, and p0b-ask.js reads its
+// The pin: one draggable marker. Placing it shows the yearly history within 1 km at once, and p0b-ask.js reads its
 // position through pinInvestigation.pin().
 const PIN_EMPTY = { type: 'FeatureCollection', features: [] };
 const PIN_HINT = '點地圖放置圖釘。';
@@ -8,7 +8,7 @@ const pinStatus = document.querySelector('#pin-status');
 const pinClear = document.querySelector('#pin-clear');
 const pinOverview = document.querySelector('#pin-overview');
 const pinSummary = document.querySelector('#pin-summary');
-const pinQuarters = document.querySelector('#pin-quarters');
+const pinYears = document.querySelector('#pin-years');
 const pinChart = document.querySelector('#pin-chart');
 
 let pinMap = null;
@@ -16,7 +16,7 @@ let pinOn = false;
 let pinMarker = null;
 let pinLngLat = null;
 let pinRequest = null;
-let chartQuarters = [];
+let chartYears = [];
 let chartPresale = [];
 
 function pinText(value) {
@@ -27,13 +27,17 @@ function intervalText(row) {
   return row.lower == null ? '—' : `${pinText(row.lower)}–${pinText(row.upper)}`;
 }
 
-function renderQuarters(rows, presale) {
-  pinQuarters.replaceChildren(...rows.map((row, index) => {
+function yearText(row) {
+  return row.partial ? `${row.year}（部分）` : `${row.year}`;
+}
+
+function renderYears(rows, presale) {
+  pinYears.replaceChildren(...rows.map((row, index) => {
     const tr = document.createElement('tr');
     const sale = presale[index] || {};
-    const cells = [row.quarter, pinText(row.n), pinText(row.sites),
-      row.median == null ? '—' : pinText(row.median), intervalText(row),
-      pinText(sale.n ?? 0), sale.median == null ? '—' : pinText(sale.median)];
+    const cells = [yearText(row), pinText(row.n), pinText(row.sites),
+      row.mean == null ? '—' : pinText(row.mean), intervalText(row),
+      pinText(sale.n ?? 0), sale.mean == null ? '—' : pinText(sale.mean)];
     cells.forEach((text, index) => {
       const cell = document.createElement(index === 0 ? 'th' : 'td');
       if (index === 0) cell.scope = 'row';
@@ -44,8 +48,8 @@ function renderQuarters(rows, presale) {
   }));
 }
 
-// Canvas chart: quarter index on x, 萬元/坪 on y. Gaps break the median line and the band; presale is a dashed line.
-function drawChart(quarters, presale) {
+// Canvas chart: year index on x, 萬元/坪 on y. Gaps break the mean line and the band; presale is a dashed line.
+function drawChart(years, presale) {
   const ctx = pinChart.getContext('2d');
   const w = pinChart.clientWidth;
   const h = pinChart.clientHeight;
@@ -58,17 +62,17 @@ function drawChart(quarters, presale) {
   const pad = { l: 40, r: 29, t: hasPresale ? 28 : 14, b: 35 };
   ctx.clearRect(0, 0, w, h);
   ctx.font = '12px sans-serif';
-  const values = [...quarters.flatMap((q) => [q.lower, q.upper, q.median]), ...presale.map((q) => q.median)]
+  const values = [...years.flatMap((q) => [q.lower, q.upper, q.mean]), ...presale.map((q) => q.mean)]
     .filter((v) => v != null);
-  if (!quarters.length || !values.length) {
+  if (!years.length || !values.length) {
     ctx.fillStyle = '#19382e';
-    ctx.fillText('沒有可繪製的季度資料。', pad.l, h / 2);
+    ctx.fillText('沒有可繪製的年度資料。', pad.l, h / 2);
     return;
   }
   let lo = Math.min(...values);
   let hi = Math.max(...values);
   if (hi === lo) { lo -= 1; hi += 1; }
-  const n = quarters.length;
+  const n = years.length;
   const plotW = w - pad.l - pad.r;
   const plotH = h - pad.t - pad.b;
   const lastIndex = n - 1;
@@ -87,11 +91,12 @@ function drawChart(quarters, presale) {
   ctx.fillText(pinText(hi), pad.l - 6, pad.t + 10);
   ctx.fillText(pinText(lo), pad.l - 6, h - pad.b);
   ctx.textAlign = 'center';
-  const step = Math.ceil(n / 4);
-  quarters.forEach((q, i) => {
-    if (i % step === 0 && xAt(lastIndex) - xAt(i) > 45) ctx.fillText(q.quarter, xAt(i), h - pad.b + 16);
+  const step = Math.max(1, Math.ceil(40 * lastIndex / plotW));
+  years.forEach((row, i) => {
+    if (i === lastIndex || (i % step === 0 && xAt(lastIndex) - xAt(i) > 37)) {
+      ctx.fillText(String(row.year) + (row.partial ? '*' : ''), xAt(i), h - pad.b + 16);
+    }
   });
-  ctx.fillText(quarters[n - 1].quarter, xAt(lastIndex), h - pad.b + 16);
   ctx.textAlign = 'left';
   ctx.fillText('萬元/坪', pad.l + 4, pad.t + 10);
   if (hasPresale) {
@@ -114,20 +119,20 @@ function drawChart(quarters, presale) {
     ctx.fillText('預售屋', pad.l + 86, 14);
   }
 
-  // 95% bands: one filled polygon per run of consecutive quarters that have an interval.
+  // 95% bands: one filled polygon per run of consecutive years that have an interval.
   ctx.fillStyle = 'rgba(20, 121, 103, 0.18)';
   let start = -1;
   for (let i = 0; i <= n; i += 1) {
-    const ok = i < n && quarters[i].lower != null;
+    const ok = i < n && years[i].lower != null;
     if (ok && start < 0) start = i;
     if (!ok && start >= 0) {
       if (i === start + 1) {
-        const upper = yAt(quarters[start].upper);
-        ctx.fillRect(xAt(start) - 4, upper, 8, Math.max(1, yAt(quarters[start].lower) - upper));
+        const upper = yAt(years[start].upper);
+        ctx.fillRect(xAt(start) - 4, upper, 8, Math.max(1, yAt(years[start].lower) - upper));
       } else {
         ctx.beginPath();
-        for (let j = start; j < i; j += 1) ctx.lineTo(xAt(j), yAt(quarters[j].upper));
-        for (let j = i - 1; j >= start; j -= 1) ctx.lineTo(xAt(j), yAt(quarters[j].lower));
+        for (let j = start; j < i; j += 1) ctx.lineTo(xAt(j), yAt(years[j].upper));
+        for (let j = i - 1; j >= start; j -= 1) ctx.lineTo(xAt(j), yAt(years[j].lower));
         ctx.closePath();
         ctx.fill();
       }
@@ -135,8 +140,8 @@ function drawChart(quarters, presale) {
     }
   }
 
-  // Median path: segments break where a quarter has no qualifying data.
-  const drawMedians = (rows, color, dash) => {
+  // Mean path: segments break where a year has no qualifying data.
+  const drawMeans = (rows, color, dash) => {
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
     ctx.lineWidth = 2;
@@ -144,31 +149,31 @@ function drawChart(quarters, presale) {
     ctx.beginPath();
     let drawing = false;
     rows.forEach((q, i) => {
-      if (q.median == null) { drawing = false; return; }
-      if (drawing) ctx.lineTo(xAt(i), yAt(q.median));
-      else ctx.moveTo(xAt(i), yAt(q.median));
+      if (q.mean == null) { drawing = false; return; }
+      if (drawing) ctx.lineTo(xAt(i), yAt(q.mean));
+      else ctx.moveTo(xAt(i), yAt(q.mean));
       drawing = true;
     });
     ctx.stroke();
     ctx.setLineDash([]);
     rows.forEach((q, i) => {
-      if (q.median == null) return;
+      if (q.mean == null) return;
       ctx.beginPath();
-      ctx.arc(xAt(i), yAt(q.median), 2.5, 0, 2 * Math.PI);
+      ctx.arc(xAt(i), yAt(q.mean), 2.5, 0, 2 * Math.PI);
       ctx.fill();
     });
   };
-  drawMedians(quarters, '#8b4326', []);
-  drawMedians(presale, '#6a4c93', [5, 4]);
+  drawMeans(years, '#8b4326', []);
+  drawMeans(presale, '#6a4c93', [5, 4]);
 }
 
 function showOverview(data) {
   pinMap.getSource('pin-points').setData(data?.points ?? PIN_EMPTY);
   pinMap.getSource('pin-range').setData(data?.range ?? PIN_EMPTY);
-  chartQuarters = data?.quarters ?? [];
-  chartPresale = data?.presale?.quarters ?? [];
-  renderQuarters(chartQuarters, chartPresale);
-  drawChart(chartQuarters, chartPresale);
+  chartYears = data?.years ?? [];
+  chartPresale = data?.presale?.years ?? [];
+  renderYears(chartYears, chartPresale);
+  drawChart(chartYears, chartPresale);
 }
 
 function homeSummaryText(data) {
@@ -285,4 +290,4 @@ window.pinInvestigation = {
 
 toggleButton.addEventListener('click', () => setPinOn(!pinOn));
 pinClear.addEventListener('click', removeMarker);
-new ResizeObserver(() => drawChart(chartQuarters, chartPresale)).observe(pinChart);
+new ResizeObserver(() => drawChart(chartYears, chartPresale)).observe(pinChart);
