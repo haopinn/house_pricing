@@ -165,7 +165,7 @@ sequenceDiagram
 | 01 | **Spatial Data Foundation**（DE / GIS） | 多個 release 可安全重跑；`int_transactions` 含清理旗標與車位拆分；geocode 附 precision（目前未實作）並 join 進 Silver；門牌覆蓋率門檻（待定）；release DQ 摘要；GeoParquet 匯出 | 🟡 買賣 15 季已回補（1.3M 列）、staging + dbt tests 完成；MOA 門牌改以棟查詢：80,338／493,903 棟已定位（16.3%，含租賃，2026-12-10），買賣成交已定位 227,867 列；地號中心點 9,598／228,954（4.2%）暫停 |
 | 02 | **Interactive Housing Explorer** | 可用路名／座標搜尋，在地圖上看到可比成交、時間篩選與趨勢（附 n）；互動地圖與摘要每次動作讀取同一版本 | 🟡 P0b 已驗證全臺地圖、村里選取、年度摘要與即時讀取；位置搜尋及時間篩選待做；可下載 HTML 報表已於 2026-12-03 移除 |
 | 03 | **Spatial Data Science** | Global/Local Moran（原始價與殘差）、regression kriging 與 variogram 診斷、權重矩陣敏感度分析，並寫成研究文件 | 🟡 行政區尺度 kernel/kriging PoC（未採用）；逐點 regression kriging 內插 PoC 與 variogram 診斷（非 point-in-time，未取代 baseline） |
-| 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗）；單一模型（成屋、預售、租金）通過驗證並採用（成屋 MAE 5.15 萬元/坪，n=17,397；80% 區間涵蓋率 79.7%） |
+| 04 | **AVM** | M0–M4 在三種協定下比較；P10/P50/P90 區間 coverage 已校準；依稀疏度報告；MLflow 紀錄 | 🟡 M0 MAE 75k、ExtraTrees 59.8k 元/坪（單一時間窗）；單一模型（成屋、預售、租金）通過驗證並採用（成屋 MAE 5.15 萬元/坪、誤差第 95 百分位 15.7，n=18,285；95% 區間涵蓋率 95.0%） |
 | 05 | **Agentic Self-service Analytics** | Typed tools + AnalysisPlan + validator + DashboardSpec renderer；Agent Mode 可完成 §1 的範例 prompt | 🟡 落釘多輪問答、題庫與證據面板（見 [Phase Path](phase-path.md#p0b-落釘多輪問答)）；落釘問答已可由 `create_chart` 出圖（折線、長條、直方、散點，圖表與回答共用 `revision`），瀏覽器檢查待驗證；地名解析與完整 DashboardSpec 待做 |
 | 06 | **Advanced Research & Agent Eval** | GNN／時空模型 ablation；約 100 題 spatial agent benchmark，比較不同 agent 設計 | ⏸ |
 
@@ -245,6 +245,7 @@ Session 結束時：
 | 2026-12-13 | 加入長期投資者 P4 陳冠宇，從自有資金買房、持有 5–10 年的角度審閱風險揭露。M02 先驗證歷史證據與預測拒答，跨區篩選與持有情境試算列入後續。 |
 | 2026-12-13 | 落釘問答實作 `create_chart` 白名單工具（折線、長條、直方、散點）。圖表由參數化 SQL 產生，與回答共用同一 `revision`；缺期與樣本不足不補零、不畫點；縣市與全臺比較只用區域指標散點，未納入區域列出原因。Chrome 合成案例已核對。見 [Phase Path](phase-path.md)。 |
 | 2026-12-14 | 落釘概覽改以年度平均單價分列成屋與預售屋。投資散點圖先限制圖釘半徑，再依 500 公尺方格分組。圖表版本只記在問答日誌。見 [Phase Path](phase-path.md)。 |
+| 2026-12-14 | 估價區間由 80% 改為 95%，寬度取校準誤差第 95 百分位；門檻在執行前訂為涵蓋率 92–98%（全期與 2026 年起、三種類型）。當日驗證全數通過：成屋 95.0%（n=18,285）、租金 94.1%（n=4,613）、預售 92.9%（n=47,320），發布 `single-2026-12-14.json`。驗證檔記錄區間水準與門檻，publish 拒絕不一致的驗證檔。取代 2026-12-11 的 80% 區間。見 [單一模型](../research/single_model.md#區間校準)。 |
 
 Backlog（已想到、但不在目前焦點）：租賃明細表、dbt 與租金分析、預售屋納入共用資料管線、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
 

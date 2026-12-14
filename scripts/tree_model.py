@@ -49,12 +49,13 @@ WINDOWS = ((date(2025, 1, 1), date(2025, 7, 1)), (date(2025, 7, 1), date(2025, 1
 BIG = sys.float_info.max  # stands in for +infinity thresholds, which JSON cannot hold
 BLOCK_M = 2000.0
 FOLDS = 5
-QUANTILE = 0.8
+QUANTILE = 0.95  # interval level: the half width is this quantile of calibration errors
+COVERAGE_BAND = (0.92, 0.98)  # fixed on 2026-12-14 before the 95% run
 GROUP = ["kind", "county", "town", "building_type"]
 SEASON = re.compile(r"season=(\d+)S([1-4])")  # ROC year and quarter, e.g. season=114S3
 QUARTER_END = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
-COVERAGE_OFF = "80% 區間覆蓋率不在 75–85%"
-UNSEEN_OFF = "2026 年起的 80% 區間覆蓋率不在 75–85%"
+COVERAGE_OFF = "95% 區間覆蓋率不在 92–98%"
+UNSEEN_OFF = "2026 年起的 95% 區間覆蓋率不在 92–98%"
 PRESALE_SCHEMA = {"county": pl.String, "town": pl.String, "building_type": pl.String, "kind": pl.String,
                   "trade_date": pl.Date, "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64,
                   "price_wan_ping": pl.Float64, "x": pl.Float64, "y": pl.Float64, "available_on": pl.Date}
@@ -338,8 +339,8 @@ def verdict(kinds: dict) -> dict:
     """Reasons, in Traditional Chinese, why each kind fails. An empty list means it may go live."""
     found = {}
     for kind, row in kinds.items():
-        checks = [(row["n"] >= MIN_TEST, f"測試樣本少於 {MIN_TEST} 筆"), (0.75 <= row["coverage"] <= 0.85, COVERAGE_OFF),
-                  (0.75 <= row["unseen"]["coverage"] <= 0.85, UNSEEN_OFF)]
+        checks = [(row["n"] >= MIN_TEST, f"測試樣本少於 {MIN_TEST} 筆"), (COVERAGE_BAND[0] <= row["coverage"] <= COVERAGE_BAND[1], COVERAGE_OFF),
+                  (COVERAGE_BAND[0] <= row["unseen"]["coverage"] <= COVERAGE_BAND[1], UNSEEN_OFF)]
         if kind == "resale":
             checks += [(row["single"] <= row["baseline"], "時間留出：誤差高於線上模型"),
                        (row["spatial"]["single"] <= row["spatial"]["baseline"], "空間區塊留出：誤差高於線上模型"),
@@ -365,9 +366,14 @@ def _scored(rows: pl.DataFrame, single: dict, baseline: np.ndarray, halves: dict
 
 def _means(part: pl.DataFrame) -> dict:
     if part.height == 0:
-        return {"n": 0, "single": 0.0, "baseline": 0.0, "coverage": 0.0}
+        return {"n": 0, "single": 0.0, "baseline": 0.0, "p95": 0.0, "coverage": 0.0}
     return {"n": part.height, "single": float(part["single"].mean()), "baseline": float(part["baseline"].mean()),
-            "coverage": float(part["covered"].mean())}
+            "p95": _p95(part["single"].to_numpy()), "coverage": float(part["covered"].mean())}
+
+
+def _p95(errors: np.ndarray) -> float:
+    """An observed error that at least 95% of the errors do not exceed."""
+    return float(np.quantile(errors, 0.95, method="higher"))
 
 
 def _counties(part: pl.DataFrame) -> list[dict]:
@@ -395,7 +401,8 @@ def _held_out_squares(pool: pl.DataFrame, uncleaned_pool: pl.DataFrame, test: pl
     if not singles:
         return {"n": 0, "single": 0.0, "baseline": 0.0}
     single_errors, base_errors = np.concatenate(singles), np.concatenate(baselines)
-    return {"n": int(single_errors.size), "single": float(single_errors.mean()), "baseline": float(base_errors.mean())}
+    return {"n": int(single_errors.size), "single": float(single_errors.mean()), "baseline": float(base_errors.mean()),
+            "p95": _p95(single_errors)}
 
 
 def verify(frame: pl.DataFrame, uncleaned: pl.DataFrame) -> dict:
@@ -442,12 +449,14 @@ def verify(frame: pl.DataFrame, uncleaned: pl.DataFrame) -> dict:
     failures = verdict(kinds)
     passed = not failures["resale"]
     return {"kinds": kinds, "failures": failures, "open": [k for k in KINDS if not failures[k]] if passed else [],
-            "passed": passed}
+            "passed": passed, "interval_level": QUANTILE, "coverage_band": list(COVERAGE_BAND)}
 
 
 def _require_passed(verification) -> None:
     if not isinstance(verification, dict) or verification.get("passed") is not True:
         raise ValueError("verification did not pass; nothing is published")
+    if verification.get("interval_level") != QUANTILE or verification.get("coverage_band") != list(COVERAGE_BAND):
+        raise ValueError("verification was run for another interval level or band; nothing is published")
 
 
 def publish(frame: pl.DataFrame, verification: dict, as_of: date) -> dict:
@@ -460,11 +469,12 @@ def publish(frame: pl.DataFrame, verification: dict, as_of: date) -> dict:
     homes = clean.filter((pl.col("kind") == "resale") & pl.col("age_years").is_not_null())
     if homes.height > 50_000:  # the bootstrap is slow
         homes = homes.sample(50_000, seed=0)
-    metrics = {kind: {"mae": row["single"], "baseline_mae": row["baseline"], "n_test": row["n"],
+    metrics = {kind: {"mae": row["single"], "baseline_mae": row["baseline"], "p95": row["p95"], "n_test": row["n"],
                       "coverage": row["coverage"], "counties": {c["county"]: c["single"] for c in row["counties"] if not c["thin"]}}
                for kind, row in verification["kinds"].items()}
     payload = {"schema_version": hedonic_model.SCHEMA_VERSION, "kind": hedonic_model.TREE_KIND,
                "status": "experimental", "reason": None, "as_of": as_of.isoformat(), "open": verification["open"],
+               "interval_level": QUANTILE,
                "model": model, "half_width_log": halves, "metrics": metrics,
                "effects": hedonic_model.effects(homes.to_dicts())}
     payload["version"] = hedonic_model._version(payload)

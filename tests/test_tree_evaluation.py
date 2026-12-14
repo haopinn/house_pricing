@@ -192,7 +192,7 @@ def test_the_interval_covers_projects_nobody_has_seen_before(monkeypatch):
     test = test.filter(pl.col("kind") == "presale")
     missed = np.abs(np.log(test["price_wan_ping"].to_numpy()) - predict_log(fit(known), test))
     width = tree_model._halves(frame, origin)["presale"]["counties"]["臺中市"]
-    assert test.height > 2000 and 0.75 <= (missed <= width).mean() <= 0.9     # the 91-day rule covered 61%
+    assert test.height > 2000 and 0.9 <= (missed <= width).mean() <= 1.0      # the 91-day rule covered 61% at 80%
 
 
 def synthetic(n=7000, seed=11):
@@ -248,7 +248,7 @@ def test_interval_widths_fall_back_to_the_whole_island_where_calibration_is_thin
     residuals = np.concatenate([np.full(100, 0.1), np.full(99, 5.0), np.full(801, -0.3)])
     counties = ["臺東縣"] * 100 + ["南投縣"] * 99 + ["新北市"] * 801
     found = half_widths(residuals, counties)
-    assert found["default"] == pytest.approx(0.3)                    # 80% quantile of the absolute residuals
+    assert found["default"] == pytest.approx(5.0)                    # 95% quantile of the absolute residuals
     assert found["counties"] == pytest.approx({"臺東縣": 0.1, "新北市": 0.3})
 
 
@@ -262,11 +262,11 @@ def test_the_paired_interval_resamples_whole_towns():
     assert few == paired_interval(diff, ["a"] * 200 + ["b"] * 200)
 
 
-GOOD = {"resale": {"n": 900, "single": 5.0, "baseline": 5.0, "coverage": 0.8,
+GOOD = {"resale": {"n": 900, "single": 5.0, "baseline": 5.0, "p95": 15.0, "coverage": 0.95,
                    "spatial": {"n": 900, "single": 6.0, "baseline": 6.0}, "spatiotemporal": {"n": 900, "single": 7.0, "baseline": 7.0}},
-        "presale": {"n": 900, "single": 8.0, "baseline": 10.0, "coverage": 0.75},
-        "rent": {"n": 900, "single": 150.0, "baseline": 160.0, "coverage": 0.85}}
-GOOD = {kind: {**row, "unseen": {"n": 400, "single": 5.0, "baseline": 5.0, "coverage": 0.8}} for kind, row in GOOD.items()}
+        "presale": {"n": 900, "single": 8.0, "baseline": 10.0, "p95": 20.0, "coverage": 0.92},
+        "rent": {"n": 900, "single": 150.0, "baseline": 160.0, "p95": 400.0, "coverage": 0.98}}
+GOOD = {kind: {**row, "unseen": {"n": 400, "single": 5.0, "baseline": 5.0, "coverage": 0.95}} for kind, row in GOOD.items()}
 
 
 def test_every_kind_has_its_own_verdict():
@@ -274,8 +274,8 @@ def test_every_kind_has_its_own_verdict():
     bad = [("resale", {"single": 5.01}), ("resale", {"spatial": {"n": 9, "single": 6.1, "baseline": 6.0}}),
            ("resale", {"spatiotemporal": {"n": 9, "single": 7.1, "baseline": 7.0}}),
            ("presale", {"single": 10.0}), ("rent", {"single": 160.0})]         # the others must beat the median
-    bad += [(kind, {"coverage": c}) for kind in GOOD for c in (0.749, 0.851)] + [(kind, {"n": 99}) for kind in GOOD]
-    bad += [(kind, {"unseen": {"n": 400, "single": 5.0, "baseline": 5.0, "coverage": c}}) for kind in GOOD for c in (0.749, 0.851)]
+    bad += [(kind, {"coverage": c}) for kind in GOOD for c in (0.919, 0.981)] + [(kind, {"n": 99}) for kind in GOOD]
+    bad += [(kind, {"unseen": {"n": 400, "single": 5.0, "baseline": 5.0, "coverage": c}}) for kind in GOOD for c in (0.919, 0.981)]
     for kind, change in bad:
         found = verdict({**GOOD, kind: {**GOOD[kind], **change}})
         assert len(found[kind]) == 1 and not any(found[k] for k in GOOD if k != kind), (kind, change)
@@ -310,9 +310,13 @@ def test_verify_measures_all_three_kinds_at_once(checked):
     assert len(kinds["resale"]["interval"]) == 2
     for found in kinds.values():
         assert {c["county"] for c in found["counties"]} == {"臺北市", "新北市", "臺中市"}
-        assert sum(c["n"] for c in found["counties"]) == found["n"] and 0.6 < found["coverage"] < 0.95
+        assert sum(c["n"] for c in found["counties"]) == found["n"] and 0.85 < found["coverage"] <= 1.0
+        assert found["p95"] > found["single"] > 0
         # The calibration rule was chosen on 2025, so the windows from 2026 on are also judged by themselves.
-        assert 0 < found["unseen"]["n"] < found["n"] and 0.6 < found["unseen"]["coverage"] < 0.95
+        assert 0 < found["unseen"]["n"] < found["n"] and 0.85 < found["unseen"]["coverage"] <= 1.0
+    for part in ("spatial", "spatiotemporal"):
+        assert kinds["resale"][part]["p95"] > kinds["resale"][part]["single"] > 0
+    assert checked["interval_level"] == 0.95 and list(checked["coverage_band"]) == [0.92, 0.98]
 
 
 def test_a_kind_that_fails_stays_closed_and_homes_decide_everything(checked):
@@ -321,10 +325,10 @@ def test_a_kind_that_fails_stays_closed_and_homes_decide_everything(checked):
 
 
 def county(name, n, single):
-    return {"county": name, "n": n, "single": single, "baseline": 9.0, "coverage": 0.8, "thin": n < 100}
+    return {"county": name, "n": n, "single": single, "baseline": 9.0, "p95": 30.0, "coverage": 0.95, "thin": n < 100}
 
 
-VERIFIED = {"passed": True, "open": ["resale", "rent"], "failures": {"resale": [], "presale": ["x"], "rent": []}, "kinds": {
+VERIFIED = {"passed": True, "interval_level": 0.95, "coverage_band": [0.92, 0.98], "open": ["resale", "rent"], "failures": {"resale": [], "presale": ["x"], "rent": []}, "kinds": {
     "resale": {**GOOD["resale"], "counties": [county("臺北市", 500, 11.0), county("臺東縣", 9, 3.0)]},
     "presale": {**GOOD["presale"], "counties": [county("臺中市", 500, 6.0)]},
     "rent": {**GOOD["rent"], "counties": [county("臺北市", 120, 170.0)]}}}
@@ -338,8 +342,9 @@ def test_a_published_model_is_one_file_for_all_kinds(tmp_path, monkeypatch):
         "single_tree", "experimental", "2026-06-10", 1, ["resale", "rent"])
     public = frame.filter(pl.col("available_on") <= as_of)
     assert payload["model"] == fit(fence(public, public), trees=40) and len(payload["model"]["trees"]) == 40
-    assert payload["metrics"]["resale"] == {"mae": 5.0, "baseline_mae": 5.0, "n_test": 900, "coverage": 0.8,
+    assert payload["metrics"]["resale"] == {"mae": 5.0, "baseline_mae": 5.0, "p95": 15.0, "n_test": 900, "coverage": 0.95,
                                             "counties": {"臺北市": 11.0}}        # a thin county has no figure of its own
+    assert payload["interval_level"] == 0.95
     assert payload["metrics"]["rent"]["mae"] == 150.0 and set(payload["metrics"]) == {"resale", "presale", "rent"}
     for kind in ("resale", "presale", "rent"):
         assert set(payload["half_width_log"][kind]) == {"default", "counties"} and 0 < payload["half_width_log"][kind]["default"] < 0.6
@@ -367,3 +372,17 @@ def test_a_failed_check_cannot_be_published(tmp_path):
     assert main(["verify", "--output", str(existing)]) == main(
         ["publish", "--verification", str(failed), "--output", str(existing)]) == 1
     assert not (tmp_path / "new.json").exists() and existing.read_text() == "{}"
+
+
+def test_the_p95_error_is_an_observed_error_that_95_percent_stay_within():
+    errors = pl.DataFrame({"single": [float(i) for i in range(1, 101)], "baseline": [0.0] * 100, "covered": [True] * 100})
+    assert tree_model._means(errors)["p95"] == 96.0                  # the 96th of 100 errors: 95 lie below it
+    assert tree_model._means(errors.head(0))["p95"] == 0.0
+
+
+def test_a_verification_for_another_interval_cannot_publish():
+    for stale in ({**VERIFIED, "interval_level": 0.8}, {**VERIFIED, "coverage_band": [0.75, 0.85]},
+                  {k: v for k, v in VERIFIED.items() if k != "interval_level"}):
+        with pytest.raises(ValueError):
+            tree_model._require_passed(stale)
+    tree_model._require_passed(VERIFIED)

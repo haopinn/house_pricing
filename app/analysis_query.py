@@ -352,7 +352,7 @@ WHERE scope = 'district'
   AND 100 * abs(area_ping - $area) <= 30 * $area
   AND abs(age_years - $age) <= 5"""
 
-ESTIMATE_LEVEL = 0.8  # the model's half width is the 80% quantile of calibration errors
+ESTIMATE_LEVEL = 0.8  # Ridge and tree models published before 2026-12-14 calibrate 80% intervals
 AGE_EFFECT = "屋齡多 1 年"
 
 
@@ -618,7 +618,7 @@ def _estimate(con, base, query, scopes, chart_scope, extra, model) -> tuple[dict
     extra["estimate"] = {
         "price": amount(price), "low": amount(low), "high": amount(high),
         "total": amount(price * area), "total_low": amount(low * area), "total_high": amount(high * area),
-        "level": ESTIMATE_LEVEL, "yield_pct": yield_pct,
+        "level": model.get("interval_level", ESTIMATE_LEVEL), "yield_pct": yield_pct,
     }
     extra.update(_used(model, base["county"], kind))
     if kind != "resale":
