@@ -14,8 +14,8 @@ from test_geocode_moa_locations import ADDRESS, Clock, reply
 SECOND = "臺北市中山區樣本路6號"
 THIRD = "臺北市中山區樣本路7號"
 FOURTH = "臺北市中山區樣本路8號"
-HSINCHU = "新竹市新竹市延平路4號"
-HSINCHU_NORTH = "新竹市北區延平路6號"
+HSINCHU = "新竹市新竹市樣本路4號"
+HSINCHU_NORTH = "新竹市北區樣本路6號"
 SHA = "1" * 64
 ZHONGSHAN, TAMSUI, HC_EAST, HC_NORTH = "63000040001", "65000100001", "10018010001", "10018020001"
 VILLAGES = [{"code": ZHONGSHAN, "county": "臺北市", "town": "中山區"},
