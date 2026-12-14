@@ -472,7 +472,7 @@ def publish(frame: pl.DataFrame, verification: dict, as_of: date) -> dict:
     metrics = {kind: {"mae": row["single"], "baseline_mae": row["baseline"], "p95": row["p95"], "n_test": row["n"],
                       "coverage": row["coverage"], "counties": {c["county"]: c["single"] for c in row["counties"] if not c["thin"]}}
                for kind, row in verification["kinds"].items()}
-    payload = {"schema_version": hedonic_model.SCHEMA_VERSION, "kind": hedonic_model.TREE_KIND,
+    payload = {"schema_version": hedonic_model.TREE_SCHEMA_VERSION, "kind": hedonic_model.TREE_KIND,
                "status": "experimental", "reason": None, "as_of": as_of.isoformat(), "open": verification["open"],
                "interval_level": QUANTILE,
                "model": model, "half_width_log": halves, "metrics": metrics,

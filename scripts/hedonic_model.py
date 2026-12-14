@@ -21,6 +21,7 @@ import polars as pl
 from scripts.pin_valuation_model import CAL_DAYS, COVERAGE, QUANTILE, TEST_DAYS, _ridge_fit, _ridge_log
 
 SCHEMA_VERSION = 1
+TREE_SCHEMA_VERSION = 2  # 95% intervals with interval_level; readers older than 2026-12-14 refuse it
 KIND = "hedonic_ridge"
 TREE_KIND = "single_tree"
 AVAILABLE_DAYS = 90
@@ -232,7 +233,8 @@ def load_hedonic(path: Path | str | None) -> dict | None:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION or payload.get("kind") not in (KIND, TREE_KIND):
+    schemas = {KIND: (SCHEMA_VERSION,), TREE_KIND: (SCHEMA_VERSION, TREE_SCHEMA_VERSION)}
+    if not isinstance(payload, dict) or payload.get("schema_version") not in schemas.get(payload.get("kind"), ()):
         return None
     if payload.get("status") != "experimental" or payload.get("version") != _version(payload):
         return None

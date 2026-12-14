@@ -339,7 +339,7 @@ def test_a_published_model_is_one_file_for_all_kinds(tmp_path, monkeypatch):
     as_of, frame = date(2026, 6, 10), synthetic(4000)
     payload = publish(frame, VERIFIED, as_of)
     assert (payload["kind"], payload["status"], payload["as_of"], payload["schema_version"], payload["open"]) == (
-        "single_tree", "experimental", "2026-06-10", 1, ["resale", "rent"])
+        "single_tree", "experimental", "2026-06-10", 2, ["resale", "rent"])
     public = frame.filter(pl.col("available_on") <= as_of)
     assert payload["model"] == fit(fence(public, public), trees=40) and len(payload["model"]["trees"]) == 40
     assert payload["metrics"]["resale"] == {"mae": 5.0, "baseline_mae": 5.0, "p95": 15.0, "n_test": 900, "coverage": 0.95,
@@ -386,3 +386,21 @@ def test_a_verification_for_another_interval_cannot_publish():
         with pytest.raises(ValueError):
             tree_model._require_passed(stale)
     tree_model._require_passed(VERIFIED)
+
+
+def test_a_model_with_95_percent_intervals_has_its_own_schema(tmp_path, monkeypatch):
+    from scripts import hedonic_model
+    monkeypatch.setattr(tree_model, "TREES", 20)
+    payload = publish(synthetic(2000), VERIFIED, date(2026, 6, 10))
+
+    def stored(**changes):
+        found = {**payload, **changes}
+        found["version"] = hedonic_model._version(found)
+        path = tmp_path / f"{len(list(tmp_path.iterdir()))}.json"
+        path.write_text(json.dumps(found), encoding="utf-8")
+        return path
+
+    assert payload["schema_version"] == 2                             # readers before 2026-12-14 refuse it
+    assert hedonic_model.load_hedonic(stored()) is not None and hedonic_model.load_hedonic(stored(schema_version=1)) is not None
+    assert hedonic_model.load_hedonic(stored(schema_version=3)) is None
+    assert hedonic_model.load_hedonic(stored(kind="hedonic_ridge")) is None   # a Ridge file stays on schema 1
