@@ -75,7 +75,7 @@ uv run --locked --extra p0b --extra mlflow python -m scripts.hedonic_model --out
 uv run --locked --extra p0b --extra mlflow python -m scripts.tree_model verify --output data/hedonic/VERIFICATION.json
 uv run --locked --extra p0b --extra mlflow python -m scripts.tree_model publish --verification data/hedonic/VERIFICATION.json --output data/hedonic/SINGLE.json
 # 啟動；不給 --hedonic 時，估價只列相似成交。回歸與樹模型的 JSON 都可以
-uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic data/hedonic/single-2026-12-11.json
+uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic data/hedonic/single-2026-12-14.json
 # 用真實模型評測題庫（問題會送到 OpenAI）
 uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.json
 ```

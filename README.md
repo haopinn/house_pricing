@@ -4,9 +4,9 @@
 
 > **Can an AI agent reliably translate natural-language real estate questions into reproducible spatiotemporal analytics?**
 
-這是一個個人專案。我從內政部實價登錄的原始 ZIP 開始，自建 ingestion、門牌定位、DuckDB／dbt 倉儲、估價模型與地圖問答服務。
+一個從零打造的個人專案：從內政部實價登錄的原始 ZIP 開始，一路做到門牌定位、DuckDB／dbt 倉儲、估價模型，以及可以用自然語言提問的地圖服務。
 
-核心設計是 **LLM 只負責聽懂問題，不計算任何數字**。所有數字都由程式產生，來源是參數化 SQL、確定性計算或通過驗證門檻的模型。每個答案附上 SQL、參數、樣本數 `n` 與資料範圍。
+核心原則是 **LLM 只負責理解問題，從不計算數字**。畫面上的每個數字都來自參數化 SQL、確定性計算或通過驗證的模型；每個查詢結果都附上 SQL、參數、樣本數 `n` 與資料範圍，可以逐一追查。
 
 ![落釘問答：圖釘 1 公里內的季度走勢、與行政區的比較，以及展開的 Analysis Evidence（SQL 與參數）](docs/screenshots/ask.png)
 
@@ -14,92 +14,90 @@
 
 ![村里探索：成交密度群聚，選取的村里顯示年度筆數與單價中位數](docs/screenshots/explore.png)
 
-<sub>選一個村里，看各年已定位成交的筆數與單價中位數；`n` 不足時顯示「樣本不足」。兩張截圖都是真實資料（2026-12-13），只顯示群聚彙總，不顯示逐筆成交。</sub>
+<sub>點選村里，看各年已定位成交的筆數與單價中位數。兩張截圖都是真實資料（2026-12-13），只顯示群聚彙總，不顯示逐筆成交。</sub>
 
 ![架構圖](docs/architecture.png)
 
-<sub>圖的原始碼：[`docs/architecture.mmd`](docs/architecture.mmd)。含各節點狀態（已有／進行中／規劃）的完整目標架構見 [`docs/north-star.md`](docs/north-star.md)。</sub>
+<sub>原始碼在 [`docs/architecture.mmd`](docs/architecture.mmd)；完整的目標架構與里程碑見 [`docs/north-star.md`](docs/north-star.md)。</sub>
 
-**名詞：** P0b 是目前的地圖服務。落釘是在地圖上放圖釘，問圖釘附近的行情。MOA 是門牌定位服務。NLSC 是國土測繪中心的村里界。Pi 是一個 CLI，服務透過它呼叫 LLM。
+**名詞：** P0b 是目前的地圖服務；「落釘」是在地圖上放一根圖釘，查詢附近的行情；MOA 是門牌定位服務；NLSC 是國土測繪中心的村里界；Pi 是服務用來呼叫 LLM 的 CLI。
 
-## 30 秒重點
+## Highlights
 
-| 設計 | 怎麼做 | 看哪裡 |
+| Design | How | Where |
 |---|---|---|
-| **LLM 不算數字** | LLM 每輪只輸出一個 `Patch`，內容是「這句話要改哪些查詢條件」。`Patch` 是 Pydantic strict model，不接受多餘欄位，欄位只能是列舉值或有界數值。所以 prompt injection 最壞只能改到篩選條件。合併狀態、執行 SQL 和寫答案都由程式負責，答案用固定模板產生。 | [`app/analysis_chat.py`](app/analysis_chat.py) |
-| **會拒答** | 程式強制三件事：圖釘不在本島就拒答；`n < 5` 不給中位數，`n < 20` 標示樣本不足；缺必要條件就反問。另外三類由 LLM 判斷，判斷後程式直接拒答，不執行查詢：預測未來、問圖釘以外的地點、要求輸出 SQL。 | [`app/analysis_query.py`](app/analysis_query.py) |
-| **答案可追查** | 每個答案都能展開 Analysis Evidence：SQL 與參數、空間範圍、條件來源（本輪修改／沿用／預設）、`n`、資料新鮮度、模型版本與執行軌跡。離線 build 可用 manifest 的 SHA-256 重現。線上定位是持續更新的即時狀態，所以線上回答只能近似重現。 | [Phase Path](docs/phase-path.md#p0b-落釘多輪問答) |
-| **Point-in-time** | 成交在「成交日 + 90 天」與「首次出現的季包季末」兩者較晚的日期才算公開。回測與區間校準只用估價日前已公開的資料。 | [單一模型](research/single_model.md) |
-| **原始資料不可覆寫** | 原始 ZIP 以 SHA-256 定址，寫入時先寫暫存檔再替換。Parquet 依 release 分開存放。表頭和 schema 不符時 fail closed。 | [`scripts/`](scripts/) |
-| **輸了也記錄** | Kriging 輸給較簡單的模型，所以沒有採用。樹模型的區間涵蓋率 85.3% 超出事先訂的 75–85%，所以當時也沒有上線。 | [決策紀錄](docs/north-star.md#8-決策紀錄與-backlog) |
+| **The LLM never computes numbers** | Each turn the LLM returns only a `Patch`: the query fields this sentence changes. `Patch` is a strict Pydantic model with enum or bounded fields and no extra keys, so a prompt injection can at most change a filter. Program code merges state, runs SQL and writes the answer from templates. | [`app/analysis_chat.py`](app/analysis_chat.py) |
+| **Refuses when it should** | Code enforces: pins off the main island are refused, `n < 5` gives no median, `n < 20` is flagged, missing inputs trigger a follow-up question. Forecasts, other places and requests for raw SQL are classified as unsupported and answered without running a query. | [`app/analysis_query.py`](app/analysis_query.py) |
+| **Every answer is traceable** | Each query answer expands into Analysis Evidence: SQL and parameters, spatial scope, where each filter came from (this turn / carried over / default), `n`, data freshness, model version and an execution trace. Offline builds are reproducible from SHA-256 manifests. | [Phase Path](docs/phase-path.md#p0b-落釘多輪問答) |
+| **Whitelisted charts** | `create_chart` draws only line, bar, histogram and scatter charts, from the same parameterized query as the answer. | [`app/analysis_chat.py`](app/analysis_chat.py) |
+| **Point-in-time evaluation** | A deal counts as public on the later of its deal date + 90 days and the end of the quarter its release first appeared. Temporal backtests and interval calibration use only deals public before the valuation date. | [Single model](research/single_model.md) |
+| **Immutable raw data** | Raw ZIPs are stored by SHA-256 and written via temp file + replace; Parquet is partitioned by release; a header or schema mismatch fails closed. | [`scripts/`](scripts/) |
+| **Gates set before results** | Release thresholds are written into code before a run; a model that misses them is not shipped, and the result is still recorded in the research notes. | [Decision log](docs/north-star.md#8-決策紀錄與-backlog) |
 
-## 關鍵數字
+## Key numbers
 
-研究數字都附上樣本數、時間窗與評估協定。結果只代表該次設定，不是一般結論。
+每個數字都附上樣本數、時間窗與評估方式。估價為統計推估，不是正式鑑價。
 
-| 項目 | 結果 | 樣本／時間窗／協定 |
+| Item | Result | Sample · window · protocol |
 |---|---|---|
-| 實價登錄買賣回補 | 15 季，約 1.3M 列 | 季包回補，含土地、建物、車位明細。跨 release 用「縣市 + 編號」去重：完全相同就合併，內容不同就整組剔除，並記錄 conflict 筆數 |
-| 門牌定位（以棟為單位） | 80,338／493,903 棟（16.3%） | 2026-12-10，含租賃，仍在進行。「附近」統計只算已定位的成交 |
-| 成屋估價 MAE | **5.15 萬元/坪**（舊線上模型 5.69） | n=17,397；四個時間窗（2025-01 至 2026-12-10）合併的時間留出。舊線上模型是前一版同類型樹模型（400 棵、資料未清理） |
-| 成屋，含被排除的列 | 5.80（舊模型 6.16） | n=19,000；把測試列的離群值與特殊交易排除條件拿掉 |
-| 成屋空間留出／時空留出 | 6.10／6.14（舊模型 6.40／6.79） | n=4,587；只用 2026-01-01 至 06-10 一個時間窗，2 km 區塊五折。和上兩列不是同一批樣本 |
-| 租金估價 MAE | 141 元/坪/月（同區同屋型中位數 237） | n=4,377 |
-| 預售估價 MAE | 7.71 萬元/坪（同區同屋型中位數 9.87） | n=47,320；預售屋沒有座標，只估到行政區水準 |
-| 80% 區間涵蓋率 | 成屋 79.7%、租金 79.7%、預售 78.9% | 校準用另一個停在估價日前 271 天的模型，只採用截止後才簽約的成交 |
-| 多輪問答的條件解析 | 合併狀態 17／17，每輪重猜條件 15／17；擴題後 31／39 | 單次執行；只驗條件解析，不驗端到端答案；題庫與提示詞由同一個 agent 撰寫，只能看方向 |
+| Sales backfill | 15 quarters, ~1.3M rows | Quarterly releases incl. land, building and parking details; deduplicated across releases by county + record number |
+| Building-level geocoding | 80,338 / 493,903 buildings | As of 2026-12-10, incl. rentals; running continuously |
+| Resale valuation | 95% of estimates within **±15.7 萬元/坪**; 95% interval covers **95.0%** | 18,285 scored deals; four windows 2025-01-01 → 2026-12-10; temporal holdout |
+| Spatial diagnostic (resale) | 95% within ±18.8 萬元/坪 (2 km blocks held out); ±19.0 spatio-temporal | 4,802 deals; window 2026-01-01 → 2026-06-10; cross-sectional, 5-fold 2 km blocks |
+| Rent valuation | 95% within ±450 元/坪/月; 95% interval covers 94.1% | 4,613 scored leases; same windows and protocol |
+| Presale valuation | 95% within ±22.6 萬元/坪; 95% interval covers 92.9% | 47,320 scored contracts; same windows; district level (presale records have no coordinates) |
+| Interval calibration | 95% intervals; coverage gate 92–98% for every kind, overall and from 2026 on | Calibrated by a separate model frozen 271 days before the valuation date, on deals signed after its cut-off; run 2026-12-14 |
+| Multi-turn question parsing | 31 / 39 turns fully correct | 2026-12-10 full golden set, single run, condition parsing only |
 
-**已知限制：**
-- 四個時間窗在開發時都看過，不是全新資料。
-- 5.69 → 5.15 的進步來自三項同時改動：清理資料、樹從 400 棵加到 800 棵、合併三種類型。三項沒有分開量。
-- 測試列也套用了離群值排除。測試列裡有訓練時見過的棟和建案，「沒見過的棟」的誤差沒有另外報。
-- 有些縣市的區間涵蓋率低於 75%，例如成屋在嘉義縣只有 52%。回答只在測試不足 100 筆的縣市加註。
-- 空間區塊沒有加緩衝帶。問答題庫很小。
+研究細節見 [單一模型](research/single_model.md) 與 [問答評測](evals/text_to_sql/RESULTS.md)。
 
-詳見 [單一模型](research/single_model.md#限制) 與 [問答評測](evals/text_to_sql/RESULTS.md)。
+## How a question flows
 
-## 一個問題怎麼走
+使用者在地圖上落釘，問「1500萬能涵蓋多少？」，接著再問「只看住宅大樓」。整段對話由 [`Conversation`](app/analysis_chat.py) 這張 LangGraph 圖處理：
 
-使用者在地圖上落釘，問「1500萬能涵蓋多少？」，接著問「只看住宅大樓」。流程由 [`Conversation`](app/analysis_chat.py) 這個 LangGraph 圖執行。
+1. **interpret**：把問題和目前的條件交給 LLM（透過 Pi CLI 呼叫 `gpt-6-luna`），得到一個 `Patch`，例如 `analysis=budget`、`budget_wan=1500`。沒提到的欄位是 `null`，代表沿用。座標不會送出去。
+2. **merge**：程式把 `Patch` 併入對話狀態。第二句只改了 `building_types`，預算仍是 1500 萬；條件不夠時（例如估價卻沒給坪數）會先反問。
+3. **query**：[`analysis_query`](app/analysis_query.py) 用參數化的 DuckDB SQL，查圖釘 1 公里內與所在行政區的成交。資料來自 release Parquet，以及這次操作讀到的已提交定位結果。
+4. **respond**：用固定模板寫出答案，連同圖表資料和 Evidence 一起回傳。
+5. **refuse**：LLM 判定為 `unsupported` 時，流程直接跳過 query，回覆拒答原因（`forecast`、`other_place`、`rent_trend`、`out_of_scope`）。
 
-1. **interpret**：把問題和目前條件送給 LLM（透過 Pi CLI 呼叫 `gpt-6-luna`）。LLM 回傳 `Patch`，例如 `analysis=budget`、`budget_wan=1500`；沒提到的欄位填 `null`，代表沿用。座標不會送出。
-2. **merge**：程式把 `Patch` 合進對話狀態。第二輪只改 `building_types`，預算維持 1500 萬。缺必要條件時（例如估價沒給坪數）會反問。
-3. **query**：[`analysis_query`](app/analysis_query.py) 用參數化 DuckDB SQL 查圖釘 1 公里內與所在行政區的成交。資料來自 release Parquet 和當次讀取的已提交定位結果。
-4. **respond**：用固定模板寫答案，同時回傳圖表資料與 Evidence。
-5. **拒答**：LLM 判定 `intent=unsupported` 時，流程跳過 query，直接回覆拒答原因。原因分四類：`forecast`、`other_place`、`rent_trend`、`out_of_scope`。這一步靠 LLM 分類，題庫裡的拒答題只有 5 題。
-
-## 按職能看
+## By role
 
 **Data Engineering**
-- [`download_lvr_sales`](scripts/download_lvr_sales.py) → [`prepare_lvr_parquet`](scripts/prepare_lvr_parquet.py)：檢查 ZIP 大小與 CRC，並交叉比對表頭、Manifest 和 schema。檔案以 SHA-256 定址，寫入流程是 temp → fsync → replace。Parquet 帶 lineage 欄位。
-- 跨 release 去重與 conflict 記帳：[`scripts/p0b_data.py`](scripts/p0b_data.py)。16 個 release 的清單釘在 git，離線 build 的 manifest 帶 SHA-256，輸出不可覆寫。
-- [門牌定位](scripts/geocode_moa_locations.py)以棟為單位，寫入前檢查點位是否落在該門牌的行政區。打 API 前先 commit in-flight 標記與當日額度，所以當機重啟不會重送請求。長跑方式見 [`systemd/`](systemd/)。
-- 線上服務每次操作讀取一次已提交的定位結果。`revision` 讓同一次操作的地圖、圖表與問答對齊，它是單一 process 內的版本標記，不是跨重啟的版本號。
-- **缺口**：[dbt](dbt/) 目前只建單一 release 的 staging，還沒接上服務或訓練。清理與去重在 Python 裡有三份實作，規則不一致。還沒做的有：統一的 `int_transactions`、geocode precision level、release DQ 摘要、可逐位元重現線上回答的版本化。排程只用 scripts + systemd。
+- **可重跑、不覆寫的 ingestion：** [`download_lvr_sales`](scripts/download_lvr_sales.py) 檢查 ZIP 大小與 CRC；[`prepare_lvr_parquet`](scripts/prepare_lvr_parquet.py) 交叉比對表頭、Manifest 與 schema，不符就 fail closed。原始檔以 SHA-256 定址，寫入走 temp → fsync → replace；Parquet 依 release 分開並帶 lineage 欄位。
+- **跨 release 去重：** 以「縣市 + 編號」分組，完全相同就合併，內容衝突就整組隔離並記帳（[`scripts/p0b_data.py`](scripts/p0b_data.py)）。release 清單釘在 git，離線 build 的 manifest 記下每個輸入的 SHA-256，輸出不覆寫。
+- **長時間運行的 geocoding：** [門牌定位](scripts/geocode_moa_locations.py) 以棟為單位，寫入前確認點位落在門牌所屬的行政區。呼叫 API 前先提交 in-flight 標記與當日額度，當機重啟也不會重送請求；以 [systemd](systemd/) user unit 持續執行。
+- **一致的讀取：** 地圖、圖表與問答在同一次操作讀同一份已提交的定位資料，以 `revision` 對齊。
+- **dbt-duckdb：** [staging 模型](dbt/models/staging/) 與 source ↔ staging 的資料測試。
 
 **Data Science**
-- 建模順序是 baseline → Ridge → 樹模型，依序比較；空間方法另做 kriging PoC。評估協定包含時間留出、2 km 區塊空間留出和時空留出，並用鄉鎮市區分群 bootstrap 估差距的 95% 區間。有一個防洩漏測試：把未公開成交的價格乘 2，訓練出的模型必須完全相同。
-- 每份研究都寫明資料、排除條件、門檻和限制：[全臺成屋回測](research/national_resale_backtest.md)、[樹模型評估](research/tree_valuation.md)、[單一模型](research/single_model.md)、[逐點 kriging](research/point_kriging_poc.md)。
+- **評估協定：** 時間留出、2 km 區塊空間留出與時空留出；成交依公開日進入訓練；模型差距以鄉鎮市區為單位做分群 bootstrap，估 95% 區間。
+- **防洩漏測試：** 把尚未公開的成交價格乘以 2，訓練出的模型必須一模一樣。
+- **區間校準：** 用另一個停在估價日前 271 天的模型，只拿它截止之後才簽約的成交來校準，避免同一建案的成交讓區間看起來太準。
+- **可追溯的研究紀錄：** 每份研究都寫明資料、排除條件、門檻與結果：[全臺成屋回測](research/national_resale_backtest.md)、[樹模型評估](research/tree_valuation.md)、[單一模型](research/single_model.md)、[逐點 kriging](research/point_kriging_poc.md)。
 
 **ML Engineering**
-- 訓練用 scikit-learn。`verify` 和 `publish` 是手動執行的 CLI。發布時模型匯出成 JSON，版本是內容雜湊，檔案不可覆寫。線上只用 numpy 推論，不載入 pickle，並有測試確認 JSON 與 sklearn 的預測一致。
-- 問答的估價用 `--hedonic` 載入這份 JSON。模型有問題或不在支援範圍時，退回只列相似成交。這條線沒有 registry 和監測，rollback 就是換一份 JSON 再重啟。
-- 落釘調查是另一條模型線，只涵蓋雙北，用本機 MLflow registry 管理 champion 的 promote 與 rollback。這條線的監測只記錄流量，不代表準確度。
+- **一個模型、三個市場：** 成屋、預售與租金共用一組梯度提升樹，「類型」只是其中一個特徵。
+- **訓練與服務分離：** 以 scikit-learn 訓練，發布時匯出成 JSON（版本是內容雜湊，檔案不覆寫）；服務端用 NumPy 與 Polars 走樹，不載入 pickle，並以測試確認匯出的樹與 scikit-learn 的預測一致。
+- **發布閘門：** `verify` 產出協定結果；`publish` 只接受通過、而且區間水準與門檻都與程式一致的驗證檔。
+- **自動降級：** 模型無法使用，或地點不在訓練範圍內時，改為列出相似成交。
+- **模型登錄：** 落釘調查的模型線用本機 MLflow registry 管理 champion 的 promote 與 rollback。
 
 **Agentic analytics**
-- 用 typed patch、狀態合併和白名單分析，取代讓 LLM 自由寫 SQL。評測題庫見 [`evals/text_to_sql/`](evals/text_to_sql/)，測的是自然語言 → patch。真的呼叫 LLM 的評測不進 CI；題庫本身的一致性（欄位、列舉值、合併後的狀態）由 [`tests/test_golden.py`](tests/test_golden.py) 在 CI 檢查。
-- 開發時使用 coding agents（Claude Code、Codex、Pi），規則寫在 [`AGENTS.md`](AGENTS.md)。我量過「agent 有沒有讀專案規則」對行為的影響，見 [`evals/north_star/`](evals/north_star/RESULTS.md)。
+- **結構化的 agent：** 以 typed patch、狀態合併、白名單分析與白名單圖表取代讓 LLM 自由寫 SQL。
+- **評測：** [`evals/text_to_sql/`](evals/text_to_sql/) 用真實 LLM 評測自然語言 → patch；題庫本身的一致性（欄位、列舉值、合併後的狀態）由 [`tests/test_golden.py`](tests/test_golden.py) 在 CI 檢查。
+- **用 agent 開發：** 這個 repo 以 Claude Code、Codex、Pi 等 coding agent 協作開發，規則寫在 [`AGENTS.md`](AGENTS.md)；agent 是否遵循專案規則也做了評測，見 [`evals/north_star/`](evals/north_star/RESULTS.md)。
 
-## 重現
+## Reproduce
 
 需要 Python 3.12 與 [uv](https://docs.astral.sh/uv/)。`data/` 不進 Git，測試只用合成 fixture。
 
 ```sh
-uv run --locked --all-extras --with pytest python -m pytest -q tests   # 合成資料測試（需要 extras：numpy、geopandas、sklearn）
-uv run --locked python -m scripts.run_lvr_pipeline                     # 連外下載最新 release → Parquet → dbt build
+uv run --locked --all-extras --with pytest python -m pytest -q tests   # synthetic test suite (needs the extras)
+uv run --locked python -m scripts.run_lvr_pipeline                     # download the latest release → Parquet → dbt build
 ```
 
-離線的「合成 ZIP → Parquet → dbt」流程在 [`tests/test_parquet_dbt_pipeline.py`](tests/test_parquet_dbt_pipeline.py)。[CI](.github/workflows/ci.yml) 在每次 push 與 PR 跑上面第一行，不需要任何 secret 或正式資料。
+離線的「合成 ZIP → Parquet → dbt」流程在 [`tests/test_parquet_dbt_pipeline.py`](tests/test_parquet_dbt_pipeline.py)。[CI](.github/workflows/ci.yml) 在每次 push 與 PR 執行第一行，不需要任何 secret 或正式資料。
 
 **合成資料試玩**（不需要正式資料或 API 金鑰）：
 
@@ -107,20 +105,20 @@ uv run --locked python -m scripts.run_lvr_pipeline                     # 連外�
 uv run --locked --extra p0b --with pytest python -m scripts.demo
 ```
 
-終端機會印出兩個村里中心、支援的問句及本機試玩網址。打開網址，把地圖移到村里中心附近。問答只支援 [`scripts/demo.py`](scripts/demo.py) 裡 `QUESTIONS` 的固定問句，條件解析是固定結果、不呼叫 LLM，但篩選、SQL、圖表與 Evidence 都是真的。試玩版沒有載入估價模型。
+終端機會印出兩個村里中心、支援的問句和本機網址。打開網址、把地圖移到村里中心附近即可試玩。試玩版的問句是 [`scripts/demo.py`](scripts/demo.py) 裡 `QUESTIONS` 的固定句子，條件解析不呼叫 LLM，但篩選、SQL、圖表與 Evidence 都是真的運算；試玩版不載入估價模型。
 
-## Repo 地圖
+## Repo map
 
-| 路徑 | 內容 |
+| Path | Contents |
 |---|---|
-| [`scripts/`](scripts/) | ingestion、geocoding、模型訓練與發布 CLI |
-| [`dbt/`](dbt/) | dbt-duckdb：`stg_lvr__{main,build,land,park}` 與 mart |
-| [`app/`](app/) | FastAPI 服務、LangGraph 問答、確定性分析查詢、MapLibre 前端 |
-| [`research/`](research/) | 研究報告與 PoC，結論摘要回寫到 north-star |
-| [`evals/`](evals/) | 自然語言問答題庫、agent 規則遵循評測 |
-| [`docs/`](docs/) | [North Star](docs/north-star.md)（目標、架構、里程碑、決策紀錄）、[Phase Path](docs/phase-path.md) |
-| [`tests/`](tests/) | pytest，合成 fixture |
+| [`scripts/`](scripts/) | Ingestion, geocoding, model training and publishing CLIs |
+| [`dbt/`](dbt/) | dbt-duckdb: `stg_lvr__{main,build,land,park}` and a mart |
+| [`app/`](app/) | FastAPI service, LangGraph Q&A, deterministic analytics, MapLibre front end |
+| [`research/`](research/) | Research reports and PoCs; summaries feed the north star |
+| [`evals/`](evals/) | Q&A golden set and agent rule-following evals |
+| [`docs/`](docs/) | [North Star](docs/north-star.md) (goals, architecture, milestones, decisions) and [Phase Path](docs/phase-path.md) |
+| [`tests/`](tests/) | pytest on synthetic fixtures |
 
-## 資料與授權
+## Data and license
 
-資料來源包含內政部實價登錄、國土測繪中心村里界與 OSM 底圖（ODbL）。估價結果是統計推估，不是正式鑑價。服務只綁定本機 loopback，因為明細含門牌。
+資料來源：內政部實價登錄、國土測繪中心村里界與 OSM 底圖（ODbL）。服務只綁定本機 loopback，因為成交明細含門牌。

@@ -147,6 +147,13 @@ def test_the_presale_answer():
         assert wrong not in reply["answer"], wrong
 
 
+
+def test_the_interval_level_comes_from_the_model():
+    wide = {**MODEL, "interval_level": 0.95}
+    assert run(model=wide)["estimate"]["level"] == 0.95 and run()["estimate"]["level"] == 0.8   # older files say 80%
+    reply, = chat(wide, {**WANTED, "kind": "presale", "age_years": None})
+    assert "萬元/坪（95% 區間" in reply["answer"], reply["answer"]
+
 def test_one_home_can_be_asked_about_as_all_three_kinds():
     home, rent, presale, back = chat(MODEL, WANTED, {"kind": "rent"}, {"kind": "presale"}, {"kind": "resale"})
     assert [r["status"] for r in (home, rent, presale, back)] == ["answered"] * 4
