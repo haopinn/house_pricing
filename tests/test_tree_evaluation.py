@@ -317,6 +317,15 @@ def test_verify_measures_all_three_kinds_at_once(checked):
     for part in ("spatial", "spatiotemporal"):
         assert kinds["resale"][part]["p95"] > kinds["resale"][part]["single"] > 0
     assert checked["interval_level"] == 0.95 and list(checked["coverage_band"]) == [0.92, 0.98]
+    # MAPE, the mean of |estimate - price| / price, is reported for every group.
+    for found in kinds.values():
+        for group in (found, found["unseen"], *found["counties"]):
+            assert 0 < group["mape"] < 1
+    for part in ("spatial", "spatiotemporal", "uncleaned"):
+        assert 0 < kinds["resale"][part]["mape"] < 1
+    # A linear regression on house attributes alone, on the same test deals: it cannot see the place, which drives price.
+    alone = kinds["resale"]["attributes_only"]
+    assert 0 < alone["n"] <= kinds["resale"]["n"] and alone["mape"] > kinds["resale"]["mape"]
 
 
 def test_a_kind_that_fails_stays_closed_and_homes_decide_everything(checked):
@@ -375,9 +384,16 @@ def test_a_failed_check_cannot_be_published(tmp_path):
 
 
 def test_the_p95_error_is_an_observed_error_that_95_percent_stay_within():
-    errors = pl.DataFrame({"single": [float(i) for i in range(1, 101)], "baseline": [0.0] * 100, "covered": [True] * 100})
+    errors = pl.DataFrame({"single": [float(i) for i in range(1, 101)], "baseline": [0.0] * 100, "covered": [True] * 100,
+                           "pct": [0.0] * 100})
     assert tree_model._means(errors)["p95"] == 96.0                  # the 96th of 100 errors: 95 lie below it
     assert tree_model._means(errors.head(0))["p95"] == 0.0
+
+
+def test_mape_is_the_mean_percentage_error():
+    errors = pl.DataFrame({"single": [1.0, 3.0], "baseline": [0.0, 0.0], "covered": [True, False], "pct": [0.1, 0.3]})
+    assert tree_model._means(errors)["mape"] == pytest.approx(0.2)
+    assert tree_model._means(errors.head(0))["mape"] == 0.0
 
 
 def test_a_verification_for_another_interval_cannot_publish():

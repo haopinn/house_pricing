@@ -30,6 +30,7 @@ from scripts.pin_valuation_data import (
     leave_out_special,
     raw_archives,
 )
+from scripts.pin_valuation_model import _ridge_fit
 
 KINDS = ("resale", "presale", "rent")
 TREES = 800
@@ -352,7 +353,7 @@ def verdict(kinds: dict) -> dict:
 
 
 def _scored(rows: pl.DataFrame, single: dict, baseline: np.ndarray, halves: dict, origin: date) -> pl.DataFrame:
-    """Per deal: both absolute errors (rent in 元/坪/月), whether the single model's interval covers the price, and its window's origin."""
+    """Per deal: both absolute errors (rent in 元/坪/月), the single model's percentage error, whether its interval covers the price, and its window's origin."""
     actual = rows["price_wan_ping"].to_numpy()
     log_single = predict_log(single, rows)
     kinds, counties = rows["kind"].to_list(), rows["county"].to_list()
@@ -361,14 +362,16 @@ def _scored(rows: pl.DataFrame, single: dict, baseline: np.ndarray, halves: dict
     return rows.select("kind", "county", place=pl.concat_str(["county", "town"]), origin=pl.lit(origin)).with_columns(
         single=pl.Series(np.abs(actual - np.exp(log_single)) * scale),
         baseline=pl.Series(np.abs(actual - baseline) * scale),
+        pct=pl.Series(np.abs(actual - np.exp(log_single)) / actual),
         covered=pl.Series(np.abs(np.log(actual) - log_single) <= width))
 
 
 def _means(part: pl.DataFrame) -> dict:
     if part.height == 0:
-        return {"n": 0, "single": 0.0, "baseline": 0.0, "p95": 0.0, "coverage": 0.0}
+        return {"n": 0, "single": 0.0, "baseline": 0.0, "p95": 0.0, "coverage": 0.0, "mape": 0.0}
     return {"n": part.height, "single": float(part["single"].mean()), "baseline": float(part["baseline"].mean()),
-            "p95": _p95(part["single"].to_numpy()), "coverage": float(part["covered"].mean())}
+            "p95": _p95(part["single"].to_numpy()), "coverage": float(part["covered"].mean()),
+            "mape": float(part["pct"].mean())}
 
 
 def _p95(errors: np.ndarray) -> float:
@@ -386,7 +389,7 @@ def _counties(part: pl.DataFrame) -> list[dict]:
 
 def _held_out_squares(pool: pl.DataFrame, uncleaned_pool: pl.DataFrame, test: pl.DataFrame) -> dict:
     """Held-out 2 km squares: the fenced single model and the online model, each trained without the square."""
-    singles, baselines = [], []
+    singles, baselines, percents = [], [], []
     for (train, held), (plain, _) in zip(block_folds(pool, test), block_folds(uncleaned_pool, test)):
         if train.height == 0 or plain.height == 0:
             continue
@@ -397,17 +400,34 @@ def _held_out_squares(pool: pl.DataFrame, uncleaned_pool: pl.DataFrame, test: pl
             continue
         actual = held["price_wan_ping"].to_numpy()
         singles.append(np.abs(actual - np.exp(predict_log(single, held))))
+        percents.append(singles[-1] / actual)
         baselines.append(np.abs(actual - np.exp(predict_log(online, held))))
     if not singles:
-        return {"n": 0, "single": 0.0, "baseline": 0.0}
+        return {"n": 0, "single": 0.0, "baseline": 0.0, "mape": 0.0}
     single_errors, base_errors = np.concatenate(singles), np.concatenate(baselines)
     return {"n": int(single_errors.size), "single": float(single_errors.mean()), "baseline": float(base_errors.mean()),
-            "p95": _p95(single_errors)}
+            "p95": _p95(single_errors), "mape": float(np.concatenate(percents).mean())}
+
+
+def _attributes_only(fit_rows: pl.DataFrame, test: pl.DataFrame) -> np.ndarray:
+    """Percentage errors of a ridge on house attributes alone (hedonic_model._base: no county, town or coordinates)."""
+    def complete(rows: pl.DataFrame) -> list[dict]:
+        rows = rows.drop_nulls(subset=["area_ping", "rooms", "age_years", "trade_date", "building_type", "price_wan_ping"])
+        return rows.filter((pl.col("area_ping") > 0) & (pl.col("price_wan_ping") > 0)).to_dicts()
+
+    train, scored = complete(fit_rows.filter(pl.col("kind") == "resale")), complete(test)
+    if not train or not scored:
+        return np.zeros(0)
+    ridge = _ridge_fit(np.array([hedonic_model._base(r) for r in train], dtype=float),
+                       np.log(np.array([r["price_wan_ping"] for r in train], dtype=float)))
+    actual = np.array([r["price_wan_ping"] for r in scored], dtype=float)
+    predicted = np.exp(hedonic_model._linear(ridge, np.array([hedonic_model._base(r) for r in scored], dtype=float)))
+    return np.abs(actual - predicted) / actual
 
 
 def verify(frame: pl.DataFrame, uncleaned: pl.DataFrame) -> dict:
     """Every kind against its baseline on every window, pooled, with the verdict. Nothing is published here."""
-    parts, plain_parts = [], []
+    parts, plain_parts, attribute_errors = [], [], []
     spatial = spatiotemporal = None
     last = min(2, len(WINDOWS) - 1)  # the third window tests the squares, or the last one when there are fewer
     for index, (origin, end) in enumerate(WINDOWS):
@@ -422,6 +442,7 @@ def verify(frame: pl.DataFrame, uncleaned: pl.DataFrame) -> dict:
         resale = _known(resale_clean, online)
         other = test.filter(pl.col("kind") != "resale")
         parts.append(_scored(resale, single, np.exp(predict_log(online, resale)), halves, origin))
+        attribute_errors.append(_attributes_only(clean, resale))
         parts.append(_scored(other, single, _typical(other, clean), halves, origin))
         served = _known(_known(split(uncleaned, origin, end)[1].filter(pl.col("kind") == "resale"), single), online)
         plain_parts.append(_scored(served, single, np.exp(predict_log(online, served)), halves, origin))
@@ -444,8 +465,10 @@ def verify(frame: pl.DataFrame, uncleaned: pl.DataFrame) -> dict:
                                                         homes["place"].to_numpy()))
                                    if homes.height else [0.0, 0.0])
     plain = _means(pl.concat(plain_parts))
-    kinds["resale"]["uncleaned"] = {k: plain[k] for k in ("n", "single", "baseline")}
+    kinds["resale"]["uncleaned"] = {k: plain[k] for k in ("n", "single", "baseline", "mape")}
     kinds["resale"]["spatial"], kinds["resale"]["spatiotemporal"] = spatial, spatiotemporal
+    pooled = np.concatenate(attribute_errors)
+    kinds["resale"]["attributes_only"] = {"n": int(pooled.size), "mape": float(pooled.mean()) if pooled.size else 0.0}
     failures = verdict(kinds)
     passed = not failures["resale"]
     return {"kinds": kinds, "failures": failures, "open": [k for k in KINDS if not failures[k]] if passed else [],
