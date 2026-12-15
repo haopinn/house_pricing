@@ -1,6 +1,8 @@
-# 台灣房價時空分析
+# Taiwan Housing GeoAsk
 
-[![CI](https://github.com/haopinn/house_pricing/actions/workflows/ci.yml/badge.svg)](https://github.com/haopinn/house_pricing/actions/workflows/ci.yml)
+台灣房價時空分析
+
+[![CI](https://github.com/haopinn/taiwan-housing-geoask/actions/workflows/ci.yml/badge.svg)](https://github.com/haopinn/taiwan-housing-geoask/actions/workflows/ci.yml)
 
 **附近有幾成房子在 1,500 萬元內成交？**
 
