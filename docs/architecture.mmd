@@ -1,46 +1,47 @@
-%% Source of docs/architecture.png (README). Re-render after editing.
+---
+config:
+  theme: base
+  themeVariables:
+    fontFamily: '"Noto Sans CJK TC", sans-serif'
+    fontSize: 17px
+    lineColor: '#64748b'
+    edgeLabelBackground: '#ffffff'
+  flowchart:
+    curve: monotoneY
+    nodeSpacing: 32
+    rankSpacing: 32
+    padding: 10
+    diagramPadding: 12
+    wrappingWidth: 260
+---
 flowchart TB
-  subgraph SRC["① Open data"]
-    direction LR
-    LVR["MOI 實價登錄 ZIP<br/>sales · rent · presale"]
-    MOA["MOA address geocoder"]
-    NLSC["NLSC village boundaries"]
-    LVR ~~~ MOA ~~~ NLSC
-  end
+  %% Source for docs/architecture.png · Mermaid 11.12.0 · Noto Sans CJK TC
+  ZIP("內政部實價登錄 · ZIP") --> PQ("交易資料 · Parquet<br/>每筆保留來源與批次")
+  PQ --> DBT("品質檢查 · dbt<br/>核對來源與暫存表筆數")
+  PQ --> GEO("門牌定位 · MOA<br/>檢查行政區後寫入 SQLite")
+  PQ & GEO --> DATA("交易紀錄與可用的定位結果")
+  NLSC("國土測繪中心<br/>村里界線") --> GEO
 
-  subgraph DE["② ③ Data engineering — scripts + systemd"]
-    direction LR
-    DL["download / backfill<br/>SHA-256 addressed<br/>never overwritten"]
-    PQ["release-scoped Parquet<br/>lineage columns<br/>unknown schema → fail closed"]
-    DBT["dbt-duckdb staging<br/>source ↔ staging tests"]
-    GEO["building-level geocoding<br/>district guard<br/>resumable SQLite state"]
-    DL --> PQ --> DBT
-    PQ --> GEO
-  end
+  DATA --> FIT("離線估價 · 梯度提升樹<br/>成屋、預售屋與租金")
+  FIT --> CHECK("回測誤差與估價區間<br/>通過門檻後重訓")
+  CHECK --> JSON("發布模型 · JSON")
 
-  subgraph ML["⑤ Modeling — offline"]
-    direction LR
-    TRAIN["one GBM for<br/>resale · presale · rent<br/>public = later of deal + 90 d<br/>or first release"]
-    VER["verify gate (manual CLI)<br/>temporal · 2 km spatial · ST holdout<br/>95% interval calibration"]
-    JSON["published model JSON<br/>NumPy + Polars inference<br/>no pickle"]
-    TRAIN --> VER --> JSON
-  end
+  PIN("地圖提問 · MapLibre<br/>選擇位置並輸入問題") --> LLM("語言模型擷取條件<br/>例如預算與屋型")
+  LLM --> MERGE("對話管理 · LangGraph<br/>保留未更動的條件")
+  MERGE -->|要求預測| REFUSE("說明限制<br/>跳過查詢")
+  MERGE -->|缺少條件| CLARIFY("向使用者確認<br/>等候補充")
+  MERGE -->|可回答| SQL("分析服務 · FastAPI<br/>DuckDB 參數化查詢")
+  DATA --> SQL
+  JSON -. 估價時使用 .-> SQL
+  SQL --> OUT("回答、圖表與查詢依據<br/>SQL、參數、範圍與筆數")
 
-  subgraph APP["⑥ ⑦ ⑧ P0b service — FastAPI on loopback"]
-    direction LR
-    MAP["MapLibre explorer<br/>villages · pin"]
-    AG["LangGraph chat<br/>interpret → merge<br/>→ query → respond"]
-    SQL["parameterized DuckDB SQL<br/>n &lt; 5 → no median"]
-    EVD["Analysis Evidence<br/>SQL · params · n<br/>revision · trace"]
-    MAP --> AG --> SQL --> EVD
-  end
-
-  LLM(["LLM via Pi CLI<br/>outputs changed fields only<br/>never numbers or SQL"])
-  EVAL[["⑨ multi-turn golden questions"]]
-
-  SRC --> DE
-  DE -- "Parquet + geocodes" --> ML
-  DE -- "Parquet + committed geocodes (revision)" --> APP
-  ML -- "model JSON" --> APP
-  APP <--> LLM
-  EVAL -.-> APP
+  classDef data fill:#e6f0fa,stroke:#5983ab,color:#143957
+  classDef model fill:#f0ecfc,stroke:#8b76bf,color:#3d3265
+  classDef chat fill:#e1f3ef,stroke:#338579,color:#103f39
+  classDef result fill:#164c50,stroke:#164c50,color:#fff
+  classDef stop fill:#fff4e2,stroke:#ca8d38,color:#784415
+  class ZIP,PQ,DBT,GEO,DATA,NLSC data
+  class FIT,CHECK,JSON model
+  class PIN,LLM,MERGE,SQL chat
+  class OUT result
+  class REFUSE,CLARIFY stop
