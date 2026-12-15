@@ -1,7 +1,7 @@
 # North Star：Agentic Geospatial Real Estate Intelligence
 
 > 這份文件定義本 repo 的**終極目標、系統架構與里程碑**。每個 session 開始前先讀這份；所做的工作都應能對應到下方架構圖的某個節點與某個里程碑。
-> 最後更新：2026-12-14
+> 最後更新：2026-12-15
 
 ## 1. 終極目標
 
@@ -72,7 +72,7 @@ flowchart TB
     direction LR
     T["Typed Tool API🟡（FastAPI + Pydantic）<br/>resolve_location · query_transactions · buffer_search<br/>price_trend · price_distribution · local_moran<br/>find_comparables · valuate · get_context<br/>check_coverage · check_sample_size<br/>create_map_layer · create_chart🟡（落釘問答）"]
     TL["GeoParquet / PMTiles⬜"]
-    P0["P0a／P0b 私人 FastAPI 服務🟡<br/>即時讀取 SQLite、互動地圖、固定問答"]
+    P0["P0a／P0b 私人 FastAPI 服務🟡<br/>即時讀取 SQLite、互動地圖、固定問答<br/>公開 demo⬜"]
   end
 
   subgraph AG["⑦ Agent Runtime（LangGraph）🟡 P0a／P0b 固定問答已接 Pi，完整查詢規劃待驗"]
@@ -153,7 +153,7 @@ sequenceDiagram
 5. **只呈現已驗證的結果。** 系統依分析意圖與結果型別，從白名單選擇圖表或圖層，由固定 renderer 呈現通過 schema 驗證的 `DashboardSpec`。不執行模型產生的 SQL、HTML、JavaScript 或任意圖表規格。
 6. **複雜模型要證明自己。** M0→M6 依序比較；新模型必須在 spatial / temporal / ST holdout 上勝過較簡單的模型，才能成為預設。輸了也要記錄成研究結果。
 7. **描述性關聯 ≠ 因果。** 例如捷運通車後房價上漲，不代表是捷運造成的；event study 要明確寫出因果假設。
-8. **資料治理：** raw 不可覆寫、schema 不符時 fail closed、geocode 要附 precision level、log 不留地址／token。輸出標示「統計推估，非正式鑑價」。公開展示以區域彙總為主，並保留 OSM ODbL attribution。
+8. **資料治理：** raw 不可覆寫、schema 不符時 fail closed、geocode 要附 precision level、log 不留地址／token。輸出標示「統計推估，非正式鑑價」。公開展示以區域彙總為主（P0b 公開 demo 例外，見 §8 2026-12-15），並保留 OSM ODbL attribution。
 9. **同一查詢範圍，同一份證據。** 地圖、圖表與 Agent 共用同一次操作讀取的已提交資料，以 `revision` 標示版本。不同查詢範圍（例如全臺地圖與所選村里）可以是不同次讀取、各有 `revision`；同一範圍的圖表與問答共用同一次讀取。日期、空間範圍與交易篩選一致。Agent 預設沿用頁面選取，若無法按指定範圍回答，應明示原因。離線分析用 pin／build 的快照與 SHA-256 重現結果。
 
 ## 4. 里程碑
@@ -205,7 +205,7 @@ Session 結束時：
 - **MVP 地理範圍：** 預設雙北（資料密、捷運完整，空間 PoC 也用雙北），尚待使用者確認。
 - **地址揭露精細度（M01 阻塞）：** 批次資料的門牌是完整門牌還是區間，要依 release 逐期檢查；這會決定 precision level 的分布。2026-12-03 粗估：16 release 的 review 列中 4,162／86,655（4.8%）含數字區間或連字號（連字號可能是地號，未分開統計）；處理方式待定：排除、區間中點或另表。
 - **門牌 precision level（M01）：** 4,943 個門牌（約 6%）與 5–51 個不同門牌共用同一座標，疑為道路中心點；使用者認為可暫作 proxy，標記規則待定。MOA 回應的 `Method`（TGOS／ESRI）自 2026-12-10 起存入 `locations.provider`，可作為判定依據。
-- **MOA／TGOS 批次授權與額度：** 正式啟用條件見 `research/overnight-address-geocoding.md`。
+- **MOA／TGOS 批次授權與額度：** 正式啟用條件見 `research/overnight-address-geocoding.md`。P0b 公開 demo 會顯示 MOA 定位的逐筆成交點；批次用途、資料留存與再散布確認前，這是已知風險。
 - **都市計畫分區與國土利用圖資：** vector bulk download、歷史版本與再散布授權尚未逐一查證。
 - **OSM tile provider：** 公開服務時要改用符合使用政策的 provider 或自架 tiles。
 
@@ -246,6 +246,7 @@ Session 結束時：
 | 2026-12-13 | 落釘問答實作 `create_chart` 白名單工具（折線、長條、直方、散點）。圖表由參數化 SQL 產生，與回答共用同一 `revision`；缺期與樣本不足不補零、不畫點；縣市與全臺比較只用區域指標散點，未納入區域列出原因。Chrome 合成案例已核對。見 [Phase Path](phase-path.md)。 |
 | 2026-12-14 | 落釘概覽改以年度平均單價分列成屋與預售屋。投資散點圖先限制圖釘半徑，再依 500 公尺方格分組。圖表版本只記在問答日誌。見 [Phase Path](phase-path.md)。 |
 | 2026-12-14 | 估價區間由 80% 改為 95%，寬度取校準誤差第 95 百分位；門檻在執行前訂為涵蓋率 92–98%（全期與 2026 年起、三種類型）。當日驗證全數通過：成屋 95.0%（n=18,285）、租金 94.1%（n=4,613）、預售 92.9%（n=47,320），發布 `single-2026-12-14.json`。驗證檔記錄區間水準與門檻，publish 拒絕不一致的驗證檔；模型檔改用 schema 2，舊版讀取程式會拒絕，避免把 95% 區間標成 80%。取代 2026-12-11 的 80% 區間。見 [單一模型](../research/single_model.md#區間校準)。 |
+| 2026-12-15 | P0b 公開 demo 架在 homelab，經 Cloudflare 網域＋named tunnel 公開，任何人免 VPN 可開。內容與本機 P0b 相同，含逐筆成交點與落釘調查，是原則 8「以區域彙總為主」的例外；MOA 授權風險見 §7。對象只有使用者本人與 recruiter，本機 Qwen `--parallel 1` 足夠；公開實例不接 Luna，因為個人訂閱不得供公開服務。取代 2026-12-01「P0a 服務走 loopback／SSH」對公開實例的部分。落釘對話留在記憶體，上限 500 個，超過刪最舊（合成資料約 67 KB／兩輪對話）。 |
 
 Backlog（已想到、但不在目前焦點）：租賃明細表、dbt 與租金分析、預售屋納入共用資料管線、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
 
