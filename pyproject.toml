@@ -11,6 +11,7 @@ dependencies = [
     "langsmith>=0.16.3",
     "polars>=2.1.0",
     "pydantic>=2.14.4",
+    "pydantic-ai-slim[openai]>=2.81.0",
     "python-dotenv>=1.2.4",
     "uvicorn>=0.55.0",
 ]
@@ -28,6 +29,9 @@ p0b = [
 mlflow = [
     "mlflow>=3.1,<4",
     "scikit-learn>=1.5",
+]
+dev = [
+    "pydantic-evals>=2.81.0",
 ]
 
 [dependency-groups]

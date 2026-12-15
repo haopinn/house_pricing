@@ -267,7 +267,7 @@ def test_explorer_spans_releases_and_reads_committed_rows(tmp_path):
 def test_pi_failure_does_not_take_down_page(tmp_path, monkeypatch, caplog, outcome, status):
     caplog.set_level("INFO", logger="uvicorn.error")
     main, state = world(tmp_path)
-    monkeypatch.setattr(p0a.subprocess, "run", FakePi(outcome))
+    monkeypatch.setattr(p0a.subprocess, "run", FakePi(outcome, outcome))  # a reply that fails the schema is retried once
     with TestClient(create_app(live_explorer([main], state), classify_question), base_url=ORIGIN["Origin"]) as browser:
         error = browser.post("/api/chat", headers=ORIGIN, json={"question_id": "q4"})
         assert error.status_code == status and SENTINEL not in error.text

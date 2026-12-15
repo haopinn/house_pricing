@@ -387,7 +387,6 @@
       "intent": "query",
       "query": {
        "analysis": "chart",
-       "months": 60,
        "chart": {
         "kind": "line",
         "x": "time",

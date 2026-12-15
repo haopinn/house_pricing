@@ -98,6 +98,13 @@ def test_line_by_year_uses_full_period_medians_and_withholds_thin_years():
     assert any("2026" in warning for warning in result["warnings"])   # window ends before year end
 
 
+def test_auto_grain_is_quarterly_up_to_three_years_and_yearly_since_2017():
+    line = {"kind": "line", "x": "time", "y": "total_wan", "scope": "district"}
+    assert build(line, months=36)["grain"] == "quarter"
+    assert build(line, months=37)["grain"] == "year"
+    assert build(line, months="since_2017")["grain"] == "year"
+
+
 def test_line_defaults_to_quarters_for_a_one_year_window():
     result = build({"kind": "line", "x": "time", "y": "total_wan", "scope": "district"})
     assert result["grain"] == "quarter"

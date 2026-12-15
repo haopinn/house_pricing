@@ -17,10 +17,13 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic_ai.messages import ModelResponse, RequestUsage, TextPart, UserPromptPart
+from pydantic_ai.models import Model
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.live import Captured, LiveSource
+from app.llm import ChatFailure, classify
 from scripts.geocode_moa_locations import STATE, release_paths
 from scripts.p0a_data import Cohort, read_matched
 
@@ -70,13 +73,8 @@ class ChatState(TypedDict, total=False):
     answer: str
 
 
-class ChatFailure(Exception):
-    def __init__(self, status: int, message: str):
-        self.status = status
-        super().__init__(message)
-
-
-def parse_pi_stdout(stdout: bytes, model: type[ModelT] = Classification) -> tuple[ModelT, dict[str, int | None]]:
+def pi_text(stdout: bytes) -> tuple[str, dict[str, int | None]]:
+    """The assistant text of one finished Pi JSON run, after checking provider, model and stop reason."""
     try:
         events = [json.loads(line) for line in stdout.decode("utf-8").splitlines() if line.strip()]
     except ValueError:
@@ -98,16 +96,12 @@ def parse_pi_stdout(stdout: bytes, model: type[ModelT] = Classification) -> tupl
              if isinstance(part, dict) and part.get("type") == "text"] if isinstance(content, list) else []
     if len(texts) != 1 or not isinstance(texts[0], str):
         raise ChatFailure(502, "模型沒有回傳有效分類。")
-    try:
-        result = model.model_validate_json(texts[0])
-    except ValidationError:
-        raise ChatFailure(502, "模型沒有回傳有效分類。") from None
     usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
     tokens = {key: usage[key] if type(usage.get(key)) is int else None for key in ("input", "output")}
-    return result, tokens
+    return texts[0], tokens
 
 
-def run_pi(system: str, message: str, model: type[ModelT]) -> tuple[ModelT, dict[str, int | None]]:
+def run_pi(system: str, message: str) -> tuple[str, dict[str, int | None]]:
     env = {key: value for key, value in os.environ.items() if key not in PI_SECRET_ENV}
     argv = ["pi", "-p", "--mode", "json", "--no-session", "--no-tools", "--no-extensions", "--no-mcp",
             "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve",
@@ -127,19 +121,42 @@ def run_pi(system: str, message: str, model: type[ModelT]) -> tuple[ModelT, dict
             raise ChatFailure(502, "模型服務未能完成分類。") from None
     if completed.returncode != 0:
         raise ChatFailure(502, "模型服務未能完成分類。")
-    return parse_pi_stdout(completed.stdout, model)
+    return pi_text(completed.stdout)
+
+
+class PiModel(Model):
+    """Luna through the Pi CLI, which holds the OAuth login. Pi takes one system prompt and one message."""
+
+    @property
+    def model_name(self) -> str:
+        return MODEL
+
+    @property
+    def system(self) -> str:
+        return PI_PROVIDER
+
+    async def request(self, messages, model_settings, model_request_parameters) -> ModelResponse:
+        # A retry arrives as more turns; Pi has no history, so they are flattened into the one message.
+        texts = [part.content if isinstance(part, UserPromptPart) else f"上一次回覆：{part.content}"
+                 for message in messages for part in message.parts if isinstance(part, (UserPromptPart, TextPart))]
+        text, tokens = run_pi(messages[-1].instructions or "", "\n\n".join(texts))
+        logger.info("pi request input_tokens=%s output_tokens=%s", tokens["input"], tokens["output"])
+        return ModelResponse(parts=[TextPart(text)], model_name=MODEL,
+                             usage=RequestUsage(input_tokens=tokens["input"] or 0, output_tokens=tokens["output"] or 0))
+
+
+PI = PiModel()
 
 
 def pi_classify(system: str, message: str, model: type[ModelT]) -> ModelT:
     started = time.monotonic()
     try:
-        result, tokens = run_pi(system, message, model)
+        result = classify(PI, system, message, model)
     except ChatFailure as error:
         logger.warning("pi classify status=%d elapsed_ms=%d", error.status,
                        round((time.monotonic() - started) * 1000))
         raise
-    logger.info("pi classify status=ok elapsed_ms=%d input_tokens=%s output_tokens=%s",
-                round((time.monotonic() - started) * 1000), tokens["input"], tokens["output"])
+    logger.info("pi classify status=ok elapsed_ms=%d", round((time.monotonic() - started) * 1000))
     return result
 
 

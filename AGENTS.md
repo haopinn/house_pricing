@@ -30,7 +30,7 @@ uv run --locked python -m scripts.backfill_lvr_sales    # 季包回補（--start
 ## 規則
 
 - Raw 檔與已發布的 release 不可覆寫；遇到未知 schema 時 fail closed 並隔離，不要猜欄位。
-- Log、測試 fixture 和文件裡不留地址、token、URL 或回應全文。`.env`（0600）不進 Git。
+- Log、測試 fixture 和文件裡不留地址、token、URL 或回應全文。`.env`（0600）不進 Git。例外：`data/p0b/chat_traces.sqlite` 依使用者決定保存落釘問答原文、座標、模型訊息與 SQL（本機、0600、不進 Git，見 north-star §8 2026-12-15）。
 - 不要在未經使用者同意下啟動、停止或修改 systemd geocoding 服務，或對外部 API 發送批次請求。
 - 特徵與評估要遵守 point-in-time：只用估價日之前已公開的資料。
 - 新模型要在 north-star §3 原則 6 的評估協定下與 baseline 比較後，才能取代 baseline。

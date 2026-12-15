@@ -68,8 +68,9 @@ def problems(golden: dict) -> list[str]:
 
 
 def test_golden_set_is_consistent():
-    golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
-    assert problems(golden) == []
+    for path in (GOLDEN, GOLDEN.with_name("qwen_checks.json"), GOLDEN.with_name("qwen_recheck.json")):
+        golden = json.loads(path.read_text(encoding="utf-8"))
+        assert problems(golden) == [], path.name
 
 
 def test_problems_name_each_broken_item():
