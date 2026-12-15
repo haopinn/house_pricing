@@ -1,0 +1,211 @@
+"""Local P0b interpreter. The server handles only classification, never tools or SQL."""
+from __future__ import annotations
+
+import json
+import re
+from typing import Literal
+
+from app.analysis_chat import CLASSIFICATION, CONDITIONS, DEFAULT_QUERY, PROMPT, Patch, merge
+from app.analysis_query import HISTORY_PERIOD
+from app.charts import area_metrics
+from app.llm import QWEN_NAME, ChatFailure, classify, qwen_model
+from app.p0a import schema_json
+
+MODEL = QWEN_NAME
+
+
+def qwen_classify(system, message, model, *, check=None):
+    return classify(qwen_model(), system, message, model, check=check, label="本機 Qwen")
+
+
+class QueryTurn(Patch):
+    analysis: Literal["summary", "trend", "by_type", "total_hist", "budget", "vs_district", "age_price",
+                      "new_build", "estimate"] | None
+    chart: None = None
+
+
+class ChartTurn(Patch):
+    analysis: Literal["chart"] | None
+
+
+PRIORITY = """請按下列優先順序判讀本輪。
+1. 如果使用者點名其他地標、車站、公園、地區，即使問「附近」也要 intent=unsupported, reason=other_place。只有「這附近」「這裡」「所在行政區」等相對位置指本圖釘。比較房價和租金漲幅或走勢一律 unsupported, reason=rent_trend。預測未來、要求 SQL 也要拒答。
+2. 否則 intent=query, reason=null。出現預售必填 kind=presale，月租或租金填 rent，區域指標散點圖填 resale。大樓只對應 highrise。不限屋型填全部三種。時間換算 months：半年 6，一年 12，兩年 24，三年 36，四年 48，五年 60。
+"""
+QUERY_SYSTEM = "\n".join((CLASSIFICATION + CONDITIONS, schema_json(QueryTurn), PRIORITY))
+CHART_SYSTEM = "\n".join((PROMPT, schema_json(ChartTurn),
+                          "這是圖表解析。請按需求填 analysis=chart 及 chart 欄位。只有未來行情、要求執行程式或其他地點需要拒答。"))
+FIRST = """這是首次提問。有分析要求必須選對 analysis，例如：行情 summary，歷史趨勢 trend，估價估租 estimate，總價分布 total_hist。"""
+FOLLOW_UP = """這是追問，原條件已儲存。只調整期間、屋型、半徑、物件、租售類型或換釘時，analysis 必須填 null，只輸出改動。例：「換三房」→ rooms=3；「改公寓」→ building_types=["apartment"]；「改看租金」→ kind=rent。只有提出新分析任務才指定 analysis。"""
+
+CHART_REQUEST = re.compile(
+    r"畫|繪|作圖|圖表|走勢圖|趨勢圖|折線|長條|直方|散[點布]|[xy橫縱]軸|分色|毛租金報酬率|年化.*租金|(?:歷年|年度|每年|逐年).*走勢", re.I)
+CHART_EDIT = re.compile(r"軸|對調|分組|組距|占比|佔比|按年|按季|每季|年度|中位數|平均|百分位|縣市|全[臺台]|改成.*圖")
+NUMBER = r"[\d零一二兩三四五六七八九十百千半]+"
+YEAR_MONTHS = {"半": 6, "一": 12, "二": 24, "兩": 24, "三": 36, "四": 48, "五": 60}
+# A model may repeat old values or invent defaults. Only accept edits grounded in this turn.
+FILTER_CUES = {
+    "building_types": r"公寓|華廈|大樓|(?:屋型|房型|建物類型)(?:不限|都|全)|不限(?:屋型|房型)",
+    "budget_wan": r"萬|億元|預算",
+    "area_ping": NUMBER + r"坪",
+    "age_years": r"屋齡|房齡|蓋好|完工|落成",
+    "rooms": NUMBER + r"房",
+}
+ALL_TYPES = re.compile(r"(?:屋型|房型|建物類型)不限|不限(?:屋型|房型|建物類型)")  # the model may drop this reset
+ANALYSIS_CUE = re.compile(r"行情|概況|成交量|房價|價格|單價|價差|分布|分佈|趨勢|走勢|漲|比較|貴|便宜|預算|涵蓋|買得|佔|占|合理|估|多少錢|月租多少|關聯|關係")
+
+
+def radius(text: str) -> int | None:
+    distances = re.findall(rf"({NUMBER}(?:\.\d+)?)(公里|千米|km|公尺|米|m)", text.lower().replace("1,000", "1000"))
+    if not distances:
+        return None
+    value, unit = distances[-1]
+    if unit in ("公里", "千米", "km"):
+        meters = {"半": 500, "0.5": 500, "一": 1000, "1": 1000, "1.0": 1000}
+    else:
+        meters = {"五百": 500, "500": 500, "一千": 1000, "1000": 1000}
+    if value not in meters:
+        raise ChatFailure(422, "請指定 500 公尺或 1 公里的半徑。")
+    return meters[value]
+
+
+def period(text: str, proposed: int | str | None) -> int | str | None:
+    if re.search(r"2017年|2017起|全部歷史|所有歷史|完整歷史", text):
+        return HISTORY_PERIOD
+    # A property's age and a chart's annual grain are distinct from the query window.
+    window = re.sub(rf"(屋齡|房齡|完工|蓋好|落成)[是改為成有才]*{NUMBER}年", "", text)
+    years = re.search(rf"({NUMBER})年(半)?(?=以來|之內|內)", window)
+    if not years:
+        years = re.search(rf"(?:近|過去|這|改成|改|看|用|^|[，。？,])({NUMBER})年(半)?", window)
+    if years:
+        count = int(years[1]) * 12 if years[1].isdecimal() else YEAR_MONTHS.get(years[1], 0)
+        if count and years[2]:
+            count += 6
+    elif months := re.search(r"(\d+)個?月", window):
+        count = int(months[1])
+    else:
+        return proposed if re.search(rf"{NUMBER}個?月|去年|今年|上季|本季", window) else None
+    if not 1 <= count <= 60:
+        raise ChatFailure(422, "請指定 1 到 60 個月，或從 2017 年起。")
+    return count
+
+
+def market(text: str, chart: dict, current: dict) -> str | None:
+    mentioned = {kind for kind, cue in (("presale", "預售"), ("rent", "租"), ("resale", "成屋(?!齡|型)|中古屋"))
+                 if re.search(cue, text)}
+    if len(mentioned) > 1 or re.search(r"(?:不要|不看|排除|不是|不含)(?:預售|成屋|租)", text):
+        raise ChatFailure(422, "請一次指定一種市場（成屋、預售屋或租金）。")
+    if "已申報" in text and "租" in text:
+        return "rent_reported"
+    if "presale" not in mentioned and chart.get("kind") == "scatter" and area_metrics(
+            chart.get("scope", "nearby"), chart.get("x"), chart.get("y")):
+        return "resale"
+    if mentioned:
+        return mentioned.pop()
+    if current["kind"] != "resale" and re.search(r"改回.*房價|一般房價|買賣", text):
+        return "resale"
+    return None
+
+
+def chart_changes(text: str, incoming: dict, previous: dict | None) -> dict:
+    changes = {name: value for name, value in incoming.items() if value is not None}
+    if not previous:
+        changes.setdefault("scope", "nearby")
+        if changes.get("stat") == "median":
+            del changes["stat"]  # ChartRequest already defaults to median.
+    else:
+        cues = {
+            "kind": r"折線|長條|直方|散[點布]",
+            "scope": r"附近|這裡|這一帶|行政區|縣市|全[臺台]|圖釘|半徑|公尺|公里",
+            "color": r"色",
+            "stat": r"中位|平均|百分位|筆數|p25|p75",
+            "bin_width": r"組距|分組|每|一組",
+            "percent": r"百分比|[佔占]比|比例|筆數",
+        }
+        for field, pattern in cues.items():
+            if not re.search(pattern, text, re.I):
+                changes.pop(field, None)
+        if not re.search(r"對調|交換", text):
+            x_axis = re.search("[x橫]軸", text, re.I)
+            y_axis = re.search("[y縱]軸", text, re.I)
+            metrics = re.search(r"單價|總價|屋齡|坪數|租金|房數|屋型|漲幅|增幅|報酬率|時間", text)
+            if not x_axis and (y_axis or not metrics):
+                changes.pop("x", None)
+            if not y_axis and (x_axis or not metrics):
+                changes.pop("y", None)
+    if re.search(r"每年|按年|年度|逐年|歷年|各年", text):
+        changes["grain"] = "year"
+    elif "季" in text:
+        changes["grain"] = "quarter"
+    else:
+        changes.pop("grain", None)
+    return changes
+
+
+DISTRICT = re.compile(r"(?:所在|本|這個)行政區|本區")
+
+
+def chart_turn(text: str, current: dict):
+    return CHART_REQUEST.search(text) or (current["chart"] and CHART_EDIT.search(text))
+
+
+def interpret_local(question: str, query: dict | None) -> Patch:
+    current = query or DEFAULT_QUERY
+    text = re.sub(r"\s+", "", question)
+    charting = chart_turn(text, current)
+    system, schema = (CHART_SYSTEM, ChartTurn) if charting else (QUERY_SYSTEM, QueryTurn)
+    instruction = FOLLOW_UP if query else FIRST
+    if not charting and DISTRICT.search(text):
+        instruction += "圖釘與所在行政區都在可查範圍，兩者價差用 vs_district。"
+    saved = json.dumps(query, ensure_ascii=False) if query else "（尚無）"
+    message = f"{instruction}\n目前條件：{saved}\n問題：{question}"
+    patch = qwen_classify(system, message, schema, check=lambda reply: conflict(text, query, reply))
+    return ground(text, patch, query)
+
+
+def conflict(text: str, query: dict | None, patch: Patch) -> str | None:
+    """Feedback when the guards would change the merged query, that is, the reply disagrees with the question."""
+    current = query or DEFAULT_QUERY
+    try:
+        grounded = ground(text, patch, query)
+        if patch.intent != "query" or grounded.intent != "query":
+            return None
+        wanted, proposed = merge(current, grounded)[0], merge(current, patch)[0]
+    except (ChatFailure, ValueError):  # the question itself cannot be answered, or the raw reply cannot merge
+        return None
+    fixes = [f"{field} 應為 {json.dumps(value, ensure_ascii=False) if value is not None else 'null（沿用目前條件）'}"
+             for field, value in grounded.model_dump(mode="json").items()
+             if field in wanted and wanted[field] != proposed[field]]
+    return f"依問題原文，請改成：{'；'.join(fixes)}。" if fixes else None
+
+
+def ground(text: str, patch: Patch, query: dict | None) -> Patch:
+    """Keep only the edits this turn's text supports; 422 when the question itself cannot be answered."""
+    current = query or DEFAULT_QUERY
+    previous = current["chart"]
+    charting = chart_turn(text, current)
+    district = DISTRICT.search(text)
+    if re.search(r"未來|明年|後年|預測|再過" + NUMBER + "年", text):
+        return Patch(intent="unsupported", reason="forecast", **dict.fromkeys(DEFAULT_QUERY))
+    if patch.intent == "unsupported" or patch.reason:
+        return Patch(intent="unsupported", reason=patch.reason or "out_of_scope", **dict.fromkeys(DEFAULT_QUERY))
+
+    values = patch.model_dump()
+    values["months"] = period(text, patch.months)
+    values["radius_m"] = radius(text)
+    for field, cue in FILTER_CUES.items():
+        if not re.search(cue, text, re.I):
+            values[field] = None
+    if ALL_TYPES.search(text):
+        values["building_types"] = list(DEFAULT_QUERY["building_types"])
+    if charting:
+        values["budget_wan"] = None
+        values["analysis"] = "chart"
+        values["chart"] = chart_changes(text, values["chart"] or {}, previous)
+    elif district and patch.analysis == "by_type" and re.search(r"圖釘|附近|周邊", text) and not re.search(
+            r"屋型|房型|公寓|華廈|大樓", text):
+        values["analysis"] = "vs_district"
+    elif query and not ANALYSIS_CUE.search(text):
+        values["analysis"] = None
+    values["kind"] = market(text, values["chart"] or {}, current)
+    return Patch.model_validate(values)

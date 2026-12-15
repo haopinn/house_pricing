@@ -11,6 +11,9 @@ import json
 import sys
 from pathlib import Path
 
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import EvaluatorContext
+
 from app.analysis_chat import DEFAULT_QUERY, PATCH_SCHEMA, PROMPT, Patch, interpret_question, merge
 from app.p0a import MODEL, ChatFailure, pi_classify
 
@@ -27,7 +30,7 @@ def _swap(text: str, *pairs: tuple[str, str]) -> str:
 REGUESS = _swap(
     PROMPT,
     ("你只輸出這一句話要改的查詢條件", "訊息是到目前為止的整段對話。你輸出回答最後一句時，目前有效的完整查詢條件，包含前面說過而且沒有被改掉的條件"),
-    ("沒有提到的欄位一律回傳 null，代表沿用目前條件。", "整段對話都沒有提到的欄位才回傳 null，代表用預設值（60 個月、三種屋型、1000 公尺）。最後一句超出範圍時，intent 填 unsupported。"),
+    ("沒有提到的欄位一律回傳 null，代表沿用目前條件。", "整段對話都沒有提到的欄位才回傳 null，代表用預設值（從 2017 年起、三種屋型、1000 公尺）。最後一句超出範圍時，intent 填 unsupported。"),
     ("換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。", "填目前要問的事；最後一句只調整條件時，沿用前面問的事。"),
 )
 
@@ -45,18 +48,31 @@ def verdict(expect: dict, gold: dict, patch: Patch, state: dict) -> dict:
             "got": {field: state[field] for field in wrong}}
 
 
-def run(mode: str, only: str | None) -> dict:
+def dataset(mode: str, only: str | None) -> Dataset:
+    """One case per single question or dialogue of GOLDEN; the JSON file stays the source of truth."""
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     groups = []
     if only != "dialogues" and mode == "merge":   # a single question has no state to lose, so reguess adds nothing
         groups += [(case["id"], [case]) for case in golden["singles"]]
     if only != "singles":
         groups += [(d["id"], d["turns"]) for d in golden["dialogues"]]
-    rows = []
-    for name, turns in groups:
+    return Dataset(name=GOLDEN.stem, cases=[Case(name=name, inputs={"id": name, "turns": turns}) for name, turns in groups],
+                   evaluators=[every_turn, turn_accuracy])
+
+
+def every_turn(ctx: EvaluatorContext) -> bool:
+    return all(row["ok"] for row in ctx.output)
+
+
+def turn_accuracy(ctx: EvaluatorContext) -> float:
+    return sum(row["ok"] for row in ctx.output) / len(ctx.output)
+
+
+def conversation(mode: str):
+    def task(inputs: dict) -> list[dict]:
         # As in the app, a wrong turn carries over: later turns start from the state the model really produced.
-        state, gold, history = dict(DEFAULT_QUERY), dict(DEFAULT_QUERY), []
-        for number, turn in enumerate(turns, 1):
+        rows, state, gold, history = [], dict(DEFAULT_QUERY), dict(DEFAULT_QUERY), []
+        for number, turn in enumerate(inputs["turns"], 1):
             history.append(turn["question"])
             gold = {**gold, **turn["expect"].get("query", {})}
             try:
@@ -71,9 +87,20 @@ def run(mode: str, only: str | None) -> dict:
                 result = verdict(turn["expect"], gold, patch, state)
             except ChatFailure as error:
                 result = {"ok": False, "error": str(error), "wrong": [], "got": {}, "reason": None}
-            rows.append({"id": name, "turn": number, "question": turn["question"], **result})
-            note = result.get("error") or result["got"] or result["reason"] or ""
-            print(f"{'ok  ' if result['ok'] else 'MISS'} {name} #{number} {note}", flush=True)
+            rows.append({"id": inputs["id"], "turn": number, "question": turn["question"], **result})
+        return rows
+    return task
+
+
+def run(mode: str, only: str | None) -> dict:
+    # One case at a time: the local model serves one request at a time, and a dialogue's turns depend on each other.
+    report = dataset(mode, only).evaluate_sync(conversation(mode), max_concurrency=1, progress=False)
+    if report.failures:  # a crashed task is a bug, never a score
+        raise RuntimeError(f"evaluation task failed: {[failure.name for failure in report.failures]}")
+    rows = [row for case in report.cases for row in case.output]
+    for row in rows:
+        note = row.get("error") or row["got"] or row["reason"] or ""
+        print(f"{'ok  ' if row['ok'] else 'MISS'} {row['id']} #{row['turn']} {note}", flush=True)
     return {"model": MODEL, "mode": mode, "n": len(rows), "ok": sum(r["ok"] for r in rows), "rows": rows}
 
 

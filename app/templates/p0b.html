@@ -84,7 +84,12 @@
         </div>
       </form>
       <p class="ask-hint" id="ask-hint">預設看圖釘周圍 1 公里。試試「畫附近的總價直方圖」或「比較附近各小區域的年化漲幅和毛租金報酬率」。</p>
+      {% if local_qwen %}
+      <p class="disclosure">問題由本機 Qwen 解析。</p>
+      {% else %}
       <p class="disclosure">問題文字會送到 OpenAI 解析，座標不會外送。</p>
+      {% endif %}
+      <p class="disclosure">問題、圖釘位置與查詢紀錄會保存在本服務的主機上，用於除錯與改善。</p>
       <p id="ask-status" role="status" aria-live="polite"></p>
       <ol id="ask-log"></ol>
     </section>

@@ -315,12 +315,12 @@ def _check(req: ChartRequest) -> None:
             raise ValueError("y 必須是數值欄位或公式。")
 
 
-def _grain(req: ChartRequest, months: int) -> str | None:
+def _grain(req: ChartRequest, months: int | str) -> str | None:
     if not (req.kind == "line" or (req.kind == "bars" and req.x == "time")):
         return None
     if req.grain != "auto":
         return req.grain
-    return "year" if months >= 36 else "quarter"
+    return "quarter" if isinstance(months, int) and months <= 36 else "year"  # since_2017 counts as long
 
 
 def _periods(grain: str, start: date, end: date) -> list[tuple[str, date, date]]:
@@ -700,7 +700,7 @@ def create_chart(con, req: ChartRequest, query: dict, place: dict, today: date, 
         "town": place["town"], "kind": market, "chart_scope": req.scope}
     labels = {"nearby": _nearby_label(radius, market), "district": district}
     warnings: list[str] = []
-    grain = _grain(req, months if isinstance(months, int) else 36)
+    grain = _grain(req, months)
     if market == "rent_reported":
         grain = "year"
         labels = {key: f"{value}（已申報住宅租約）" for key, value in labels.items()}

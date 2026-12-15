@@ -153,7 +153,7 @@ sequenceDiagram
 5. **只呈現已驗證的結果。** 系統依分析意圖與結果型別，從白名單選擇圖表或圖層，由固定 renderer 呈現通過 schema 驗證的 `DashboardSpec`。不執行模型產生的 SQL、HTML、JavaScript 或任意圖表規格。
 6. **複雜模型要證明自己。** M0→M6 依序比較；新模型必須在 spatial / temporal / ST holdout 上勝過較簡單的模型，才能成為預設。輸了也要記錄成研究結果。
 7. **描述性關聯 ≠ 因果。** 例如捷運通車後房價上漲，不代表是捷運造成的；event study 要明確寫出因果假設。
-8. **資料治理：** raw 不可覆寫、schema 不符時 fail closed、geocode 要附 precision level、log 不留地址／token。輸出標示「統計推估，非正式鑑價」。公開展示以區域彙總為主（P0b 公開 demo 例外，見 §8 2026-12-15），並保留 OSM ODbL attribution。
+8. **資料治理：** raw 不可覆寫、schema 不符時 fail closed、geocode 要附 precision level、log 不留地址／token（落釘問答紀錄庫例外，見 §8 2026-12-15）。輸出標示「統計推估，非正式鑑價」。公開展示以區域彙總為主（P0b 公開 demo 例外，見 §8 2026-12-15），並保留 OSM ODbL attribution。
 9. **同一查詢範圍，同一份證據。** 地圖、圖表與 Agent 共用同一次操作讀取的已提交資料，以 `revision` 標示版本。不同查詢範圍（例如全臺地圖與所選村里）可以是不同次讀取、各有 `revision`；同一範圍的圖表與問答共用同一次讀取。日期、空間範圍與交易篩選一致。Agent 預設沿用頁面選取，若無法按指定範圍回答，應明示原因。離線分析用 pin／build 的快照與 SHA-256 重現結果。
 
 ## 4. 里程碑
@@ -181,7 +181,7 @@ sequenceDiagram
 | DQ | dbt tests、pytest | Pandera | |
 | Spatial | NLSC 界線 | GeoPandas、Shapely、pyproj、PySAL、PyKrige／GSTools | |
 | ML | scikit-learn（PoC）| LightGBM／CatBoost、MLflow | PyTorch Geometric |
-| Agent | | LangGraph、Pydantic、Pydantic Evals／DeepEval | |
+| Agent | LangGraph、Pydantic、pydantic-ai（落釘問答的模型呼叫）、Pydantic Evals（題庫評測） | | |
 | Serving / UI | | FastAPI、MapLibre、Vega-Lite、PMTiles | deck.gl、DuckDB-WASM（視資料量） |
 
 新增依賴前先確認它服務哪個里程碑；不要一次裝齊整份清單。
@@ -246,7 +246,13 @@ Session 結束時：
 | 2026-12-13 | 落釘問答實作 `create_chart` 白名單工具（折線、長條、直方、散點）。圖表由參數化 SQL 產生，與回答共用同一 `revision`；缺期與樣本不足不補零、不畫點；縣市與全臺比較只用區域指標散點，未納入區域列出原因。Chrome 合成案例已核對。見 [Phase Path](phase-path.md)。 |
 | 2026-12-14 | 落釘概覽改以年度平均單價分列成屋與預售屋。投資散點圖先限制圖釘半徑，再依 500 公尺方格分組。圖表版本只記在問答日誌。見 [Phase Path](phase-path.md)。 |
 | 2026-12-14 | 估價區間由 80% 改為 95%，寬度取校準誤差第 95 百分位；門檻在執行前訂為涵蓋率 92–98%（全期與 2026 年起、三種類型）。當日驗證全數通過：成屋 95.0%（n=18,285）、租金 94.1%（n=4,613）、預售 92.9%（n=47,320），發布 `single-2026-12-14.json`。驗證檔記錄區間水準與門檻，publish 拒絕不一致的驗證檔；模型檔改用 schema 2，舊版讀取程式會拒絕，避免把 95% 區間標成 80%。取代 2026-12-11 的 80% 區間。見 [單一模型](../research/single_model.md#區間校準)。 |
+| 2026-12-14 | [本機 Qwen 落釘問答 PoC](../research/local_qwen_pin_poc.md)：同一 54 輪題庫各跑一次，查詢狀態及意圖全對的輪數為原版 Qwen 33、僅調提示詞 40、分流加程式校驗 53、現行 Luna 50。分流版與 Luna 的分類耗時中位數分別為 1.60 秒與 6.19 秒（Luna 含 Pi 啟動）。P0b 加 `--local-qwen` 開關，預設仍用 Luna。題庫都用於調整，獨立題庫、正式資料與併發未測，不據此替換。 |
+| 2026-12-15 | 本機 Qwen 回歸防護：CI 回放錄好的 Qwen 回覆（以請求 body 的 sha256 為索引，只存 Patch 欄位），本機 GPU 用 `qwen_replay` 把三份題庫各重錄 3 次，「3 次都對」的輪次列為基準，有輪次退步時不寫檔。首次錄製 golden 52／54（前一天 53），`C-corrections` 第 4 輪跨日改變，原因未查明。見[本機 Qwen PoC](../research/local_qwen_pin_poc.md#回歸防護ci-回放與本機重錄)。 |
+| 2026-12-15 | 落釘問答未指定期間時一律從 2017 年起。圖表未指定粒度時按年，期間 36 個月以內或使用者指定每季才按季（原為 36 個月以上按年）。本機 Qwen 加「屋型不限」校驗，從原句補回三種屋型。題庫 `C-chart-follow-up` 第 1 輪改為不改期間。重錄後 golden 54／54、qwen_checks 22／22、qwen_recheck 12／12，3 次一致，基準 88 輪。 |
+| 2026-12-15 | ⑨ 評測框架選 Pydantic Evals（`pydantic-evals`，可單獨安裝，不換 agent 框架），取代 §5 原列的 DeepEval 候選。理由：Pydantic 與 LangGraph 已在用，Dataset／Case 對應現有題庫，自訂 Evaluator 可沿用逐欄位評分，`repeat` 支援多次執行。LLM 評審（`LLMJudge`）等落釘回答出現模型產生的文字時才加，目前回答由程式產生。遷移 `run_eval` 與 `qwen_replay` 待做。 |
 | 2026-12-15 | P0b 公開 demo 架在 homelab，經 Cloudflare 網域＋named tunnel 公開，任何人免 VPN 可開。內容與本機 P0b 相同，含逐筆成交點與落釘調查，是原則 8「以區域彙總為主」的例外；MOA 授權風險見 §7。對象只有使用者本人與 recruiter，本機 Qwen `--parallel 1` 足夠；公開實例不接 Luna，因為個人訂閱不得供公開服務。取代 2026-12-01「P0a 服務走 loopback／SSH」對公開實例的部分。落釘對話留在記憶體，上限 500 個，超過刪最舊（合成資料約 67 KB／兩輪對話）。 |
+| 2026-12-15 | 落釘問答的模型呼叫改經 pydantic-ai（`app/llm.py`）：本機 Qwen 走 OpenAI 相容介面，Luna 由 `PiModel` 包住 Pi CLI。回覆不符 schema 重試 1 次；本機 Qwen 回覆經原句校驗後會改變合併條件時，附上應改欄位再問 1 次（88 輪中 21 輪）。不設雲端備援。關掉框架的 system 說明訊息與嚴格 schema 轉換後平價：golden 54／54、qwen_checks 22／22、qwen_recheck 12／12，3 次一致；golden 分類耗時 p50 1.77 秒、p95 4.62 秒。題庫評測改由 Pydantic Evals 執行，與舊 runner 結果相同，取代同日「遷移待做」。Luna 經 `PiModel` 54 輪 50／54，與 2026-12-14 相同，逐輪差異為模型變異。見[本機 Qwen PoC](../research/local_qwen_pin_poc.md#改用-pydantic-ai-與-pydantic-evals2026-12-15)。 |
+| 2026-12-15 | 落釘問答每輪（含失敗）寫入本機 `data/p0b/chat_traces.sqlite`：問題原文、圖釘座標、模型全部請求與回覆、節點耗時、合併前後條件與 SQL 參數。使用者決定保存原文與座標、不自動刪除，公開實例也記錄並在頁面告知；檔案 0600、不進 Git。這是原則 8「log 不留地址」與 AGENTS.md 同條規則的例外；服務日誌維持不記。不用 LangSmith（雲端）與 MLflow tracing（較重、預設抓全部提示詞）。 |
 
 Backlog（已想到、但不在目前焦點）：租賃明細表、dbt 與租金分析、預售屋納入共用資料管線、捷運 event study、商圈情報（另一條產品線）、Sentinel-2 綠覆率、土地交易（298,373 列，22.7%）進地圖與估值（待地號策略決定）、地號中心點恢復（暫停中）。
 

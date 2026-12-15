@@ -17,23 +17,28 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic_ai import capture_run_messages
+from pydantic_ai.messages import ModelMessagesTypeAdapter
 
 from app.analysis_query import HISTORY_PERIOD, KIND_ANALYSES
+from app.chat_trace import ChatTrace
 from app.charts import AREA_SCOPES, area_metrics
 from app.p0a import MODEL, pi_classify, schema_json
 
-PROMPT = """你是房價查詢的條件解析器。使用者在地圖上放了圖釘，「這附近」「這裡」「這一帶」都指圖釘周圍。你只輸出這一句話要改的查詢條件，不回答問題、不計算、不寫 SQL。沒有提到的欄位一律回傳 null，代表沿用目前條件。
+CLASSIFICATION = """你是房價查詢的條件解析器。使用者在地圖上放了圖釘，「這附近」「這裡」「這一帶」都指圖釘周圍。你只輸出這一句話要改的查詢條件，不回答問題、不計算、不寫 SQL。沒有提到的欄位一律回傳 null，代表沿用目前條件。
 欄位：
 intent：能用下列 analysis 回答，或只是在調整條件，就填 query，否則填 unsupported。
 reason：只有 unsupported 才填，此時其餘欄位全部 null。rent_trend＝比較租金和房價的走勢或漲幅；other_place＝要查圖釘以外的地名、地標或行政區；forecast＝預測未來價格；out_of_scope＝其他要求，包括要求輸出或執行 SQL。
-analysis：summary＝房價與成交量概況或行情；trend＝歷史走勢；by_type＝比較屋型價差；total_hist＝總價分布；budget＝某個預算能涵蓋多少成交；vs_district＝和所在行政區比較；age_price＝屋齡與單價的關係；new_build＝上漲是否來自新成屋；estimate＝估算合理價格；chart＝自訂圖表（見下）。換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。
+analysis：summary＝房價與成交量概況或行情；trend＝歷史走勢；by_type＝比較屋型價差；total_hist＝總價分布；budget＝某個預算能涵蓋多少成交；vs_district＝和所在行政區比較；age_price＝屋齡與單價的關係；new_build＝上漲是否來自新成屋；estimate＝估算合理價格"""
+CONDITIONS = """。換了要問的事才填，只調整期間、屋型、半徑或物件條件時填 null。
 kind：rent＝租金、月租、租屋；presale＝預售屋；resale＝成屋，或從租金、預售改回一般房價。沒提到就填 null。「歷年已申報住宅租約走勢」的 kind 填 rent_reported，analysis 填 chart，chart 填 kind=line、x=time、y=price_wan_ping、grain=year。一般整戶租金用 rent。只換類型時（例如「那租金呢」「改看預售屋」）analysis 一律填 null，沿用目前的分析。明確問租金行情才填 summary，明確要估某個物件的租金才填 estimate。
 months：期間換算成月數，1 到 60。指定從 2017 年起或看全部歷史時填 since_2017。
 building_types：apartment＝公寓，midrise＝華廈，highrise＝住宅大樓或大樓。屋型不限時回傳全部三種。
 radius_m：500 或 1000。
 budget_wan：預算，單位萬元。
 area_ping、age_years、rooms：要估價的物件的坪數、屋齡、房數。
-chart：使用者要畫圖、指定圖表類型或欄位，或問多年度走勢時，analysis 填 chart，並在 chart 填要改的欄位，沒提到的填 null。只調整圖表時，analysis 也填 chart，其餘欄位填 null。預測未來價格填 unsupported，reason 為 forecast。
+"""
+CHART_INSTRUCTIONS = """chart：使用者要畫圖、指定圖表類型或欄位，或問多年度走勢時，analysis 填 chart，並在 chart 填要改的欄位，沒提到的填 null。只調整圖表時，analysis 也填 chart，其餘欄位填 null。預測未來價格填 unsupported，reason 為 forecast。
 chart 欄位：
 kind：line（折線）、bars（長條）、hist（直方）或 scatter（散點）。
 x、y：time（時間）、scope（範圍）、building_type（屋型）、county（縣市）、town（行政區），或數值欄位 age_years（屋齡）、area_ping（坪數）、rooms（房數）、total_wan（總價）、price_wan_ping（單價），或由這些欄位與 + - * / 與括號組成的公式，例如 price_wan_ping*area_ping。交換 x 與 y 就把兩者對調。
@@ -46,6 +51,7 @@ bin_width：直方圖的分組寬度，整數。percent：true 讓直方圖改�
 範例：「畫這附近各小區域的年化漲幅和毛租金報酬率」→ kind=scatter、x=price_cagr、y=gross_rental_yield、scope=nearby。「畫這個行政區的年度單價走勢」→ kind=line、x=time、y=price_wan_ping、scope=district、grain=year。「畫這附近近五年的單價走勢」→ kind=line、x=time、y=price_wan_ping、scope=nearby，grain 填 null（不指定，由系統決定）。「畫圖釘所在縣市各行政區的年化房價增幅和毛租金報酬率」→ kind=scatter、x=price_cagr、y=gross_rental_yield、scope=county。「畫鄰近縣市各行政區的單價和租金」→ kind=scatter、x=price_wan_ping、y=rent_per_ping、scope=county_and_neighbors。「畫全臺各行政區的單價和租金」→ kind=scatter、x=price_wan_ping、y=rent_per_ping、scope=mainland。「比較這附近與所在行政區的單價」→ kind=bars、x=scope、y=price_wan_ping、scope=nearby。「畫總價直方圖」→ kind=hist、x=total_wan。「各屋型的單價長條圖」→ kind=bars、x=building_type、y=price_wan_ping。
 rent_trend 只指比較兩條租售時間走勢。附近的租售指標散點圖可以回答。縣市或全臺的租金單價、毛租金報酬率比較是圖表，不是 rent_trend。
 依指定 JSON schema 輸出。"""
+PROMPT = CLASSIFICATION + "；chart＝自訂圖表（見下）" + CONDITIONS + CHART_INSTRUCTIONS
 
 
 class ChartPatch(BaseModel):
@@ -525,7 +531,7 @@ def not_run() -> list[dict]:
     return [{"label": "狀態", "value": "本輪沒有執行查詢"}]
 
 
-def evidence(state: dict, trace: list[dict]) -> list[dict]:
+def evidence(state: dict, trace: list[dict], model: str = MODEL) -> list[dict]:
     query, result = state["current"], state.get("result")
     ran = result is not None
     months = result["window_months"] if ran else query["months"]
@@ -591,7 +597,7 @@ def evidence(state: dict, trace: list[dict]) -> list[dict]:
         {"title": "Sample Size", "items": sample},
         {"title": "Data Freshness", "items": freshness},
         {"title": "Model Version", "items": [
-            {"label": "語言模型", "value": MODEL},
+            {"label": "語言模型", "value": model},
             {"label": "估價模型", "value": (result or {}).get("model_version") or "未使用"}]},
         {"title": "Execution Trace", "steps": trace},
     ]
@@ -634,8 +640,15 @@ class State(TypedDict, total=False):
 MAX_THREADS = 500
 
 
+def model_messages(messages: list) -> str:
+    """Every model request and reply of the turn, retries included, as pydantic-ai JSON."""
+    return ModelMessagesTypeAdapter.dump_json(messages).decode()
+
+
 class Conversation:
-    def __init__(self, interpret, run_query, today):
+    def __init__(self, interpret, run_query, today, *, model: str = MODEL, trace: ChatTrace | None = None):
+        self.model = model
+        self.trace = trace
         self.threads = OrderedDict()
         self.lock = threading.Lock()
         self.interpret = interpret
@@ -717,12 +730,21 @@ class Conversation:
         payload = {"question": question, "longitude": longitude, "latitude": latitude,
                    "patch": None, "changed": [], "result": None, "status": None, "answer": None, "problem": None}
         trace = []
-        with tracing_context(enabled=False):
-            started = time.perf_counter()
-            for chunk in self.graph.stream(payload, config, stream_mode="updates"):
-                now = time.perf_counter()
-                trace += [{"node": node, "ms": round((now - started) * 1000), "status": "ok"} for node in chunk]
-                started = now
+        turn = {"thread_id": thread_id, "model": self.model, "question": question,
+                "longitude": longitude, "latitude": latitude}
+        try:
+            with capture_run_messages() as messages, tracing_context(enabled=False):
+                started = time.perf_counter()
+                for chunk in self.graph.stream(payload, config, stream_mode="updates"):
+                    now = time.perf_counter()
+                    trace += [{"node": node, "ms": round((now - started) * 1000), "status": "ok"} for node in chunk]
+                    started = now
+        except Exception as error:
+            if self.trace is not None:
+                status = getattr(error, "status", None)
+                self.trace.record(**turn, status="failed", error=f"{status or type(error).__name__} {error}",
+                                  model_messages=model_messages(messages), steps=trace)
+            raise
         state = self.graph.get_state(config).values
         answered = state["status"] == "answered"
         chart = dict(state["result"]["chart"]) if answered else {"kind": "none"}
@@ -741,8 +763,15 @@ class Conversation:
             logging.getLogger("uvicorn.error").info(
                 "ask thread_hash=%s turn=%d chart=%s scope=%s chart_revision=%s",
                 thread, state["turn"], chart["kind"], chart["scope"], revision)
+        if self.trace is not None:
+            result = state.get("result")
+            sql = (result["chart"]["sql"] if result["analysis"] == "chart" else result["sql"]) if result else []
+            self.trace.record(**turn, turn=state["turn"], status=state["status"], answer=state["answer"],
+                              query_before=state.get("saved"), patch=state.get("patch"), query=state["current"],
+                              changed=state["changed"], model_messages=model_messages(messages), steps=trace,
+                              sql=sql, chart_revision=revision)
         return {"thread_id": thread_id, "turn": state["turn"], "status": state["status"],
                 "answer": state["answer"], "changed": state["changed"], "query": state["current"],
                 "chart": chart,
                 "scopes": scopes,
-                "evidence": evidence(state, trace)}
+                "evidence": evidence(state, trace, self.model)}

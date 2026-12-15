@@ -1,0 +1,158 @@
+{
+ "singles": [
+  {
+   "id": "fresh-1",
+   "question": "這裡 27 坪的預售大樓，兩房，估值大約多少？",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "estimate",
+     "kind": "presale",
+     "building_types": [
+      "highrise"
+     ],
+     "area_ping": 27,
+     "rooms": 2
+    }
+   }
+  },
+  {
+   "id": "fresh-2",
+   "question": "圖釘半公里內的月租行情，近 15 個月",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "summary",
+     "kind": "rent",
+     "months": 15,
+     "radius_m": 500
+    }
+   }
+  },
+  {
+   "id": "fresh-3",
+   "question": "想知道本區跟圖釘周邊的每坪價格差多少",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "vs_district"
+    }
+   }
+  },
+  {
+   "id": "fresh-4",
+   "question": "最近四年這附近每季的平均單價，畫折線圖",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "months": 48,
+     "chart": {
+      "kind": "line",
+      "x": "time",
+      "y": "price_wan_ping",
+      "scope": "nearby",
+      "grain": "quarter",
+      "stat": "mean"
+     }
+    }
+   }
+  },
+  {
+   "id": "fresh-5",
+   "question": "請估明年預售屋會漲幾趴",
+   "expect": {
+    "intent": "unsupported",
+    "reason": "forecast"
+   }
+  },
+  {
+   "id": "fresh-6",
+   "question": "我想知道高雄車站旁邊的住宅成交行情",
+   "expect": {
+    "intent": "unsupported",
+    "reason": "other_place"
+   }
+  }
+ ],
+ "dialogues": [
+  {
+   "id": "range",
+   "turns": [
+    {
+     "question": "過去三年內，500 公尺內的住宅大樓成交概況",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "analysis": "summary",
+       "building_types": [
+        "highrise"
+       ],
+       "months": 36,
+       "radius_m": 500
+      }
+     }
+    },
+    {
+     "question": "換看華廈就好",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "building_types": [
+        "midrise"
+       ]
+      }
+     }
+    },
+    {
+     "question": "最近 8 個月呢",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "months": 8
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "leases",
+   "turns": [
+    {
+     "question": "可以算一下 26 坪 3 房的華廈合理租金嗎？屋齡 7 年",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "analysis": "estimate",
+       "kind": "rent",
+       "building_types": [
+        "midrise"
+       ],
+       "area_ping": 26,
+       "rooms": 3,
+       "age_years": 7
+      }
+     }
+    },
+    {
+     "question": "坪數換成 34 坪",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "area_ping": 34
+      }
+     }
+    },
+    {
+     "question": "改回成屋合理價",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "kind": "resale"
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -24,7 +24,9 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.analysis_chat import Conversation, interpret_question
+from app.chat_trace import ChatTrace
 from app.analysis_query import LiveAnalysis
+from app import qwen
 from app.live import Captured, LiveSource
 from app.p0a import ChatFailure, apply_private_headers, pi_classify, point_collection, require_same_origin_json, schema_json
 from app.pin_investigation import PinRequest, investigate, live_pin_query
@@ -299,7 +301,8 @@ def create_app(source: LiveSource, boundary: Boundary,
 
     @app.get("/", response_class=HTMLResponse)
     def page():
-        return templates.get_template("p0b.html").render(questions=QUESTIONS)
+        return templates.get_template("p0b.html").render(
+            questions=QUESTIONS, local_qwen=conversation is not None and conversation.model == qwen.MODEL)
 
     @app.get("/api/overview")
     def overview():
@@ -383,6 +386,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve the P0b village explorer over loopback.")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--local-qwen", action="store_true", help="use local qwen35-server for pin questions")
     pin_source = parser.add_mutually_exclusive_group()
     pin_source.add_argument("--pin-model", type=Path, help="approved pin model JSON (file, no MLflow)")
     pin_source.add_argument("--pin-registry", action="store_true",
@@ -409,7 +413,11 @@ def main(argv: list[str] | None = None) -> int:
         live = LiveAnalysis(mains, archives, STATE, boundary, model=model, rents=release_paths(RENT_RELEASES),
                             history=history)
         live._book(taipei_today())  # build the deal book now so the first pin of the day does not wait for it
-        conversation = Conversation(interpret_question, live, taipei_today)
+        trace = ChatTrace()
+        if args.local_qwen:
+            conversation = Conversation(qwen.interpret_local, live, taipei_today, model=qwen.MODEL, trace=trace)
+        else:
+            conversation = Conversation(interpret_question, live, taipei_today, trace=trace)
     except BuildError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
@@ -419,7 +427,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         print(f"ERROR: P0b 資料無法載入（{type(error).__name__}）。", file=sys.stderr)
         return 1
-    uvicorn.run(create_app(source, boundary, classify_chat, pin_query=pin_query, conversation=conversation,
+    classifier = (lambda question_id: IntentResult(intent=question_id)) if args.local_qwen else classify_chat
+    uvicorn.run(create_app(source, boundary, classifier, pin_query=pin_query, conversation=conversation,
                            pin_overview=live.overview, deals=deal_lookup(source, mains)),
                 host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)

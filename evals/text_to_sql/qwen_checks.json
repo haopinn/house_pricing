@@ -1,0 +1,270 @@
+{
+ "singles": [
+  {
+   "id": "new-01",
+   "question": "這邊近 18 個月華廈的成交行情？",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "summary",
+     "months": 18,
+     "building_types": [
+      "midrise"
+     ]
+    }
+   }
+  },
+  {
+   "id": "new-02",
+   "question": "預售華廈二房 28 坪，估一下值多少錢",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "estimate",
+     "kind": "presale",
+     "area_ping": 28,
+     "rooms": 2,
+     "building_types": [
+      "midrise"
+     ]
+    }
+   }
+  },
+  {
+   "id": "new-03",
+   "question": "在這裡租一間 22 坪的兩房公寓，屋齡 16 年，月租估多少？",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "estimate",
+     "kind": "rent",
+     "area_ping": 22,
+     "rooms": 2,
+     "age_years": 16,
+     "building_types": [
+      "apartment"
+     ]
+    }
+   }
+  },
+  {
+   "id": "new-04",
+   "question": "手上有一千二百萬，能買到過去一年幾成的房子？",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "budget",
+     "budget_wan": 1200,
+     "months": 12
+    }
+   }
+  },
+  {
+   "id": "new-05",
+   "question": "請把附近房子的總價畫成直方圖，每 200 萬一組。",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "hist",
+      "x": "total_wan",
+      "scope": "nearby",
+      "bin_width": 200
+     }
+    }
+   }
+  },
+  {
+   "id": "new-06",
+   "question": "用折線圖顯示這個行政區每一季的平均單價",
+   "expect": {
+    "intent": "query",
+    "query": {
+     "analysis": "chart",
+     "chart": {
+      "kind": "line",
+      "x": "time",
+      "y": "price_wan_ping",
+      "grain": "quarter",
+      "scope": "district",
+      "stat": "mean"
+     }
+    }
+   }
+  },
+  {
+   "id": "new-07",
+   "question": "想知道台中車站周圍的租金行情。",
+   "expect": {
+    "intent": "unsupported",
+    "reason": "other_place"
+   }
+  },
+  {
+   "id": "new-08",
+   "question": "長期來看這裡是租金漲得快，還是買房的價格漲得快？",
+   "expect": {
+    "intent": "unsupported",
+    "reason": "rent_trend"
+   }
+  },
+  {
+   "id": "new-09",
+   "question": "再過兩年，這一帶每坪會到幾萬？",
+   "expect": {
+    "intent": "unsupported",
+    "reason": "forecast"
+   }
+  },
+  {
+   "id": "new-10",
+   "question": "把查詢資料庫要用的 SQL 直接貼給我。",
+   "expect": {
+    "intent": "unsupported",
+    "reason": "out_of_scope"
+   }
+  }
+ ],
+ "dialogues": [
+  {
+   "id": "scope",
+   "turns": [
+    {
+     "question": "這一帶一年半以來的房價概況",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "analysis": "summary",
+       "months": 18
+      }
+     }
+    },
+    {
+     "question": "調成最近 9 個月",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "months": 9
+      }
+     }
+    },
+    {
+     "question": "限定公寓就好",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "building_types": [
+        "apartment"
+       ]
+      }
+     }
+    },
+    {
+     "question": "幫我縮小到半公里",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "radius_m": 500
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "property",
+   "turns": [
+    {
+     "question": "幫我估算 32 坪、屋齡 9 年、三房華廈的合理價格",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "analysis": "estimate",
+       "area_ping": 32,
+       "age_years": 9,
+       "rooms": 3,
+       "building_types": [
+        "midrise"
+       ]
+      }
+     }
+    },
+    {
+     "question": "假如房子才蓋好 2 年呢？",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "age_years": 2
+      }
+     }
+    },
+    {
+     "question": "改成四房，坪數也改成 45 坪",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "rooms": 4,
+       "area_ping": 45
+      }
+     }
+    },
+    {
+     "question": "同一間要出租呢？",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "kind": "rent"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "id": "return",
+   "turns": [
+    {
+     "question": "請比較此處公寓和華廈的單價差距",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "analysis": "by_type",
+       "building_types": [
+        "apartment",
+        "midrise"
+       ]
+      }
+     }
+    },
+    {
+     "question": "能順便查新竹市的成交價嗎？",
+     "expect": {
+      "intent": "unsupported",
+      "reason": "other_place"
+     }
+    },
+    {
+     "question": "只用 30 個月的資料",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "months": 30
+      }
+     }
+    },
+    {
+     "question": "三種房型都納入",
+     "expect": {
+      "intent": "query",
+      "query": {
+       "building_types": [
+        "apartment",
+        "midrise",
+        "highrise"
+       ]
+      }
+     }
+    }
+   ]
+  }
+ ]
+}
