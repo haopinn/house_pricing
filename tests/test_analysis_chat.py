@@ -118,6 +118,14 @@ def test_threads_do_not_share_state():
     assert second["query"] == {**DEFAULT_QUERY, "analysis": "trend"} and interpreter.calls[1][1] is None
 
 
+def test_oldest_thread_is_dropped_past_the_cap(monkeypatch):
+    monkeypatch.setattr("app.analysis_chat.MAX_THREADS", 2)
+    chat, _ = talk(*[patch(analysis="summary")] * 5)
+    a, _, c = (chat.ask(None, "最近房價", LON, LAT)["thread_id"] for _ in range(3))
+    assert chat.ask(a, "再問", LON, LAT)["turn"] == 1   # dropped, so it starts over
+    assert chat.ask(c, "再問", LON, LAT)["turn"] == 2   # still kept
+
+
 def test_missing_inputs_are_asked_for_by_the_program():
     ran = []
     chat, _ = talk(patch(analysis="estimate", area_ping=25, age_years=20, building_types=["highrise"]), patch(rooms=2),
