@@ -7,7 +7,9 @@ import hashlib
 import json
 import logging
 import math
+import threading
 import time
+from collections import OrderedDict
 from typing import Annotated, Literal, TypedDict
 from uuid import uuid4
 
@@ -629,8 +631,13 @@ class State(TypedDict, total=False):
     saved_touched: list[str]
 
 
+MAX_THREADS = 500
+
+
 class Conversation:
     def __init__(self, interpret, run_query, today):
+        self.threads = OrderedDict()
+        self.lock = threading.Lock()
         self.interpret = interpret
         self.run_query = run_query
         self.today = today
@@ -647,7 +654,7 @@ class Conversation:
         builder.add_edge("query", "respond")
         builder.add_edge("create_chart", "respond")
         builder.add_edge("respond", END)
-        # shortcut: threads live in memory until restart, add a persistent checkpointer if conversations must survive it
+        # shortcut: chats live in memory, oldest dropped past MAX_THREADS; use a persistent checkpointer if they must survive a restart
         self.graph = builder.compile(checkpointer=InMemorySaver())
 
     def _interpret(self, state: State) -> dict:
@@ -700,6 +707,11 @@ class Conversation:
 
     def ask(self, thread_id: str | None, question: str, longitude: float, latitude: float) -> dict:
         thread_id = thread_id or uuid4().hex
+        with self.lock:  # FastAPI runs sync endpoints in a thread pool
+            self.threads[thread_id] = None
+            self.threads.move_to_end(thread_id)
+            if len(self.threads) > MAX_THREADS:
+                self.graph.checkpointer.delete_thread(self.threads.popitem(last=False)[0])
         config = {"configurable": {"thread_id": thread_id}}
         # Per-turn keys are reset on every turn so nothing from the previous turn leaks into this one.
         payload = {"question": question, "longitude": longitude, "latitude": latitude,
