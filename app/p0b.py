@@ -29,7 +29,7 @@ from app.chat_trace import ChatTrace
 from app.analysis_query import LiveAnalysis
 from app import qwen
 from app.live import Captured, LiveSource
-from app.p0a import ChatFailure, apply_private_headers, pi_classify, point_collection, require_same_origin_json, schema_json
+from app.llm import ChatFailure, pi_classify, schema_json
 from app.pin_investigation import PinRequest, investigate, live_pin_query
 from scripts.geocode_moa_locations import RENT_RELEASES, STATE, release_paths
 from scripts.hedonic_model import load_hedonic
@@ -53,6 +53,35 @@ QUESTIONS: dict[Question, str] = {"count": "已定位成交有幾筆？", "annua
 PHRASES: dict[Question, str] = {"count": "這個範圍的已定位成交筆數？", "annual_median": "各年度申報單價中位數？"}
 PROMPT = ("你是查詢路由器。只分類問題，不回答或計算。已定位成交筆數回傳 count；"
           "各年度申報單價中位數回傳 annual_median；其他回傳 unsupported。依指定 JSON schema 輸出。")
+
+
+def apply_private_headers(response, explorer: bool) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin" if explorer else "no-referrer"
+    tiles = " https://tile.openstreetmap.org" if explorer else ""
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        f"img-src 'self' data: blob:{tiles}; worker-src blob:; connect-src 'self'{tiles}; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    )
+
+
+def require_same_origin_json(request: Request, public_origin: str | None = None) -> None:
+    origin = request.headers.get("origin")
+    allowed = [str(request.base_url).rstrip("/")] + ([public_origin] if public_origin is not None else [])
+    # A missing Origin is refused explicitly: it must never match an unset public_origin.
+    if origin is None or origin not in allowed:
+        raise HTTPException(403, "只接受頁面送出的同源請求。")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "只接受 JSON。")
+
+
+def point_collection(points: list[tuple[float, float]]) -> dict:
+    return {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": position}, "properties": {}}
+        for position in points
+    ]}
 
 
 class ChatRequest(BaseModel):

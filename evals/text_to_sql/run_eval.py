@@ -15,7 +15,7 @@ from pydantic_evals import Case, Dataset
 from pydantic_evals.evaluators import EvaluatorContext
 
 from app.analysis_chat import DEFAULT_QUERY, PATCH_SCHEMA, PROMPT, Patch, interpret_question, merge
-from app.p0a import MODEL, ChatFailure, pi_classify
+from app.llm import MODEL, ChatFailure, pi_classify
 
 GOLDEN = Path(__file__).with_name("golden.json")
 def _swap(text: str, *pairs: tuple[str, str]) -> str:

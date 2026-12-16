@@ -8,7 +8,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from app import qwen
 from app.analysis_chat import DEFAULT_QUERY, Conversation, merge
-from app.p0a import ChatFailure
+from app.llm import ChatFailure
 from test_analysis_chat import LAT, LON, ORIGIN, TODAY, client, patch, run_query, section
 
 
