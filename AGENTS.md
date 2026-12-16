@@ -4,17 +4,22 @@
 
 **每個 session 開始前，先讀 [`docs/north-star.md`](docs/north-star.md)。** 它定義終極目標、架構圖（①–⑨ 節點）、里程碑、設計原則與 scope guard。工作要能對應到某個節點與目前焦點里程碑；偏離時先問使用者。
 
+**一般 session 只更新狀態：** 節點狀態、里程碑狀態欄、phase 完成，以及在 [`docs/decision-log.md`](docs/decision-log.md) 加一行決策並更新 north-star §8 摘要。改目標、原則、里程碑、焦點或增刪 phase，須明確呼叫 north-star skill 並經使用者核准。
+
 **派出 subagent 時，在它的 prompt 裡要求先讀 `AGENTS.md` 與 `docs/north-star.md`。** Subagent 不會自動載入 `CLAUDE.md`／`AGENTS.md`（見 `evals/north_star/RESULTS.md`）。
 
 ## Repo 地圖
 
 | 路徑 | 內容 |
 |---|---|
+| `app/` | P0b FastAPI 服務：地圖、落釘問答與圖表；模型呼叫集中在 `llm.py` |
 | `scripts/` | Ingestion 與 geocoding CLI：`download_lvr_sales`、`backfill_lvr_sales`、`prepare_lvr_parquet`、`run_lvr_pipeline`、`geocode_moa_*`、`geocode_tgos` |
 | `dbt/` | dbt-duckdb project：`staging/stg_lvr__{main,build,land,park}`、`marts/` |
+| `docs/` | `north-star.md`、`phase-path.md`、`decision-log.md` 與資料層說明 |
 | `tests/` | pytest，使用合成 fixture，不依賴本機正式資料 |
-| `research/` | 研究文件與 PoC；結論摘要回寫到 north-star §4／§8 |
-| `systemd/` | geocoding 長跑用的 user units |
+| `evals/` | 落釘問答題庫（`text_to_sql/`，Pydantic Evals）與 north-star probe |
+| `research/` | 研究文件與 PoC；結論摘要回寫到 north-star §4 與決策紀錄 |
+| `systemd/` | geocoding 長跑用的 user units（`moa-history` 已停用） |
 | `data/` | raw／parquet／geocoding／warehouse，**不進 Git** |
 
 ## 常用指令
@@ -23,6 +28,7 @@
 uv run --locked --all-extras --with pytest python -m pytest -q tests   # 測試（與 CI 相同；需要 extras）
 uv run --locked python -m scripts.run_lvr_pipeline      # 最新 release：download → Parquet → dbt build
 uv run --locked python -m scripts.backfill_lvr_sales    # 季包回補（--start/--end）
+uv run --locked --extra p0b python -m app.p0b           # P0b 私人服務（127.0.0.1:8000）
 .venv/bin/python -m scripts.geocode_moa_locations --status   # geocoding 進度（唯讀）
 .venv/bin/python -m scripts.moa_history_health               # 地號歷史服務健康度（唯讀）
 ```
@@ -30,7 +36,7 @@ uv run --locked python -m scripts.backfill_lvr_sales    # 季包回補（--start
 ## 規則
 
 - Raw 檔與已發布的 release 不可覆寫；遇到未知 schema 時 fail closed 並隔離，不要猜欄位。
-- Log、測試 fixture 和文件裡不留地址、token、URL 或回應全文。`.env`（0600）不進 Git。例外：`data/p0b/chat_traces.sqlite` 依使用者決定保存落釘問答原文、座標、模型訊息與 SQL（本機、0600、不進 Git，見 north-star §8 2026-12-15）。
+- Log、測試 fixture 和文件裡不留地址、token、URL 或回應全文。`.env`（0600）不進 Git。例外：`data/p0b/chat_traces.sqlite` 依使用者決定保存落釘問答原文、座標、模型訊息與 SQL（本機、0600、不進 Git，見 `docs/decision-log.md` 2026-12-15）。
 - 不要在未經使用者同意下啟動、停止或修改 systemd geocoding 服務，或對外部 API 發送批次請求。
 - 特徵與評估要遵守 point-in-time：只用估價日之前已公開的資料。
 - 新模型要在 north-star §3 原則 6 的評估協定下與 baseline 比較後，才能取代 baseline。

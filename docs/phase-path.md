@@ -1,38 +1,34 @@
-# Phase Path：成交地圖 → 空間聯動 → 視覺化擴充
+# Phase Path：M01、M02 收尾
 
-[North Star](north-star.md) 定義長期契約；本頁記錄 M01 → M02 的實作順序與驗收。這是計畫，不代表功能已完成。LangGraph 先納入一條可驗收的查詢路徑，不等於提前展開完整 M05。
+[North Star](north-star.md) 定義長期契約；本頁記錄目前焦點（M01、M02 收尾）的實作順序與驗收。這是計畫，不代表功能已完成。已完成的階段只留摘要與現行操作；歷史驗收細節見 git 歷史與[決策紀錄](decision-log.md)。
 
-## P0a-data：資料層 walking skeleton（② → ③ → ⑥ 的前置）
+```
+P2a dbt Silver  ∥  P2-R 事件研究先導（只產研究文件）
+→ P2b 路段 → P2c 收尾（含公開實例彙總化）
+→ P3 區域篩選＋前瞻展望 → M04 捷運距離特徵
+```
 
-先釘選一個 `112S1` release 與同一 SQLite 讀取交易的 geocode 快照，以來源鍵保留未定位成交，輸出中山區 2022 年已定位成交的季度申報單價中位數、`n`、有效單價成交的行政區定位覆蓋率與快照識別（分母先排除無效單價，另報過濾前筆數）。完整範圍、重跑方式及限制見 [P0a 資料層](p0a-data.md)。合成測試與獨立聚合需核對 join 不增列、過濾、單位、中位數、覆蓋率和空結果；快照不得覆寫。此階段完成不等於下方完整 P0a 完成。
+M04、M05 擴充暫停至 P2c 完成（修 bug 除外）。
 
-## P0a：Walking skeleton（② → ③ → ⑥ → ⑦ → ⑧）
+## P0a：Walking skeleton（已於 2026-12-16 移除）
 
-- **固定範圍：** 讀取已匯入的 2022–2026 年台北市中山區房地成交。每次開頁或問答，服務從同一個 SQLite 唯讀交易讀取已提交的定位結果。保留未定位列作覆蓋率分母。只有 `address / matched` 且單價有效的成交進地圖和季度價格表。見 [P0a 資料層](p0a-data.md)。
-- FastAPI、Jinja2 與 MapLibre 提供本機地圖。浮動面板顯示定位覆蓋率、各年同季合併的中位數、`n` 與固定問答。HTML 報表於 2026-12-03 移除。啟動與 SSH 轉發見 [P0a 服務](p0a-view.md)。
-- **兩個固定問題：** 同一進程執行 LangGraph，由 Pi CLI 透過 `openai-codex` 登入呼叫 `gpt-6-luna` 判讀覆蓋率或 Q4 中位數，再讀同一快照。只外送固定問題、指令和分類 schema。不開放自由輸入，不支援其他地區、估價或任意 SQL。
-
-**2026-12-03 驗收（歷史，啟動快照版本；HTML 下載與快照服務已於同日移除）：** 私人服務以 6,924 筆有效單價成交為分母，顯示 572 筆門牌定位成交。Chromium 驗證桌面及手機滿版、數字群聚、點群放大、圖層切換與 HTML 下載。Q4 實際問答與摘要表一致，並回傳匯出報表的快照識別。
-
-**原始單一批次驗收：** 同一 pin 重跑一致，join 不增列；DuckDB 與獨立 Polars 的四季結果一致。瀏覽器已核對 347 個地圖 feature、覆蓋率 347/350 和 Q4 的 n=332／199,378.5 元/m²。所有點落在中山區附近的粗略外框，未逐筆核對門牌精度。下載 HTML 以瀏覽器離線模式開啟，未發網路請求。r4 只開放兩題；其他問題 ID 會被拒絕，不開放自由輸入。兩題已在臨時 loopback 服務經瀏覽器、LangGraph 與 Pi GPT-6 Luna 通過，回傳同一快照 ID。尚未確認使用者裝置的 SSH 轉發。
+固定 2022–2026 年臺北市中山區成交，每次動作從 MOA SQLite 讀取已提交定位，MapLibre 地圖加兩題固定問答（LangGraph → Pi／Luna）；2026-12-03 驗收。P0b 取代後移除；Pi 呼叫移到 `app/llm.py`。資料層說明留在 [P0a 資料層](p0a-data.md)，`scripts.p0a_data` 仍供 P0b 使用。
 
 ## P0b：村里年度成交探索（④、⑥–⑧）
 
-第一個空間單位採 NLSC `2026-08-17` 版村里界。村里摘要使用唯一落入一個具名村里的已定位成交（`status = assigned`）。村里圖形排除宜蘭縣龜山島（頭城鎮龜山里保留本島部分）。[村里界研究](../research/nlsc-village-boundaries.md)
+第一個空間單位採 NLSC `2026-08-17` 版村里界，只計唯一落入一個具名村里的已定位成交（`status = assigned`），排除宜蘭縣龜山島。[村里界研究](../research/nlsc-village-boundaries.md)。選里面板將在 P2c 以路段取代；村里界繼續用於圖釘落區與 geocode 行政區防呆。
 
-- **離線建置（保留）：** `scripts/p0b_data.py build` 讀取已釘選的 LVR release 與 MOA 定位狀態，輸出新目錄 `transactions.parquet`、`villages.parquet`、`manifest.json`（含兩檔與界線、release 的 SHA-256）。既有目錄不覆寫；界線 hash 不符即失敗。
-- **服務（2026-12-03 起）：** `uv run --locked --extra p0b python -m app.p0b [--port 8000]` 綁 `127.0.0.1`，啟動時驗證 NLSC 界線並準備幾何。每次開頁、清除選取、選里或問答都從 MOA SQLite 讀取一次已提交的定位結果。`/api/overview`（開頁、清除選取）讀全部定位，提供全台已定位點；`/api/scope` 與問答只讀所選村里外框（外擴約 100 m）內的定位，再依村里代碼精確過濾。`revision` 按查詢範圍計，選里期間地圖點可能比面板舊。`/api/villages` 依視窗載入村里多邊形（zoom ≥ 11）；`/api/scope` 與問答回傳同一套村里年度表（2022–2026；n=0 無已定位成交，n 1–4 樣本不足，n ≥ 5 才給中位數）。
-- **前端：** 全臺滿版地圖與群聚。選里後顯示逐年摘要（中位數以萬元/坪顯示，1 坪 = 400/121 m²）與兩題固定問答，HTML 報表已於 2026-12-03 移除；地圖只高亮所選村里，全臺成交點與群聚保持顯示。同名村里以代碼區分。清除選取會回到全臺地圖。滑過成交點顯示該位置的摘要，點一下顯示全部成交明細（含門牌，僅限私人 loopback 服務，`/api/deals`）。
-- **2026-12-03 驗收（歷史，快照服務與 HTML 下載版本）：** 16 個批次重算得 441,615 筆成交、7,610 個可選村里，其中 22,772 筆成交唯一落里。Chromium 驗證桌面、手機、選里、清除、舊問答回應防護與 HTML 下載。合成測試核對 0／9／10 筆門檻、10 筆的中位數 550、同名村里、過期快照及匯出一致性。
-- **2026-12-03 選里效能驗收：** 用同一份正式資料副本各測 10 次，舊版中位數 2.65 秒，新版 0.64 秒。23,275 個成交點與抽查的 10 個村里摘要一致。正式 8000 的 10 次選里中位數為 0.52 秒。MOA 已回填 43,754 個門牌，重啟後首批 11 個新定位均帶同次交易的落里結果。
-- **2026-12-03 即時版驗收：** 8000 的 P0b 在同一程序內從 23,196 增至 23,198 筆唯一落里的已定位成交（16 個 LVR 批次，2022–2026 年）。Chromium 核對選里、實際 Pi 回答與年度筆數，並確認舊報表路由回 404。兩個服務也以合成資料驗證第五筆定位提交後的地圖與摘要更新。
-- **2026-12-03 村里範圍讀取驗收（正式 MOA 狀態的私有副本，16 個 LVR 批次，約 5.1 萬列已定位連結）：** 3,969 個有成交的村里，村里讀取與全量讀取的年度 n、中位數、筆數 0 不一致，加總 23,643 筆與全量相同。村里一次讀取加彙總中位數 22 ms、p95 27 ms、最大 120 ms。全量讀取中位數（5 次）由 467 ms 降為 316 ms。新 index 建立 0.10 s、約 4.9 MB；回填每批 2,000 筆中位數 2.5 ms。Chromium 以本機 stub 分類器核對選里、問答、清除後重讀全臺點；實際 Pi 問答因 Codex 用量上限未通過驗收。正式環境套用後，8000 的 `/api/scope`（固定 10 村、3 輪共 30 次）中位數由 525 ms 降為 25 ms，最大由 974 ms 降為 32 ms，各村已定位筆數沒有少於套用前。
+- **啟動：** `uv run --locked --extra p0b python -m app.p0b [--port 8000]`，綁 `127.0.0.1`。公開 demo 經 tunnel 轉入時加 `--public-origin https://<host> --local-qwen`（公開實例不得用雲端模型）。
+- **讀取：** 每次開頁、清除選取、選里或問答，從 MOA SQLite 讀一次已提交的定位。`/api/overview` 讀全部定位；`/api/scope` 與村里問答只讀所選村里外框（外擴約 100 m）內的定位，再依村里代碼精確過濾。`revision` 按查詢範圍計（P2a 改為 dbt build ID）。
+- **村里摘要：** `/api/villages` 依視窗載入多邊形（zoom ≥ 11）；`/api/scope` 與 `/api/chat`（兩題固定問答）回傳村里年度表（2022–2026；n=0 無已定位成交，n 1–4 樣本不足，n ≥ 5 才給中位數）。
+- **前端：** 全臺滿版地圖與群聚。滑過成交點顯示該位置摘要，點一下顯示全部成交明細（含門牌，`/api/deals`；公開實例將在 P2c 關閉）。
+- **離線建置（保留）：** `scripts/p0b_data.py build` 讀取已釘選的 LVR release 與 MOA 定位狀態，輸出新目錄與含 SHA-256 的 `manifest.json`；既有目錄不覆寫，界線 hash 不符即失敗。
 
 ### P0b 落釘調查（③–⑥、⑧）
 
 私有地圖可放置或拖曳圖釘。`/api/pin-investigation` 查詢雙北 1 公里內近五年的住宅大樓與華廈。成屋每次查詢以一次唯讀 SQLite 交易取得附近已提交的 MOA 點位，再關聯既有成交 Parquet。地圖彙總點、季度中位數及 95% 信賴區間共用同一查詢結果。預售價格沿用本機 ZIP，點位取自當次讀取的官方 CSV。服務啟動可選用經核准的模型參數。
 
-訓練資料包供離線重現與回測。重跑同一版資料時可傳入原資料包及新模型檔名。使用更新資料時先建置新包，再指定新模型檔。回測通過的鎖版參數可用 `--pin-model` 載入，呈現經校準的 80% 單戶預測區間。
+訓練資料包供離線重現與回測。重跑同一版資料時可傳入原資料包及新模型檔名。使用更新資料時先建置新包，再指定新模型檔。回測通過的鎖版參數可用 `--pin-model` 載入，呈現經校準的 80% 單戶預測區間（`scripts/pin_valuation_model.py` 的 `QUANTILE = 0.8`）。落釘問答的合理價改用[單一模型](../research/single_model.md)，為 95% 區間。
 
 ```sh
 uv run --locked --extra p0b python -m scripts.pin_valuation_data build --output data/pin-valuation-next
@@ -121,20 +117,59 @@ uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.js
 - `dataease/SQLBot` 的 `backend/apps/chat/task/llm.py`。追查查詢執行、結果保存和圖表串流。
 - `Canner/WrenAI` 的 `docs/core/reference/architecture.md`。研究語意層如何定義指標及規劃 SQL。
 
-## P1：分布與圖表擴充（⑥–⑧）
+## P2a：dbt Silver（①–③、⑥；M01；P1–P4 的資料可信度，H2）
 
-先把季度表延伸成 **P50 線 + P25–P75 帶**，再以資料量足夠的屋型或地區加入 **Box Plot**。區間描述成交價格分布，不是信賴區間，也不是同一物件的漲幅。分組或跨期比較要顯示各組 `n`、單位與篩選，避免把成交組成差異解讀成價格變動。
+把 `app/analysis_query.py` 的 `load_book`、`read_points` 與 `scripts/pin_valuation_data.py` 裡的 Silver 邏輯搬進 dbt，app 只讀 dbt 產物。暖身已完成：移除 P0a（2026-12-16）。
 
-| 分析意圖 | 第一批 Chart Registry 白名單 |
-|---|---|
-| 查數值 | Table |
-| 時間分布 | Quantile Band |
-| 分組分布比較 | Box Plot |
+- `prepare_lvr_parquet` 加 `location_key` 欄；地址正規化（`classify`、`location_key`）留在 Python，dbt 只做 join。
+- dbt profile 以 `attach`（`type: sqlite`、`read_only`）讀 MOA SQLite 快照。staging 補 `stg_lvr__sales`／`__presale`／`__rent`、`stg_moa__locations`、`stg_moa__location_villages`。
+- intermediate：`int_deals__candidates`（民國日期、萬元/坪、車位拆分、屋齡）→ `int_deals__flagged`（特殊交易、單價範圍，即清理旗標）→ `int_deals__deduped`（跨 release 去重）。
+- marts：`fct_deals`、`fct_deal_members`、`fct_located_deals`，以 `external` 寫 Parquet；每次 build 寫新目錄，dbt tests 通過後 app 才切換。
+- 每日 build：systemd timer；build 前用 SQLite backup 拍快照並記 SHA-256；`revision` 等於 build ID。app 每次 build 後載入一次記憶體，不在每次請求查硬碟。
+- geocode precision：`building`／`road_center`（同座標被 5 棟以上共用）＋`provider`。
+- 訓練資料包改讀 dbt 產物，作為 Gold point-in-time 特徵表的起點。
 
-Registry 由程式依意圖及已驗證的結果型別選元件，組成受 schema 約束的 `DashboardSpec`；只釋出各階段已支援的配對。用固定 Vega-Lite 規格呈現統計圖，用 MapLibre 呈現空間圖層。Agent 不輸出可執行的 SQL、HTML、JavaScript 或任意 Vega-Lite spec。
+**驗收：**
+- 對等檢查：`fct_deals` 與現行 `load_book().deals` 逐列相等，合成 fixture 與正式資料各跑一次。
+- dbt tests 產出 release DQ 摘要，含逐年定位覆蓋率。
+- 效能：記錄每日 build 耗時，以及改版前後 `/api/ask`、`/api/pin-overview` 的 p50／p95（現況每次請求重讀點位 1.41–1.46 秒，499,060 列）。
+- 刪除 Python Silver 路徑後全套測試通過；README 附 `dbt docs` lineage。
 
-**驗收：** 測試同一資料範圍下能選到正確的圖，缺少必要欄位或樣本不足時不畫；圖、表與 chat 共用同一份工具證據。
+## P2-R：事件研究先導（與 P2a 平行；⑤；M06；P4，H3）
 
-**目前狀態：** 落釘問答已實作折線、長條、直方與散點（`create_chart`，見 P0b 段落）；Box Plot 與 ECDF 已存在於既有圖表。統計圖仍由 JS SVG 固定元件呈現，尚未改用 Vega-Lite。
+回答前瞻展望的關鍵問題：宣布之後，受影響區是否仍跑贏同縣市其他區？只產研究文件，不碰 app。
 
-**後續路線，不是 skeleton 門檻：** Heatmap、KPI delta/sparkline、Point Cluster、Choropleth、時間滑桿、更多 cross-filter、更多圖層與 CSV／HTML 匯出，依使用情境擴充。空間密度與價格圖層分開；Moran、variogram、殘差和模型診斷留給 Research Workspace。等資料量或效能實測有需要，再評估 deck.gl 或向量圖磚。
+- 人工事件表 5–10 件，2020 年後宣布（新廠、科學園區、捷運新線），每件附宣布日與來源。
+- 用現有 Parquet 以 DuckDB 算行政區季度單價；受影響區對同縣市其他區，看宣布前 8 季到後 12 季。
+- 門檻在執行前寫入研究文件：宣布前兩組走勢平行；多數事件宣布後有持續的超額漲幅。
+
+**驗收：** `research/event_study_pilot.md` 附事件表、樣本數、時間窗與結論；未通過也記錄（原則 6）。宣布前資料不足而需補 2012–2016 季包時，先徵求使用者同意再下載。
+
+## P2b：路段（③、⑥、⑧；M02；P1、P4，H2）
+
+- dbt `dim_road_segments`：鍵為縣市＋行政區＋路名＋段，取自門牌字串（區間門牌也能落到路段）。
+- 核心指標 mart（[North Star §1](north-star.md#1-終極目標)）的棟、路段、行政區版本，附 `n` 與層級。
+- 路名搜尋 API 與 UI，路段與行政區並列；落釘面板加「所在路段」。
+
+**驗收：** 路段 regex 在 10 年門牌上的命中率有實測；沒有座標的成交也算進路段統計；樣本不足時沿 棟 → 路段 → 行政區 退回並標示層級（原則 2）。
+
+## P2c：收尾（⑥、⑧；M02；P1–P4，H1）
+
+- 時間篩選 UI。
+- 選里面板換成路段；刪除 `/api/villages`、`/api/scope` 與村里固定問答 `/api/chat`。
+- 公開實例彙總化：伺服器端彙總群聚，關閉逐筆點位與 `/api/deals`（原則 8）。
+
+**驗收：** M02 驗收條件全數通過；測試斷言公開實例的回應不含逐筆座標與門牌。
+
+## P3：區域篩選＋前瞻展望（⑥–⑧；M05；P4，H1、H3）
+
+- 不需落釘的條件篩選入口：LLM 把問題轉成篩選規格（指標、門檻、範圍、排序），工具計算排名。
+- 排名只用歷史指標：設最低 `n`；以同棟重複交易或特徵調整指數處理組成偏誤；標示均值回歸；回答附「歷史表現，不代表未來」。
+- P2-R 通過時，加入「事件驅動的相對展望」欄與事件圖層（附日期與來源）。
+
+**驗收：** 篩選規格到排名的每個數字都對得回 mart；`n` 不足的區域不上榜；P2-R 未通過時不出現展望欄。
+
+## 之後：M04 捷運距離特徵（④、⑤；M04；P1、P2，H3）
+
+- 捷運站點與通車史（Tier 1）做成 dbt 第一張 Gold point-in-time 特徵表：估價日只用已通車的站。
+- Ablation：時間、空間區塊、時空留出的 MAPE；空間區塊改善最關鍵。未改善就記錄為不採用。
