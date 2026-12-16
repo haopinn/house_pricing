@@ -176,8 +176,11 @@ def apply_private_headers(response, explorer: bool) -> None:
     )
 
 
-def require_same_origin_json(request: Request) -> None:
-    if request.headers.get("origin") != str(request.base_url).rstrip("/"):
+def require_same_origin_json(request: Request, public_origin: str | None = None) -> None:
+    origin = request.headers.get("origin")
+    allowed = [str(request.base_url).rstrip("/")] + ([public_origin] if public_origin is not None else [])
+    # A missing Origin is refused explicitly: it must never match an unset public_origin.
+    if origin is None or origin not in allowed:
         raise HTTPException(403, "只接受頁面送出的同源請求。")
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise HTTPException(415, "只接受 JSON。")
