@@ -7,11 +7,11 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-import app.p0a as p0a
+import app.llm as llm
 import app.p0b as p0b
 from app.analysis_chat import DEFAULT_QUERY, PATCH_SCHEMA, Conversation, Patch, interpret_question, merge, pct
 from app.analysis_query import analyze
-from app.p0a import MODEL, ChatFailure
+from app.llm import MODEL, ChatFailure
 from scripts.moa_villages import load_boundary
 from test_analysis_query import ALL, PLACE, book, points
 from test_p0b_service import ORIGIN, FakePi, assistant, live_world
@@ -217,7 +217,7 @@ def client(tmp_path, conversation):
 
 def test_question_cannot_become_a_pi_argument_and_coordinates_stay_local(tmp_path, monkeypatch):
     fake = FakePi(pi_reply())
-    monkeypatch.setattr(p0a.subprocess, "run", fake)
+    monkeypatch.setattr(llm.subprocess, "run", fake)
     with client(tmp_path, Conversation(interpret_question, run_query, lambda: TODAY)) as session:
         for question in ("@/etc/hostname", "--help"):
             response = session.post("/api/ask", headers=ORIGIN, json={
@@ -230,7 +230,7 @@ def test_question_cannot_become_a_pi_argument_and_coordinates_stay_local(tmp_pat
 
 def test_current_query_is_sent_on_follow_up(monkeypatch):
     fake = FakePi(pi_reply())
-    monkeypatch.setattr(p0a.subprocess, "run", fake)
+    monkeypatch.setattr(llm.subprocess, "run", fake)
     interpret_question("只看大樓", {**DEFAULT_QUERY, "analysis": "trend", "months": 24})
     assert '"months": 24' in fake.args[-1] and '"analysis": "trend"' in fake.args[-1]
 

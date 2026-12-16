@@ -23,7 +23,7 @@ from pydantic_ai.messages import ModelMessagesTypeAdapter
 from app.analysis_query import HISTORY_PERIOD, KIND_ANALYSES
 from app.chat_trace import ChatTrace
 from app.charts import AREA_SCOPES, area_metrics
-from app.p0a import MODEL, pi_classify, schema_json
+from app.llm import MODEL, pi_classify, schema_json
 
 CLASSIFICATION = """你是房價查詢的條件解析器。使用者在地圖上放了圖釘，「這附近」「這裡」「這一帶」都指圖釘周圍。你只輸出這一句話要改的查詢條件，不回答問題、不計算、不寫 SQL。沒有提到的欄位一律回傳 null，代表沿用目前條件。
 欄位：

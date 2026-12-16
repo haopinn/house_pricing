@@ -8,8 +8,7 @@ from typing import Literal
 from app.analysis_chat import CLASSIFICATION, CONDITIONS, DEFAULT_QUERY, PROMPT, Patch, merge
 from app.analysis_query import HISTORY_PERIOD
 from app.charts import area_metrics
-from app.llm import QWEN_NAME, ChatFailure, classify, qwen_model
-from app.p0a import schema_json
+from app.llm import QWEN_NAME, ChatFailure, classify, qwen_model, schema_json
 
 MODEL = QWEN_NAME
 

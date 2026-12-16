@@ -12,9 +12,9 @@ pytest.importorskip("geopandas")
 pytest.importorskip("pyarrow")
 pytest.importorskip("pyproj")
 
-import app.p0a as p0a  # noqa: E402
+import app.llm as llm  # noqa: E402
 import app.p0b as p0b  # noqa: E402
-from app.p0a import MODEL, PI_PROVIDER  # noqa: E402
+from app.llm import MODEL, PI_PROVIDER  # noqa: E402
 from app.p0b import (  # noqa: E402
     INTENT_SCHEMA, PHRASES, IntentResult, annual_label, classify_chat, create_app, live_source, main, ping_wan,
 )
@@ -231,7 +231,7 @@ def test_chat_sends_only_fixed_phrases_to_pi(tmp_path, clock, monkeypatch):
     boundary_path, main_path, state = live_world(tmp_path)
     boundary = load_boundary(boundary_path)
     fake = FakePi(pi_stdout("annual_median"))
-    monkeypatch.setattr(p0a.subprocess, "run", fake)
+    monkeypatch.setattr(llm.subprocess, "run", fake)
     with TestClient(create_app(live_source(boundary, [main_path], state), boundary, classify_chat),
                     base_url=ORIGIN["Origin"]) as browser:
         response = browser.post("/api/chat", headers=ORIGIN, json={"village_code": A, "question_id": "annual_median"})

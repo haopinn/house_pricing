@@ -2,18 +2,21 @@
 from __future__ import annotations
 
 import json
+import socket
+import subprocess
 import threading
+from pathlib import Path
 
 import httpx2
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from pydantic_ai import models
 from pydantic_ai.exceptions import ModelConnectionError, ModelTimeoutError
 from pydantic_ai.messages import ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models import Model
 from pydantic_ai.models.function import FunctionModel
 
-from app import llm, p0a
+from app import llm
 from app.llm import ChatFailure, classify
 
 models.ALLOW_MODEL_REQUESTS = False  # no test may reach a real model
@@ -144,23 +147,132 @@ def test_pi_model_sends_the_prompt_unchanged_and_flattens_a_retry(monkeypatch):
         sent.append((system, message))
         return next(replies), {"input": 10, "output": 3}
 
-    monkeypatch.setattr(p0a, "run_pi", fake_run_pi)
-    assert p0a.pi_classify("SYSTEM", "MESSAGE", Out) == Out(x=5)
+    monkeypatch.setattr(llm, "run_pi", fake_run_pi)
+    assert llm.pi_classify("SYSTEM", "MESSAGE", Out) == Out(x=5)
     assert sent == [("SYSTEM", "MESSAGE")]
-    assert p0a.pi_classify("SYSTEM", "MESSAGE", Out) == Out(x=6)
+    assert llm.pi_classify("SYSTEM", "MESSAGE", Out) == Out(x=6)
     system, message = sent[-1]
     assert system == "SYSTEM" and message.startswith("MESSAGE") and "nope" in message
 
 
 def pi_events(**assistant) -> bytes:
-    message = {"role": "assistant", "provider": p0a.PI_PROVIDER, "model": p0a.MODEL, "stopReason": "stop",
+    message = {"role": "assistant", "provider": llm.PI_PROVIDER, "model": llm.MODEL, "stopReason": "stop",
                "content": [{"type": "text", "text": '{"x": 1}'}], "usage": {"input": 7, "output": 2}, **assistant}
     events = [{"type": "agent_end", "messages": [message]}, {"type": "agent_settled", "aborted": False}]
     return "\n".join(json.dumps(event) for event in events).encode()
 
 
 def test_pi_stdout_checks_survive_the_move():
-    assert p0a.pi_text(pi_events()) == ('{"x": 1}', {"input": 7, "output": 2})
+    assert llm.pi_text(pi_events()) == ('{"x": 1}', {"input": 7, "output": 2})
     for bad in ({"model": "other"}, {"stopReason": "length"}, {"content": []}):
         with pytest.raises(ChatFailure):
-            p0a.pi_text(pi_events(**bad))
+            llm.pi_text(pi_events(**bad))
+
+
+# Ported from the removed P0a service tests: the Pi subprocess contract and its error mapping.
+SENTINEL = "SENTINEL UPSTREAM ERROR"
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    x: int
+
+
+def pi_assistant(text, **overrides):
+    message = {"role": "assistant", "provider": llm.PI_PROVIDER, "model": llm.MODEL, "stopReason": "stop",
+               "content": [{"type": "text", "text": text}], "usage": {"input": 812, "output": 9}}
+    return message | overrides
+
+
+def pi_run(message, *, settled=True, aborted=False, agent_end=True):
+    out = [{"type": "agent_start"}, {"type": "message_end", "message": message}]
+    if agent_end:
+        out.append({"type": "agent_end", "messages": [{"role": "user", "content": "q"}, message]})
+    if settled:
+        out.append({"type": "agent_settled", "aborted": aborted})
+    return out
+
+
+def jsonl(items) -> bytes:
+    return "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items).encode()
+
+
+class FakePi:
+    """Stands in for subprocess.run; each call consumes one outcome (exception or (returncode, stdout))."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    def __call__(self, args, **kwargs):
+        self.calls.append((args, kwargs))
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        returncode, stdout = outcome
+        return subprocess.CompletedProcess(args, returncode, stdout=stdout)
+
+
+def test_pi_runs_sandboxed_without_secrets_or_network(monkeypatch):
+    for flag in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2"):
+        monkeypatch.setenv(flag, "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "unused-tracing-key")
+    for name in llm.PI_SECRET_ENV:
+        monkeypatch.setenv(name, "must-not-reach-pi")
+    connections = []
+
+    def reject_connection(_, address):
+        connections.append(address)
+        raise AssertionError("Unexpected real network connection")
+
+    monkeypatch.setattr(socket.socket, "connect", reject_connection)
+    # An unsettled failed attempt earlier in the same stdout is ignored; only the final settled run counts.
+    stdout = jsonl(pi_run(pi_assistant("", stopReason="error"), settled=False)) + jsonl(pi_run(pi_assistant('{"x": 1}')))
+    fake = FakePi((0, stdout))
+    monkeypatch.setattr(llm.subprocess, "run", fake)
+    assert llm.pi_classify("SYSTEM", "MESSAGE", Strict) == Strict(x=1)
+    assert connections == [] and len(fake.calls) == 1
+    args, kwargs = fake.calls[0]
+    assert args[:2] == ["pi", "-p"] and args[-1] == "MESSAGE"
+    assert args[args.index("--system-prompt") + 1] == "SYSTEM"
+    for flag, value in (("--mode", "json"), ("--provider", llm.PI_PROVIDER), ("--model", llm.MODEL),
+                        ("--thinking", "off")):
+        assert args[args.index(flag) + 1] == value
+    assert {"--no-session", "--no-tools", "--no-extensions", "--no-mcp", "--no-skills",
+            "--no-prompt-templates", "--no-context-files", "--no-approve"} <= set(args)
+    assert set(kwargs) == {"cwd", "env", "shell", "stdin", "stdout", "stderr", "timeout", "check"}
+    assert kwargs["shell"] is False and kwargs["check"] is False
+    assert kwargs["stdin"] is subprocess.DEVNULL and kwargs["stderr"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.PIPE and kwargs["timeout"] == llm.PI_TIMEOUT_SECONDS == 45.0
+    assert not set(llm.PI_SECRET_ENV) & set(kwargs["env"])
+    assert Path(kwargs["cwd"]) != Path(__file__).resolve().parents[1] and not Path(kwargs["cwd"]).exists()
+
+
+@pytest.mark.parametrize(("outcome", "status"), [
+    (subprocess.TimeoutExpired(["pi"], llm.PI_TIMEOUT_SECONDS), 504),
+    (FileNotFoundError(SENTINEL), 503),
+    (PermissionError(SENTINEL), 502),
+    ((1, SENTINEL.encode()), 502),
+    ((0, b"\xff\n"), 502),
+    ((0, f"{SENTINEL}\n".encode()), 502),
+    ((0, b""), 502),
+    ((0, jsonl(["not an object"])), 502),
+    ((0, jsonl(pi_run(pi_assistant("{}"), agent_end=False))), 502),
+    ((0, jsonl(pi_run(pi_assistant("{}"), settled=False))), 502),
+    ((0, jsonl(pi_run(pi_assistant("{}"), aborted=True))), 502),
+    ((0, jsonl(pi_run(pi_assistant("{}"), agent_end=False)[:1])), 502),
+    ((0, jsonl(pi_run(pi_assistant("{}", provider="openai")))), 502),
+    ((0, jsonl(pi_run(pi_assistant("{}", model="gpt-5")))), 502),
+    ((0, jsonl(pi_run(pi_assistant("{}", stopReason="length")))), 502),
+    ((0, jsonl(pi_run(pi_assistant("{}", content=[])))), 502),
+    ((0, jsonl(pi_run(pi_assistant(SENTINEL)))), 502),
+    ((0, jsonl(pi_run(pi_assistant(json.dumps({"x": 1, "y": SENTINEL}))))), 502),
+    ((0, jsonl(pi_run(pi_assistant(json.dumps({"x": "1"}))))), 502),
+])
+def test_pi_failures_map_to_status_without_leaking(monkeypatch, caplog, outcome, status):
+    caplog.set_level("INFO", logger="uvicorn.error")
+    monkeypatch.setattr(llm.subprocess, "run", FakePi(outcome, outcome))  # a reply that fails the schema is retried once
+    with pytest.raises(ChatFailure) as error:
+        llm.pi_classify("SYSTEM", "MESSAGE", Strict)
+    assert error.value.status == status and SENTINEL not in str(error.value)
+    assert SENTINEL not in caplog.text and "pi classify status=" in caplog.text
