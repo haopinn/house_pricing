@@ -195,6 +195,27 @@ def test_unknown_village_and_bad_requests_are_explicit(tmp_path, clock):
         assert browser.get("/api/overview", headers={"Host": "evil.invalid"}).status_code == 400
 
 
+def test_public_origin_allows_only_that_host_and_origin(tmp_path, clock):
+    boundary_path, main_path, state = live_world(tmp_path)
+    boundary = load_boundary(boundary_path)
+    chat = {"village_code": A, "question_id": "count"}
+    public = {"Origin": "https://demo.example.test"}
+    source = live_source(boundary, [main_path], state)
+    # A tunnel forwards plain http to loopback while the browser sends the https origin.
+    with TestClient(create_app(source, boundary, FakeClassifier(), public_origin=public["Origin"]),
+                    base_url="http://demo.example.test") as browser:
+        assert browser.get("/api/overview").status_code == 200
+        assert browser.post("/api/chat", headers=public, json=chat).status_code == 200
+        for origin in ("https://evil.invalid", "https://demo.example.test:8443"):
+            assert browser.post("/api/chat", headers={"Origin": origin}, json=chat).status_code == 403
+        assert browser.post("/api/chat", json=chat).status_code == 403
+        assert browser.get("/api/overview", headers={"Host": "evil.invalid"}).status_code == 400
+        assert browser.post("/api/chat", headers={**ORIGIN, "Host": "127.0.0.1"}, json=chat).status_code == 200  # loopback admin
+    with TestClient(create_app(source, boundary, FakeClassifier()), base_url="http://demo.example.test") as browser:
+        assert browser.get("/api/overview").status_code == 400   # without the option the public host stays closed
+        assert browser.post("/api/chat", headers={**public, "Host": "127.0.0.1"}, json=chat).status_code == 403
+
+
 def test_missing_state_fails_closed_without_paths(tmp_path, clock):
     boundary_path, main_path, _ = live_world(tmp_path)
     boundary = load_boundary(boundary_path)
@@ -245,8 +266,15 @@ def test_page_keeps_private_defaults(tmp_path, clock):
         assert page.headers["referrer-policy"] == "strict-origin-when-cross-origin"
 
 
-def test_cli_has_no_snapshot_option_and_rejects_bad_port():
+def test_cli_has_no_snapshot_option_and_rejects_bad_port(capsys):
     with pytest.raises(SystemExit):
         main(["--snapshot", "data/p0b/whatever", "--port", "8000"])
     with pytest.raises(SystemExit):
         main(["--port", "0"])
+    capsys.readouterr()   # drop the errors above; --snapshot really is unrecognized
+    for bad in (["--public-origin", "http://demo.example.test", "--local-qwen"],
+                ["--public-origin", "https://demo.example.test/path", "--local-qwen"],
+                ["--public-origin", "https://demo.example.test"]):   # a public instance must not use Luna
+        with pytest.raises(SystemExit):
+            main(bad)
+        assert "unrecognized" not in capsys.readouterr().err   # refused by the option's own check

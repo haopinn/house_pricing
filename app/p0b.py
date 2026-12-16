@@ -10,6 +10,7 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Callable, Literal, TypedDict
+from urllib.parse import urlsplit
 
 import polars as pl
 import uvicorn
@@ -266,9 +267,13 @@ def create_app(source: LiveSource, boundary: Boundary,
                pin_query: Callable[[PinRequest, date], dict] | None = None,
                conversation: Conversation | None = None,
                pin_overview: Callable[[float, float, date], dict | None] | None = None,
-               deals: Callable[[float, float], dict] | None = None) -> FastAPI:
+               deals: Callable[[float, float], dict] | None = None,
+               public_origin: str | None = None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+    allowed_hosts = ["127.0.0.1", "localhost"]
+    if public_origin is not None:
+        allowed_hosts.append(urlsplit(public_origin).hostname)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=3)
     app.mount("/static", StaticFiles(directory=ASSETS / "static"), name="static")
     templates = Environment(loader=FileSystemLoader(ASSETS / "templates"), autoescape=select_autoescape(("html",)))
@@ -322,7 +327,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 
     @app.post("/api/pin-investigation")
     def pin_investigation(body: PinRequest, request: Request):
-        require_same_origin_json(request)
+        require_same_origin_json(request, public_origin)
         today = taipei_today()
         try:
             result = pin_query(body, today) if pin_query is not None else investigate(None, body, today)
@@ -332,7 +337,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 
     @app.post("/api/deals")
     def deals_at_dot(body: PinPoint, request: Request):
-        require_same_origin_json(request)
+        require_same_origin_json(request, public_origin)
         if deals is None:
             raise HTTPException(503, "尚未設定成交明細。")
         try:
@@ -344,7 +349,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 
     @app.post("/api/pin-overview")
     def overview_of_pin(body: PinPoint, request: Request):
-        require_same_origin_json(request)
+        require_same_origin_json(request, public_origin)
         if pin_overview is None:
             raise HTTPException(503, "尚未設定落釘摘要。")
         try:
@@ -355,7 +360,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 
     @app.post("/api/ask")
     def ask(body: AskRequest, request: Request):
-        require_same_origin_json(request)
+        require_same_origin_json(request, public_origin)
         if conversation is None:
             raise HTTPException(503, "尚未設定問答。")
         try:
@@ -367,7 +372,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):
-        require_same_origin_json(request)
+        require_same_origin_json(request, public_origin)
         require_village(body.village_code)
         captured = source.capture(body.village_code)  # the single live read for this action
         scope_body = scope_view(names, captured.data, body.village_code)
@@ -386,6 +391,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve the P0b village explorer over loopback.")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--public-origin", help="public https origin served through a tunnel, e.g. https://example.com")
     parser.add_argument("--local-qwen", action="store_true", help="use local qwen35-server for pin questions")
     pin_source = parser.add_mutually_exclusive_group()
     pin_source.add_argument("--pin-model", type=Path, help="approved pin model JSON (file, no MLflow)")
@@ -397,6 +403,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+    public_origin = None
+    if args.public_origin is not None:
+        try:
+            parts = urlsplit(args.public_origin)
+            port = parts.port
+        except ValueError:
+            parser.error("--public-origin is not a valid URL")
+        if parts.scheme != "https" or not parts.hostname:
+            parser.error("--public-origin must be an https origin with a host name")
+        if parts.username is not None or parts.password is not None or parts.path not in ("", "/") \
+                or parts.query or parts.fragment:
+            parser.error("--public-origin must not contain credentials, a path, a query, or a fragment")
+        if not args.local_qwen:
+            parser.error("--public-origin requires --local-qwen (a public instance must not use the cloud model)")
+        public_origin = f"https://{parts.hostname}" + (f":{port}" if port is not None else "")
     try:
         boundary = load_boundary(BOUNDARY)
         mains = release_paths()
@@ -429,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     classifier = (lambda question_id: IntentResult(intent=question_id)) if args.local_qwen else classify_chat
     uvicorn.run(create_app(source, boundary, classifier, pin_query=pin_query, conversation=conversation,
-                           pin_overview=live.overview, deals=deal_lookup(source, mains)),
+                           pin_overview=live.overview, deals=deal_lookup(source, mains), public_origin=public_origin),
                 host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
     return 0
