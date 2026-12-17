@@ -254,6 +254,7 @@ Session 結束時：
 - 2026-12-15：公開 demo 經 Cloudflare named tunnel 架在 homelab；公開實例只用本機 Qwen；對話留在記憶體，上限 500 個。
 - 2026-12-15：落釘問答每輪寫入本機 `data/p0b/chat_traces.sqlite`（含原文與座標，0600、不進 Git）。
 - 2026-12-16：公開實例只顯示彙總，關閉逐筆點位與 `/api/deals`（取代 2026-12-15 的公開逐筆點例外；P2c 實作）。
+- 2026-12-17：公開 demo 上線於使用者網域的子網域（apex 留給作品入口）；公開實例 systemd user unit 綁 8000，私人實例預設 8001。單一實例啟動峰值 6.71 GiB，兩個放不下，待 P2a 改讀 dbt 產物後解決。
 
 **模型與評估**
 - 2026-11-24：行政區尺度 kriging 未採用（`research/spatial_valuation_poc.md`）。

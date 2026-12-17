@@ -18,7 +18,7 @@ M04、M05 擴充暫停至 P2c 完成（修 bug 除外）。
 
 第一個空間單位採 NLSC `2026-08-17` 版村里界，只計唯一落入一個具名村里的已定位成交（`status = assigned`），排除宜蘭縣龜山島。[村里界研究](../research/nlsc-village-boundaries.md)。選里面板將在 P2c 以路段取代；村里界繼續用於圖釘落區與 geocode 行政區防呆。
 
-- **啟動：** `uv run --locked --extra p0b python -m app.p0b [--port 8000]`，綁 `127.0.0.1`。公開 demo 經 tunnel 轉入時加 `--public-origin https://<host> --local-qwen`（公開實例不得用雲端模型）。
+- **啟動：** `uv run --locked --extra p0b python -m app.p0b [--port 8001]`，綁 `127.0.0.1`。公開 demo 是 user unit `house-pricing-p0b-public`（port 8000，`--public-origin https://<host> --local-qwen`，公開實例不得用雲端模型），經 Cloudflare tunnel 轉入。
 - **讀取：** 每次開頁、清除選取、選里或問答，從 MOA SQLite 讀一次已提交的定位。`/api/overview` 讀全部定位；`/api/scope` 與村里問答只讀所選村里外框（外擴約 100 m）內的定位，再依村里代碼精確過濾。`revision` 按查詢範圍計（P2a 改為 dbt build ID）。
 - **村里摘要：** `/api/villages` 依視窗載入多邊形（zoom ≥ 11）；`/api/scope` 與 `/api/chat`（兩題固定問答）回傳村里年度表（2022–2026；n=0 無已定位成交，n 1–4 樣本不足，n ≥ 5 才給中位數）。
 - **前端：** 全臺滿版地圖與群聚。滑過成交點顯示該位置摘要，點一下顯示全部成交明細（含門牌，`/api/deals`；公開實例將在 P2c 關閉）。
