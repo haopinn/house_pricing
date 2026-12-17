@@ -419,7 +419,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve the P0b village explorer over loopback.")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--public-origin", help="public https origin served through a tunnel, e.g. https://example.com")
     parser.add_argument("--local-qwen", action="store_true", help="use local qwen35-server for pin questions")
     pin_source = parser.add_mutually_exclusive_group()

@@ -58,3 +58,4 @@
 | 2026-12-16 | 捷運距離特徵排在 P2c 之後，作為 M04 第一項擴充，也是 dbt 第一張 Gold point-in-time 特徵表；捷運通車史升為 Tier 1；以時間、空間區塊、時空留出的 MAPE ablation 決定是否採用。 |
 | 2026-12-16 | 完整決策史移到本檔，north-star §8 只留目前有效的決策。`house-pricing-moa-history`（地號中心點查詢；2026-12-09 遇 MOA ArcGIS 404 後以 exit 78 停止，仍為 enabled）改為 disabled。README 對外估價指標只留 MAPE。 |
 | 2026-12-17 | MOA 門牌 key 的路段數字統一為國字（`2段`、`２段` → `二段`，1–99），由 `building()` 套用。國字是既有主流寫法（約 36,000 筆已定位，數字寫法 158 筆），選它讓多數 key 不變。舊的數字寫法列由 `--merge-floors` 併入（需先停 worker）。 |
+| 2026-12-17 | 公開 demo 上線，掛在使用者自有網域的子網域；apex 留給未來的作品入口，各專案各用一個子網域、共用同一條 named tunnel。公開實例改為 systemd user unit，綁 `127.0.0.1:8000`，用本機 Qwen；私人實例的預設埠改為 8001。實測（2026-12-17，cgroup 上限下逐步量 RSS）：單一 P0b 啟動峰值 6.71 GiB、常駐 4.02 GiB，15 GiB 的 homelab 放不下兩個實例。主因是 `load_book` 把 526 萬列輸入展開成 Python dict（只跑 main 的 131 萬列時暫時多 1.35 GiB，產出的 DataFrame 只有 91 MiB），以及 `TransactionCohort` 留著 1.07 GiB 的 DuckDB 中間表；P2a 改讀 dbt 產物後應一併解決。 |

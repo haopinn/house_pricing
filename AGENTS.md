@@ -28,7 +28,7 @@
 uv run --locked --all-extras --with pytest python -m pytest -q tests   # 測試（與 CI 相同；需要 extras）
 uv run --locked python -m scripts.run_lvr_pipeline      # 最新 release：download → Parquet → dbt build
 uv run --locked python -m scripts.backfill_lvr_sales    # 季包回補（--start/--end）
-uv run --locked --extra p0b python -m app.p0b           # P0b 私人服務（127.0.0.1:8000）
+uv run --locked --extra p0b python -m app.p0b           # P0b 私人服務（127.0.0.1:8001；8000 給公開實例）
 .venv/bin/python -m scripts.geocode_moa_locations --status   # geocoding 進度（唯讀）
 .venv/bin/python -m scripts.moa_history_health               # 地號歷史服務健康度（唯讀）
 ```
