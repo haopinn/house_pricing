@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import polars as pl
+from hypothesis import given, settings, strategies as st
 
 from scripts import geocode_moa_locations as moa
 from test_geocode_moa_locations import ADDRESS, Clock, reply
@@ -182,6 +183,71 @@ class DemoteTests(unittest.TestCase):
               contextlib.redirect_stderr(io.StringIO()) as err):
             self.assertEqual(moa.main(["--demote-out-of-district"]), 1)
         self.assertIn("not prepared", err.getvalue())
+
+
+COUNTY_TOWNS = sorted(set(PLACES.values()))
+
+
+@settings(deadline=None, max_examples=30)
+@given(st.data())
+def test_district_check_ignores_taiwan_spelling(data):
+    county, town = data.draw(st.sampled_from(COUNTY_TOWNS))
+    with_town = data.draw(st.booleans())  # without the town, a 新竹市/嘉義市 address takes the county-only path
+    road = data.draw(st.sampled_from(["樣本路", "臺北路"]))
+    number = data.draw(st.one_of(st.sampled_from([1, 10, 99]), st.integers(1, 99)))
+    canonical = f"{county}{town if with_town else ''}{road}{number}號"
+    slots = canonical.count("臺")
+    # Boundary spellings often: all 台, all 臺, or an independent choice at each 臺.
+    marks = data.draw(st.one_of(st.just([True] * slots), st.just([False] * slots),
+                                st.lists(st.booleans(), min_size=slots, max_size=slots)))
+    marks = iter(marks)
+    query = "".join("台" if ch == "臺" and next(marks) else ch for ch in canonical)
+    own = {code for code, place in PLACES.items() if place == (county, town)}
+    for code in PLACES:
+        got = moa.in_district(query, code, "assigned", PLACES)
+        assert got == moa.in_district(canonical, code, "assigned", PLACES), code
+        # Independent oracle: a query naming the code's own county and town is inside its district.
+        if with_town and code in own:
+            assert got, code
+
+
+# Per matched query: (village code, cache status, expected in district) candidates the random cache may hold.
+TAIPEI_CACHE = [(ZHONGSHAN, "assigned", True), (TAMSUI, "assigned", False), (HC_EAST, "assigned", False),
+                (None, "no_hit", False), (None, "multiple", False), (None, "unnamed", False)]
+DEMOTE_CACHE = {
+    ADDRESS: TAIPEI_CACHE, SECOND: TAIPEI_CACHE, THIRD: TAIPEI_CACHE,
+    HSINCHU: [(HC_EAST, "assigned", True), (HC_NORTH, "assigned", True), (ZHONGSHAN, "assigned", False),
+              (TAMSUI, "assigned", False), (None, "no_hit", False)],
+    HSINCHU_NORTH: [(HC_NORTH, "assigned", True), (HC_EAST, "assigned", False), (ZHONGSHAN, "assigned", False),
+                    (None, "no_hit", False)],
+}
+
+
+@settings(deadline=None, max_examples=30)
+@given(st.data())
+def test_demote_twice_changes_nothing_more(data):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        path = root / "state" / "state.sqlite3"
+        picks = {}
+        for query, candidates in DEMOTE_CACHE.items():
+            picks[query] = data.draw(st.sampled_from(candidates))
+        expected = sum(1 for _, _, inside in picks.values() if not inside)
+        with moa.open_writer(path) as db:
+            moa.prepare(db, [write_main(root, DemoteTests.ROWS)])
+            with db:
+                for query, (code, status, _) in picks.items():
+                    lon, lat = DemoteTests.MATCHES[query][:2]
+                    db.execute("UPDATE locations SET status='matched', longitude=?, latitude=?, checked_epoch=1 "
+                               "WHERE location_key=?", (lon, lat, key(query)))
+                    db.execute(moa.VILLAGE_UPSERT, (key(query), SHA, lon, lat, code, status))
+            assert moa.demote_out_of_district(db, SHA, PLACES) == expected
+            before = (db.execute("SELECT * FROM locations ORDER BY location_key").fetchall(),
+                      db.execute("SELECT * FROM source_links ORDER BY 1, 2").fetchall())
+            assert moa.demote_out_of_district(db, SHA, PLACES) == 0
+            after = (db.execute("SELECT * FROM locations ORDER BY location_key").fetchall(),
+                     db.execute("SELECT * FROM source_links ORDER BY 1, 2").fetchall())
+            assert after == before
 
 
 if __name__ == "__main__":

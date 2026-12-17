@@ -1,13 +1,17 @@
 """Acceptance tests for rents in the deal book: which leases count, their unit, and that they never touch sale numbers."""
+import tempfile
 from datetime import date
+from pathlib import Path
 
 import polars as pl
 import pytest
+from hypothesis import example, given, settings, strategies as st
 
 import app.analysis_query as analysis_query
 import scripts.hedonic_model as hedonic_model
 from app.analysis_query import LiveAnalysis, analyze, load_book
 from scripts.moa_villages import BuildError
+from scripts.pin_valuation_data import PING_SQM, PRICE_RANGE
 from test_analysis_query import (DEALS, KIN, PLACE, POINTS, SQM_PER_PING, TODAY, X, Y, book, deal, points, query,
                                  source_row, write_batches)
 
@@ -140,3 +144,44 @@ def test_historical_rent_chart_combines_reported_leases_without_polluting_whole_
     assert result["chart"]["rows"][0]["x"] == "2017"
     assert result["chart"]["rows"][0]["y"] == 1200
     assert result["chart"]["rows"][0]["n"] == 5 and result["chart"]["n"] == 6
+
+
+RENT_AREA_PING = 28  # lease() default; the 0.01 and 0.5 萬元/坪 bounds then fall on whole 元 amounts
+SPECIAL_REMARKS = (KIN, "租賃建物部分範圍，且未計入共有部分面積")
+ORDINARY_REMARKS = ("", "租金總額含管理費；")
+RENT_BOUND_TOTALS = [round(price * RENT_AREA_PING * 10_000) + step for price in PRICE_RANGE["rent"] for step in (-1, 0, 1)]
+AMOUNT = st.one_of(st.sampled_from(RENT_BOUND_TOTALS), st.integers(min_value=1, max_value=300_000))
+
+
+# The lease() helper is 28 ping, so the rent bounds in won are 100 × 28 and 5,000 × 28; try each bound ±1.
+RENT_EDGES = [bound + step for bound in (round(PRICE_RANGE["rent"][0] * 10_000 * 28),
+                                         round(PRICE_RANGE["rent"][1] * 10_000 * 28)) for step in (-1, 0, 1)]
+
+
+@settings(deadline=None, max_examples=20)
+# Each bound and its outside neighbour on every run; generation alone does not reach them reliably.
+@example(leases=[(RENT_EDGES[0], False)])
+@example(leases=[(RENT_EDGES[1], False)])
+@example(leases=[(RENT_EDGES[4], False)])
+@example(leases=[(RENT_EDGES[5], False)])
+@given(leases=st.lists(st.tuples(st.one_of(st.sampled_from(RENT_EDGES), st.integers(min_value=1, max_value=200_000)),
+                                 st.booleans()), min_size=1, max_size=8))
+def test_every_lease_is_kept_or_counted_as_left_out(leases):
+    rows = [lease(i, f"L{i}", **{"總額元": str(total), "備註": KIN if special else ""})
+            for i, (total, special) in enumerate(leases)]
+    with tempfile.TemporaryDirectory() as directory:
+        mains, archives, rents = sources(Path(directory), rows)
+        loaded = load_book(mains, archives, TODAY, rents=rents)
+    low, high = PRICE_RANGE["rent"]
+    area_sqm = float(str(28 * SQM_PER_PING))
+    # Independent fate per lease: None when kept, otherwise the reason it is left out.
+    fates = []
+    for total, special in leases:
+        price = (total / 10_000) / (area_sqm / PING_SQM)
+        fates.append("special" if special else None if low <= price <= high else "price_range")
+    kept_totals = sorted(round(total / 10_000, 6) for (total, _special), fate in zip(leases, fates) if fate is None)
+    left_out = sorted(fate for fate in fates if fate is not None)
+    found = rents_of(loaded)
+    assert sorted(round(v, 6) for v in found["total_wan"].to_list()) == kept_totals
+    assert sorted(loaded.excluded.filter(pl.col("kind") == "rent")["reason"].to_list()) == left_out
+    assert found.height + len(left_out) == len(leases)

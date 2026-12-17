@@ -186,7 +186,8 @@ def predict_log(model: dict, frame: pl.DataFrame) -> np.ndarray:
     if frame["trade_date"].null_count() or frame["rooms"].null_count():
         raise ValueError("target lacks trade_date or rooms")
     area = frame["area_ping"]
-    if area.null_count() or (area.drop_nulls() <= 0).any():
+    # Polars orders NaN above every number, so NaN <= 0 is False: check it on its own.
+    if area.null_count() or area.is_nan().any() or (area.drop_nulls() <= 0).any():
         raise ValueError("area must be positive")
     base = _matrix(frame, model["towns"], model["own"])
     return evaluate_trees(model, base) + np.array([model["kinds"][kind] for kind in kinds])

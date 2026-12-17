@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import polars as pl
+from hypothesis import given, settings, strategies as st
 
 from scripts import geocode_moa_locations as moa
 
@@ -140,6 +141,25 @@ class MergeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT location_key FROM location_villages").fetchall(), [(key(P + "11號"),)])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_digit_section_rows_fold_into_the_han_spelling(self):
+        # (query, status, lon, lat, epoch)
+        rows = [(P + "2段5號", "matched", 121.5, 25.0, 1.0), (P + "3段6號", "pending", None, None, None),
+                (P + "三段6號", "matched", 121.6, 25.1, 2.0)]
+        with moa.open_writer(self.path) as db:
+            with db:
+                for i, (query, status, lon, lat, epoch) in enumerate(rows):
+                    db.execute("INSERT INTO locations (location_key, method, query, status, longitude, latitude, "
+                               "checked_epoch) VALUES (?, 'address', ?, ?, ?, ?, ?)", (key(query), query, status, lon, lat, epoch))
+                    db.execute("INSERT INTO source_links VALUES (?, ?, ?, 'queued')", (LEGACY, f"s{i}", key(query)))
+            moa.merge_floors(db)
+            self.assertEqual(self.row(db, P + "二段5號")[:4], ("matched", 121.5, 25.0, 1.0))
+            self.assertEqual(self.row(db, P + "三段6號")[:4], ("matched", 121.6, 25.1, 2.0))
+            self.assertIsNone(self.row(db, P + "2段5號"))
+            self.assertIsNone(self.row(db, P + "3段6號"))
+            links = dict(db.execute("SELECT source_row_id, location_key FROM source_links WHERE source_row_id LIKE 's%'"))
+            self.assertEqual(links, {"s0": key(P + "二段5號"), "s1": key(P + "三段6號"), "s2": key(P + "三段6號")})
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_merge_is_idempotent(self):
         with moa.open_writer(self.path) as db:
             moa.merge_floors(db)
@@ -165,6 +185,56 @@ class MergeTests(unittest.TestCase):
         with (patch.object(moa, "STATE", missing), contextlib.redirect_stderr(io.StringIO()) as err):
             self.assertEqual(moa.main(["--merge-floors"]), 1)
         self.assertIn("not prepared", err.getvalue())
+
+
+# Few doors and spellings, so floor and 2段/二段 rows of one building collide often.
+MEMBER = st.tuples(st.sampled_from(["", "2段", "二段"]), st.integers(1, 3), st.sampled_from(["", "之1"]),
+                   st.sampled_from(["", "二樓", "3樓", "地下一層"]),
+                   st.sampled_from(["pending", "matched", "review", "unknown", "no_match"]))
+ZERO = {"floor_rows": 0, "bases_seeded": 0, "bases_pending": 0, "links_moved": 0}
+
+
+def member_query(section, number, unit, floor):
+    return f"{P}{section}{number}號{unit}{floor}"
+
+
+def member_point(i, status):
+    return (121.0 + i / 100, 25.0) if status == "matched" else (None, None)
+
+
+class MergePropertyTests(unittest.TestCase):
+    @settings(max_examples=60, deadline=None)
+    @given(st.lists(MEMBER, max_size=12, unique_by=lambda member: member[:4]))
+    def test_any_row_mix_merges_once_without_losing_a_link_or_a_match(self, members):
+        queries = [member_query(*member[:4]) for member in members]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with moa.open_writer(root / "state" / "state.sqlite3") as db:
+                moa.prepare(db, [write_main(root, [("0", P + "99號")])])
+                with db:
+                    moa.prepare_column_schema(db)
+                    for i, (query, member) in enumerate(zip(queries, members)):
+                        db.execute("INSERT INTO locations (location_key, method, query, status, longitude, latitude, "
+                                   "checked_epoch) VALUES (?, 'address', ?, ?, ?, ?, ?)",
+                                   (key(query), query, member[4], *member_point(i, member[4]), float(i)))
+                        db.execute("INSERT INTO source_links VALUES (?, ?, ?, 'queued')", (LEGACY, str(i), key(query)))
+                moa.merge_floors(db)
+                merged = dump(db)
+                self.assertEqual(moa.merge_floors(db), ZERO)
+                self.assertEqual(dump(db), merged)
+                links = dict(db.execute("SELECT source_row_id, location_key FROM source_links WHERE source_release_id = ?",
+                                        (LEGACY,)))
+                points = {k: rest for k, *rest in db.execute("SELECT location_key, status, longitude, latitude FROM locations")}
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(links, {str(i): key(moa.building(query)) for i, query in enumerate(queries)})
+        for base in {moa.building(query) for query in queries}:
+            matched = {member_point(i, member[4]) for i, (query, member) in enumerate(zip(queries, members))
+                       if moa.building(query) == base and member[4] == "matched"}
+            status, longitude, latitude = points[key(base)]
+            # A building is matched exactly when one of its rows was, and keeps one of their points.
+            self.assertEqual(status == "matched", bool(matched))
+            if matched:
+                self.assertIn((longitude, latitude), matched)
 
 
 if __name__ == "__main__":

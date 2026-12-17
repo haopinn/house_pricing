@@ -7,10 +7,11 @@ from types import SimpleNamespace
 import duckdb
 import polars as pl
 import pytest
+from hypothesis import given, settings, strategies as st
 from shapely import box
 
 from app import chart_regions
-from app.analysis_query import DEAL_SCHEMA, EXCLUDED_SCHEMA, MEMBER_SCHEMA, POINT_SCHEMA, DealBook, open_connection
+from app.analysis_query import DEAL_SCHEMA, EXCLUDED_SCHEMA, MEMBER_SCHEMA, MIN_SAMPLE_N, POINT_SCHEMA, DealBook, open_connection
 from app.chart_regions import complete_years, district_metrics, grid_metrics
 
 TODAY = date(2026, 12, 13)
@@ -85,6 +86,15 @@ def test_nineteen_deals_are_excluded_and_twenty_are_kept():
     assert [(r["county"], r["town"]) for r in records] == [("臺北市", "大安區")]
     assert exclusions == [{"county": "臺北市", "town": "信義區", "reason": "insufficient_sample",
                            "counts": {"n_start": 19, "n_end": 19, "n_rent": 19}}]
+
+
+@settings(max_examples=40, deadline=None)
+@given(st.integers(1, 40))
+def test_a_region_is_kept_exactly_when_every_series_reaches_the_minimum_sample(n):
+    con = connect(sale("臺北市", "信義區", 2023, 100, n), sale("臺北市", "信義區", 2025, 121, n),
+                  sale("臺北市", "信義區", 2025, 0.1, n, kind="rent"))
+    records, _exclusions, _sql = metrics(con)
+    assert bool(records) == (n >= MIN_SAMPLE_N)
 
 
 def test_a_region_with_no_rent_is_excluded_for_lack_of_rent_sample():

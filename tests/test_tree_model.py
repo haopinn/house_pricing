@@ -7,6 +7,7 @@ from datetime import date, timedelta
 import numpy as np
 import polars as pl
 import pytest
+from hypothesis import given, settings, strategies as st
 
 from scripts.tree_model import KINDS, TREES, evaluate_trees, export, fit, predict_log, train
 
@@ -135,3 +136,26 @@ def test_unknown_places_kinds_and_missing_values_are_refused(mixed):
     assert math.isfinite(predict_log(model, target(town="內湖區"))[0]) and math.isfinite(predict_log(model, target(kind="rent"))[0])
     with pytest.raises(ValueError):
         predict_log(model, target(kind="rent", town="內湖區"))
+
+
+@settings(max_examples=25, deadline=None)
+@given(st.integers(0, 2**32 - 1), st.floats(0.0, 0.6), st.integers(1, 40))
+def test_exported_trees_match_scikit_learn_for_any_seed_missingness_and_size(seed, missing, trees):
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(400, 5))
+    X[rng.random(X.shape) < missing] = np.nan
+    y = np.where(np.isnan(X[:, 0]), 2.0, np.nan_to_num(X[:, 0])) + np.nan_to_num(X[:, 1]) ** 2 + rng.normal(0, 0.1, 400)
+    estimator = train(X, y, trees)
+    fresh = rng.normal(scale=3, size=(200, 5))
+    fresh[rng.random(fresh.shape) < missing] = np.nan
+    fresh[0], fresh[1], fresh[2] = np.nan, 1e12, -1e12
+    for sample in (X, fresh):
+        assert evaluate_trees(saved(export(estimator)), sample) == pytest.approx(estimator.predict(sample), abs=1e-9)
+
+
+# Found by this property: Polars ranks NaN above every number, so a NaN area once passed the `area <= 0` check.
+@settings(max_examples=30, deadline=None)
+@given(area=st.one_of(st.floats(max_value=0.0, allow_nan=False), st.just(math.nan)))
+def test_a_nonpositive_or_missing_area_is_refused_for_any_value(mixed, area):
+    with pytest.raises(ValueError):
+        predict_log(mixed, target(area_ping=area))

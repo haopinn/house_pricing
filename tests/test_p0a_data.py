@@ -1,10 +1,12 @@
 import json
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 import polars as pl
 import pytest
+from hypothesis import given, settings, strategies as st
 
 from scripts.p0a_data import FILES, digest, load_slice, pin, summarize
 
@@ -112,3 +114,50 @@ def test_pin_immutable_private_snapshot(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         pin(tmp_path / 'state', path, 'r')
     db.close()
+
+
+
+
+
+
+
+
+def row_orders(n):
+    # identity and reversal are the boundary orders; the rest are random
+    return st.one_of(st.just(list(range(n))), st.just(list(range(n))[::-1]), st.permutations(list(range(n))))
+
+
+@settings(deadline=None, max_examples=20)
+@given(st.data())
+def test_row_order_never_changes_the_summary(data):
+    with tempfile.TemporaryDirectory() as tmp:
+        main, snapshot = fixture(Path(tmp))
+        expected = summarize(main, snapshot, 'r')
+        rows = pl.read_parquet(main)
+        geo_path = snapshot / 'geocodes.parquet'
+        geo = pl.read_parquet(geo_path)
+        main_order = data.draw(row_orders(rows.height))
+        geo_order = data.draw(row_orders(geo.height))
+        pl.concat([rows.slice(i, 1) for i in main_order]).write_parquet(main)
+        pl.concat([geo.slice(i, 1) for i in geo_order]).write_parquet(geo_path)
+        refresh(snapshot)
+        actual = summarize(main, snapshot, 'r')
+    # The file hashes in the result describe the rewritten bytes, so they differ by design.
+    file_hashes = {'main_sha256', 'geocode_snapshot'}
+    assert {k: v for k, v in actual.items() if k not in file_hashes} == \
+        {k: v for k, v in expected.items() if k not in file_hashes}
+
+
+@settings(deadline=None, max_examples=20)
+@given(st.data())
+def test_any_duplicate_key_is_refused(data):
+    with tempfile.TemporaryDirectory() as tmp:
+        main, snapshot = fixture(Path(tmp))
+        table = data.draw(st.sampled_from(['main', 'geo']))
+        path = main if table == 'main' else snapshot / 'geocodes.parquet'
+        rows = pl.read_parquet(path)
+        index = data.draw(st.one_of(st.sampled_from([0, rows.height - 1]), st.integers(0, rows.height - 1)))
+        pl.concat([rows, rows.slice(index, 1)]).write_parquet(path)
+        refresh(snapshot)
+        with pytest.raises(ValueError, match='Duplicate keys'):
+            summarize(main, snapshot, 'r')

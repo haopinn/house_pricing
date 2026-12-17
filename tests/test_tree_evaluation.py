@@ -11,6 +11,7 @@ from zipfile import ZipFile
 import numpy as np
 import polars as pl
 import pytest
+from hypothesis import given, settings, strategies as st
 
 from scripts import tree_model
 from scripts.hedonic_model import load_hedonic, save
@@ -420,3 +421,96 @@ def test_a_model_with_95_percent_intervals_has_its_own_schema(tmp_path, monkeypa
     assert hedonic_model.load_hedonic(stored()) is not None and hedonic_model.load_hedonic(stored(schema_version=1)) is not None
     assert hedonic_model.load_hedonic(stored(schema_version=3)) is None
     assert hedonic_model.load_hedonic(stored(kind="hedonic_ridge")) is None   # a Ridge file stays on schema 1
+
+
+# Hypothesis: the same protocol rules over random deals, not only the hand-made ones above.
+DAYS = st.dates(min_value=date(2017, 1, 1), max_value=date(2026, 12, 31))
+ORIGINS = st.dates(min_value=date(2025, 1, 1), max_value=date(2026, 6, 30))
+# Days from origin when a row becomes public. The cuts sit at -91 and -271, so those neighbourhoods are sampled often.
+OFFSETS = st.one_of(st.integers(-400, 120), st.integers(-95, -86), st.integers(-275, -266))
+ROWS = st.lists(st.tuples(st.sampled_from(("resale", "presale", "rent")), OFFSETS, st.integers(0, 60),
+                          st.booleans(), st.booleans()), max_size=60)
+COORD = st.one_of(st.floats(-1e6, 1e6, allow_nan=False, allow_infinity=False),
+                  st.integers(-4000, 4000).map(lambda k: k * 500.0))  # multiples of 500 land on the 2 km edges
+
+
+def public_rows(origin, rows):
+    """Rows as evaluation_frame makes them: public `offset` days from origin, never sooner than 90 days after signing."""
+    return pl.DataFrame([{"deal_id": i, "kind": kind, "trade_date": origin + timedelta(days=offset - 90 - lag),
+                          "available_on": origin + timedelta(days=offset),
+                          "age_years": 5.0 if has_age else None, "x": 1.0 if located else None}
+                         for i, (kind, offset, lag, has_age, located) in enumerate(rows)],
+                        schema={"deal_id": pl.Int64, "kind": pl.String, "trade_date": pl.Date, "available_on": pl.Date,
+                                "age_years": pl.Float64, "x": pl.Float64})
+
+
+@settings(max_examples=100, deadline=None)
+@given(DAYS, DAYS, DAYS)
+def test_a_deal_is_public_ninety_days_after_signing_or_at_its_first_release_if_later(trade, first, second):
+    data = book([deal(1, "信義區", "highrise", trade, 1000, 50)], ((1, "r2", "9"),))
+    frame = evaluation_frame(data, points([]), {"r1": first, "r2": second})
+    assert frame["available_on"].to_list() == [max(trade + timedelta(days=90), min(first, second))]
+
+
+@settings(max_examples=100, deadline=None)
+@given(ROWS, ORIGINS)
+def test_split_trains_only_on_public_deals_and_never_tests_a_deal_it_trained_on(rows, origin):
+    cut, end = origin - timedelta(days=91), origin + timedelta(days=180)
+    fit_rows, test = split(public_rows(origin, rows), origin, end)
+    assert all(day <= cut for day in fit_rows["available_on"].to_list())
+    assert all(origin <= day <= end for day in test["trade_date"].to_list())
+    assert all(kind == "presale" or (x is not None and age is not None)
+               for kind, x, age in test.select("kind", "x", "age_years").rows())
+    assert not set(fit_rows["deal_id"].to_list()) & set(test["deal_id"].to_list())
+
+
+@settings(max_examples=100, deadline=None)
+@given(ROWS, ORIGINS)
+def test_calibration_scores_only_deals_the_calibrator_never_saw(rows, origin):
+    cut = origin - timedelta(days=271)
+    fit_rows, calibration = calibration_split(public_rows(origin, rows), origin)
+    assert all(day <= cut for day in fit_rows["available_on"].to_list())
+    assert all(trade > cut and public <= origin for trade, public in calibration.select("trade_date", "available_on").rows())
+    assert not set(fit_rows["deal_id"].to_list()) & set(calibration["deal_id"].to_list())
+
+
+@settings(max_examples=200, deadline=None)
+@given(st.lists(st.floats(0, 1e9, allow_nan=False, allow_infinity=False), min_size=1, max_size=300))
+def test_p95_is_an_observed_error_that_at_least_95_percent_do_not_exceed(errors):
+    values = np.array(errors)
+    p95 = tree_model._p95(values)
+    assert p95 in errors and (values <= p95).mean() >= 0.95
+
+
+@settings(max_examples=100, deadline=None)
+@given(st.lists(st.tuples(st.floats(-3, 3, allow_nan=False), st.sampled_from(["臺東縣", "南投縣", "新北市"])),
+                min_size=1, max_size=400))
+def test_a_county_has_its_own_width_only_with_enough_calibration_deals(pairs):
+    residuals, counties = [r for r, _ in pairs], [c for _, c in pairs]
+    absolute = np.abs(np.array(residuals))
+    found = half_widths(residuals, counties)
+    assert found["default"] == pytest.approx(np.quantile(absolute, tree_model.QUANTILE))
+    thick = {c for c in set(counties) if counties.count(c) >= tree_model.MIN_COUNTY_CAL}
+    assert set(found["counties"]) == thick
+    for county in thick:
+        mask = np.array([c == county for c in counties])
+        assert found["counties"][county] == pytest.approx(np.quantile(absolute[mask], tree_model.QUANTILE))
+
+
+@settings(max_examples=100, deadline=None)
+@given(st.lists(st.tuples(COORD, COORD), min_size=1, max_size=80), st.lists(st.tuples(COORD, COORD), min_size=1, max_size=40))
+def test_a_two_kilometre_square_is_never_on_both_sides_for_any_coordinates(train_xy, test_xy):
+    def frame(points_xy, first_id):
+        return pl.DataFrame({"deal_id": list(range(first_id, first_id + len(points_xy))),
+                             "x": [x for x, _ in points_xy], "y": [y for _, y in points_xy]},
+                            schema={"deal_id": pl.Int64, "x": pl.Float64, "y": pl.Float64})
+
+    def squares(part):
+        return set(zip(np.floor(part["x"].to_numpy() / tree_model.BLOCK_M).tolist(),
+                       np.floor(part["y"].to_numpy() / tree_model.BLOCK_M).tolist()))
+
+    train, test = frame(train_xy, 0), frame(test_xy, 1000)
+    folds = list(block_folds(train, test))
+    assert sorted(i for _, held in folds for i in held["deal_id"].to_list()) == sorted(test["deal_id"].to_list())
+    for training, held in folds:
+        assert not squares(training) & squares(held)

@@ -73,10 +73,18 @@ DISTRICT = re.compile(rf"{HAN}+[區鄉鎮市]")
 PARCEL = re.compile(rf"({HAN}+段)([0-9]{{1,4}}(?:-[0-9]{{1,4}})?)(地號|號)?")
 ROAD_SECTION = re.compile(r"(?:路|街|大道)[一二三四五六七八九十廿百0-9]+段$")
 FLOOR = r"(?:地下)?[0-9一二三四五六七八九十百零〇]+[樓層](?:之[0-9]+)?"
+HAN_DIGITS = "〇一二三四五六七八九"
 HOUSE = re.compile(rf"{HAN}[\u3400-\u9fff0-9]*?[0-9]+(?:之[0-9]+)?號(?:之[0-9]+)?(?:{FLOOR})?")
 
 
+def section_numeral(match: re.Match) -> str:
+    tens, ones = divmod(int(match[2]), 10)
+    return match[1] + (HAN_DIGITS[tens] if tens > 1 else "") + ("十" if tens else "") + (HAN_DIGITS[ones] if ones else "") + "段"
+
+
 def building(query: str) -> str:
+    # 2段 and 二段 name one road section; the han spelling keys most existing MOA rows.
+    query = re.sub(r"(路|街|大道)([1-9][0-9]?)段", section_numeral, query)
     # A digit floor right after 號之N is ambiguous (之1+10樓 vs 之11+0樓); leave such queries whole.
     return re.sub(rf"(號(?:之[0-9]+(?![0-9]))?){FLOOR}$", r"\1", query)
 
@@ -648,7 +656,7 @@ def demote_out_of_district(db: sqlite3.Connection, sha: str, places: dict[str, t
 
 
 def merge_floors(db: sqlite3.Connection) -> dict[str, int]:
-    """Local only: fold floor-level address rows into one row per building; idempotent."""
+    """Local only: fold floor-level and digit-section (2段) address rows into one row per building; idempotent."""
     counts = {"floor_rows": 0, "bases_seeded": 0, "bases_pending": 0, "links_moved": 0}
     upsert = """INSERT INTO locations (location_key, method, query, status, longitude, latitude, checked_epoch, retries, priority)
         VALUES (?, 'address', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(location_key) DO UPDATE SET
@@ -738,7 +746,7 @@ def main(argv=None) -> int:
     mode.add_argument("--prioritize", action="store_true",
                       help="queue addresses behind eligible LVR transactions first (offline; stop the worker first)")
     mode.add_argument("--merge-floors", action="store_true",
-                      help="merge floor-level address rows into one row per building (offline; stop the worker first)")
+                      help="merge floor-level and 2段/二段 address rows into one row per building (offline; stop the worker first)")
     mode.add_argument("--demote-out-of-district", action="store_true",
                       help="mark matched addresses outside their own district as review (offline; stop the worker first)")
     mode.add_argument("--enqueue-rent", action="store_true",

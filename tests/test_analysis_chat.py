@@ -1,10 +1,13 @@
 """Acceptance tests for app.analysis_chat and POST /api/ask."""
+import copy
 import json
 import subprocess
 from datetime import date
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from hypothesis import settings, stateful, strategies as st
 from pydantic import ValidationError
 
 import app.llm as llm
@@ -279,3 +282,132 @@ def test_history_default_can_be_shortened_and_restored():
     assert first["query"]["months"] == third["query"]["months"] == "since_2017"
     assert "自 2017 年起" in first["answer"] and "近 12 個月" in second["answer"]
     assert section(third, "Generated SQL")["sql"][0]["params"]["start"] == "2017-01-01"
+
+
+# Analyses that answer with only a period and building types; budget and estimate need more inputs.
+ANALYSES = ["summary", "trend", "by_type", "total_hist", "vs_district", "age_price", "new_build"]
+REASONS = ["rent_trend", "other_place", "forecast", "out_of_scope"]
+PINS = [(LON, LAT), (LON + 0.01, LAT)]  # both inside the supported area; the second moves the pin
+QUESTION = "最近一年房價"
+MONTHS = st.one_of(st.sampled_from([1, 12, 60]), st.integers(min_value=1, max_value=60))
+TYPES = st.one_of(st.permutations(ALL), st.lists(st.sampled_from(ALL), min_size=1, max_size=6))  # shuffled, duplicates
+RADII = st.sampled_from([500, 1000])
+
+
+class ChatMachine(stateful.RuleBasedStateMachine):
+    """Random conversations on the real Conversation. Each rule scripts the patch the interpreter returns for its turn."""
+
+    threads = stateful.Bundle("threads")  # every thread id asked so far, including ones the store has since dropped
+
+    def __init__(self):
+        super().__init__()
+        self.mp = pytest.MonkeyPatch()
+        self.step = None  # what the interpreter returns or raises on the next turn
+        self.chat = Conversation(self.interpret, run_query, lambda: TODAY)
+        self.cap = None
+        self.order = []  # thread ids, least recently asked first
+        self.model = {}  # thread id -> {"query", "turn", "pin"}, for the threads the store still holds
+
+    def interpret(self, question, query):
+        if isinstance(self.step, Exception):
+            raise self.step
+        return self.step
+
+    @stateful.initialize(cap=st.sampled_from([2, 3]))
+    def set_cap(self, cap):
+        self.cap = cap
+        self.mp.setattr("app.analysis_chat.MAX_THREADS", cap)
+
+    def teardown(self):
+        self.mp.undo()
+
+    def fields(self, analysis):
+        """Strategy for one turn's patch; None keeps the saved value. Subclasses extend this, not the rules."""
+        return st.builds(patch, analysis=analysis, months=st.one_of(st.none(), MONTHS),
+                         building_types=st.one_of(st.none(), TYPES), radius_m=st.one_of(st.none(), RADII))
+
+    def expected_query(self, query, step):
+        """The named fields take their canonical value; every other field keeps the thread's previous value."""
+        expected = copy.deepcopy(query)
+        if step.analysis is not None:
+            expected["analysis"] = step.analysis
+        if step.months is not None:
+            expected["months"] = step.months
+        if step.building_types is not None:
+            expected["building_types"] = [t for t in ALL if t in step.building_types]
+        if step.radius_m is not None:
+            expected["radius_m"] = step.radius_m
+        return expected
+
+    def admit(self, thread):
+        # Mirrors the store: the asked thread becomes the most recent, and the least recent is dropped past the cap.
+        if thread in self.order:
+            self.order.remove(thread)
+        self.order.append(thread)
+        self.model.setdefault(thread, {"query": copy.deepcopy(DEFAULT_QUERY), "turn": 0, "pin": None})
+        while len(self.order) > self.cap:
+            del self.model[self.order.pop(0)]
+
+    def begin(self, thread, step):
+        self.admit(thread)
+        self.step = step
+        return copy.deepcopy(self.model[thread])
+
+    def answer(self, thread, step, pin):
+        before = self.begin(thread, step)
+        reply = self.chat.ask(thread, QUESTION, *pin)
+        query = self.expected_query(before["query"], step)
+        changed = [field for field in DEFAULT_QUERY if query[field] != before["query"][field]]
+        if before["pin"] is not None and before["pin"] != pin:
+            changed.append("pin")  # listed after the fields, whether or not a field also changed
+        assert reply["thread_id"] == thread and reply["status"] == "answered"
+        assert reply["query"] == query
+        assert reply["changed"] == changed
+        assert reply["turn"] == before["turn"] + 1
+        self.model[thread] = {"query": query, "turn": before["turn"] + 1, "pin": pin}
+
+    def unsupported(self, thread, step, pin):
+        before = self.begin(thread, step)
+        reply = self.chat.ask(thread, QUESTION, *pin)
+        assert reply["thread_id"] == thread and reply["status"] == "unsupported"
+        assert reply["query"] == before["query"] and reply["changed"] == []
+        assert reply["turn"] == before["turn"] + 1  # the store counts this turn, the query does not change
+        self.model[thread] = {"query": before["query"], "turn": before["turn"] + 1, "pin": pin}
+
+    def failed(self, thread, pin):
+        before = self.begin(thread, ChatFailure(504, "模型回應逾時。"))
+        with pytest.raises(ChatFailure):
+            self.chat.ask(thread, QUESTION, *pin)
+        assert self.model[thread] == before  # no query, turn or pin change; only recency moved
+
+    @stateful.rule(target=threads, data=st.data())
+    def start_thread(self, data):
+        step = data.draw(self.fields(st.sampled_from(ANALYSES)))
+        thread = uuid4().hex
+        self.answer(thread, step, data.draw(st.sampled_from(PINS)))
+        return thread
+
+    @stateful.rule(thread=threads, data=st.data())
+    def follow_up(self, thread, data):
+        known = self.model.get(thread)
+        # A thread the store dropped starts over, and a patch with no analysis would ask a question instead of answering.
+        if known is None or known["query"]["analysis"] is None:
+            analysis = st.sampled_from(ANALYSES)
+        else:
+            analysis = st.one_of(st.none(), st.sampled_from(ANALYSES))
+        step = data.draw(self.fields(analysis))
+        self.answer(thread, step, data.draw(st.sampled_from(PINS)))
+
+    @stateful.rule(thread=threads, data=st.data())
+    def unsupported_turn(self, thread, data):
+        step = data.draw(self.fields(st.one_of(st.none(), st.sampled_from(ANALYSES))))
+        step = step.model_copy(update={"intent": "unsupported", "reason": data.draw(st.sampled_from(REASONS))})
+        self.unsupported(thread, step, data.draw(st.sampled_from(PINS)))
+
+    @stateful.rule(thread=threads, data=st.data())
+    def failed_turn(self, thread, data):
+        self.failed(thread, data.draw(st.sampled_from(PINS)))
+
+
+TestChatStateMachine = ChatMachine.TestCase
+TestChatStateMachine.settings = settings(max_examples=30, stateful_step_count=8, deadline=None)

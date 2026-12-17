@@ -3,6 +3,7 @@ from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
+from hypothesis import given, settings, strategies as st
 
 import app.analysis_query as analysis_query
 import app.p0b as p0b
@@ -128,3 +129,35 @@ def test_live_overview_filters_pre_2017_and_unlocated_deals(live, monkeypatch):
     assert result["latest_trade_date"] == "2017-06-05"
     assert result["presale"]["years"][0]["mean"] == 75
     assert result["presale"]["latest_trade_date"] == "2017-04-03"
+
+
+# Overview: 1 km, from HISTORY_START through today. Chat: query(months="since_2017") maps to HISTORY_START through today.
+RADIUS = 1000
+SHARED_START = date(2017, 1, 1)
+AXIS_AND_OUTSIDE = [(1000, 0), (-1000, 0), (0, 1000), (0, -1000), (1001, 0), (-1001, 0), (0, 1001), (0, -1001)]
+OFFSET = st.one_of(st.sampled_from(AXIS_AND_OUTSIDE), st.tuples(st.integers(-1500, 1500), st.integers(-1500, 1500)))
+RESALE_DEAL = st.tuples(
+    st.one_of(st.sampled_from([SHARED_START, TODAY]), st.dates(min_value=SHARED_START, max_value=TODAY)),
+    st.sampled_from(["apartment", "midrise", "highrise"]),
+    st.integers(20, 200),
+    st.one_of(st.none(), OFFSET),  # None: a resale deal without a point
+)
+
+
+@settings(deadline=None, max_examples=25)
+@given(st.lists(RESALE_DEAL, max_size=30))
+def test_overview_and_chat_count_the_same_deals_for_any_book(rows):
+    deals = [deal(i, "信義區", kind, day, 1000, price) for i, (day, kind, price, _offset) in enumerate(rows, start=1)]
+    located = [("r1", str(i), X + offset[0], Y + offset[1])
+               for i, (_day, _kind, _price, offset) in enumerate(rows, start=1) if offset is not None]
+    inside = [day for day, _kind, _price, offset in rows
+              if offset is not None and offset[0] ** 2 + offset[1] ** 2 <= RADIUS ** 2 and SHARED_START <= day <= TODAY]
+    frame = book(deals, extra_members=())
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(analysis_query, "locate_pin", lambda boundary, lon, lat: PLACE if lon > 121 else None)
+        patch.setattr(analysis_query, "read_points", lambda state: (points(located), None))
+        patch.setattr(LiveAnalysis, "_book", lambda self, today: frame)
+        live = LiveAnalysis([], [], "unused", None)
+        overview_n = live.overview(121.5, 25.0, TODAY)["n"]
+    chat = analyze(frame, points(located), query(months="since_2017"), PLACE, TODAY)
+    assert overview_n == chat["scopes"]["nearby"]["n"] == len(inside)

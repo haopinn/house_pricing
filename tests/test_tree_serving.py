@@ -3,6 +3,7 @@ import json
 import math
 
 import pytest
+from hypothesis import given, settings, strategies as st
 
 from app.analysis_query import analyze
 from scripts.tree_model import KINDS, fit, predict_log
@@ -205,3 +206,26 @@ def test_a_thinly_tested_county_is_told_so():
 def test_the_model_version_is_in_the_evidence():
     reply, = chat(MODEL, {**WANTED, "kind": "rent"})
     assert section(reply, "Model Version")["items"][1]["value"] == "單一模型 fedcba654321（2026-12-10）"
+
+
+# Half widths in log space: the boundary values are drawn often, the rest are arbitrary floats in [0, 1.5].
+HALF = st.one_of(st.sampled_from([0.0, 0.05, 1.5]), st.floats(0.0, 1.5, allow_nan=False))
+
+
+@settings(deadline=None, max_examples=40)
+@given(widths=st.fixed_dictionaries({kind: st.tuples(HALF, HALF) for kind in ("resale", "rent", "presale")}))
+def test_interval_always_contains_the_estimate(widths):
+    for with_county_figure in (True, False):
+        # Without a county figure the default half applies to 臺北市 too.
+        model = {**MODEL, "half_width_log": {
+            kind: {"default": default, "counties": {"臺北市": county} if with_county_figure else {}}
+            for kind, (default, county) in widths.items()}}
+        for kind, (default, county) in widths.items():
+            half = county if with_county_figure else default
+            changes = {"age_years": None} if kind == "presale" else {}
+            e = run(model, kind=kind, **changes)["estimate"]
+            assert e is not None, kind
+            assert e["low"] <= e["price"] <= e["high"], (kind, half, e)
+            assert e["total_low"] <= e["total"] <= e["total_high"], (kind, half, e)
+            if half > 0.05:
+                assert e["low"] < e["high"], (kind, half, e)
