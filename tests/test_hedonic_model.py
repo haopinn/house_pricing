@@ -5,9 +5,11 @@ from datetime import date, timedelta
 
 import numpy as np
 import pytest
+from hypothesis import given, settings, strategies as st
 
 from app.analysis_query import analyze
-from scripts.hedonic_model import build, effects, fit, load_hedonic, predict_log, save, split
+from scripts.hedonic_model import (AVAILABLE_DAYS, CAL_DAYS, TEST_DAYS, build, effects, fit, load_hedonic, predict_log,
+                                   save, split)
 from test_analysis_chat import LAT, LON, patch, section, talk
 from test_analysis_query import PLACE, TODAY, X, Y, book, deal, points, query
 
@@ -177,3 +179,62 @@ def test_age_answer_adds_the_controlled_effect_when_a_model_is_loaded():
     assert "控制" in reply["answer"] and "-0.8%" in reply["answer"]
     assert section(reply, "Model Version")["items"][1]["value"] != "未使用"
     assert "控制" not in ask(None, deals, analysis="age_price")["answer"]
+
+
+PRICE_FACTOR = st.one_of(st.sampled_from([0.1, 10.0]), st.floats(0.1, 10.0).filter(lambda f: f != 1.0))
+RAISE_FACTOR = st.one_of(st.sampled_from([2.0, 10.0]), st.floats(2.0, 10.0))
+
+
+def _cal_start() -> date:
+    return AS_OF - timedelta(days=TEST_DAYS + CAL_DAYS)
+
+
+def _is_fit(row: dict, cal_start: date) -> bool:
+    return row["trade_date"] + timedelta(days=AVAILABLE_DAYS) <= cal_start
+
+
+def _ensure_row(rows: list[dict], day: date, wanted) -> list[dict]:
+    """Adds a copy of the first row dated `day` when no row satisfies `wanted`."""
+    if any(wanted(row) for row in rows):
+        return rows
+    return [*rows, {**rows[0], "trade_date": day}]
+
+
+@settings(deadline=None, max_examples=30)
+@given(data=st.data())
+def test_any_change_after_the_cutoff_leaves_the_model_unchanged(data):
+    cal_start = _cal_start()
+    window_start = cal_start - timedelta(days=AVAILABLE_DAYS)  # exclusive: traded, but not yet public
+
+    def in_window(row):
+        return window_start < row["trade_date"] <= cal_start
+
+    rows = _ensure_row(synthetic(), cal_start, in_window)
+    later = [i for i, row in enumerate(rows) if not _is_fit(row, cal_start)]
+    window = [i for i in later if in_window(rows[i])]
+    chosen = {data.draw(st.sampled_from(window))}
+    chosen |= set(data.draw(st.lists(st.sampled_from(later), unique=True, max_size=30)))
+    changed = list(rows)
+    for i in sorted(chosen):
+        factor = data.draw(PRICE_FACTOR)
+        changed[i] = {**rows[i], "price_wan_ping": rows[i]["price_wan_ping"] * factor}
+    assert fit(split(changed, AS_OF)[0]) == fit(split(rows, AS_OF)[0])
+
+
+@settings(deadline=None, max_examples=30)
+@given(data=st.data())
+def test_a_change_before_the_cutoff_changes_the_model(data):
+    cal_start = _cal_start()
+    last_public = cal_start - timedelta(days=AVAILABLE_DAYS)  # the last fit trade date
+
+    def is_last_public(row):
+        return row["trade_date"] == last_public
+
+    rows = _ensure_row(synthetic(), last_public, is_last_public)
+    fit_rows = [i for i, row in enumerate(rows) if _is_fit(row, cal_start)]
+    edge = [i for i in fit_rows if is_last_public(rows[i])]
+    i = data.draw(st.one_of(st.sampled_from(edge), st.sampled_from(fit_rows)))
+    factor = data.draw(RAISE_FACTOR)
+    changed = list(rows)
+    changed[i] = {**rows[i], "price_wan_ping": rows[i]["price_wan_ping"] * factor}
+    assert fit(split(changed, AS_OF)[0]) != fit(split(rows, AS_OF)[0])

@@ -1,11 +1,14 @@
 import contextlib
 import io
 import json
+import math
 import os
 import sqlite3
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
+from email.utils import format_datetime
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +17,8 @@ from unittest.mock import patch
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, build_opener
+
+from hypothesis import given, strategies as st
 
 from scripts import geocode_moa_parcels as moa
 from scripts import moa_http_transport as http
@@ -773,6 +778,24 @@ class HistoryParquetTests(unittest.TestCase):
         self.assertEqual(links.get_column("status").to_list().count("matched"), 2)
         self.assertEqual(links.get_column("status").to_list().count("no_match"), 1)
         self.assertEqual(links.get_column("status").to_list().count("invalid_input"), 2)
+
+
+HTTP_DATE = st.datetimes(datetime(1970, 1, 2), datetime(2100, 1, 1), timezones=st.just(timezone.utc))
+
+
+class RetryAtPropertyTests(unittest.TestCase):
+    @given(st.floats(0, 4e9), st.none() | st.text(max_size=40) | st.integers(0, 10**7).map(str), st.floats(0, 86400))
+    def test_retry_never_resumes_before_the_cooldown_or_the_requested_seconds(self, now, header, cooldown):
+        at = moa.retry_at(now, header, cooldown)
+        self.assertTrue(math.isfinite(at))
+        self.assertGreaterEqual(at, now + cooldown)
+        if header and header.isascii() and header.isdecimal():
+            self.assertGreaterEqual(at, now + float(header))
+
+    @given(st.floats(0, 4e9), HTTP_DATE, st.floats(0, 86400))
+    def test_retry_never_resumes_before_the_requested_http_date(self, now, day, cooldown):
+        at = moa.retry_at(now, format_datetime(day, usegmt=True), cooldown)
+        self.assertGreaterEqual(at, max(now + cooldown, day.replace(microsecond=0).timestamp()))
 
 
 if __name__ == "__main__":

@@ -2,14 +2,16 @@
 import json
 import sys
 import types
+from collections import Counter
 from contextlib import closing
 from datetime import date
 
 import pytest
+from hypothesis import given, settings, strategies as st
 from pydantic import ValidationError
 
 from app.analysis_query import open_connection
-from app.charts import ChartRequest, create_chart, parse_formula
+from app.charts import MAX_CONSTANT, NUMERIC, ChartRequest, _fields_in, create_chart, parse_formula
 from test_analysis_query import PLACE, TODAY, X, Y, book, deal, points, query
 from test_chart_regions import PLACE as REGION_PLACE, connect, sale
 
@@ -343,3 +345,52 @@ def test_fixed_charts_keep_small_nearby_samples(analysis):
     from test_analysis_query import run
     result = run(analysis=analysis)
     assert result["chart"]["scope"] == "nearby"
+
+
+# Hypothesis: histogram bookkeeping and formula parsing over random inputs.
+TOTALS = st.lists(st.integers(1, 3000), min_size=1, max_size=30)
+WIDTHS = st.sampled_from([250, 500, 1000])
+FORMULA_PARTS = st.sampled_from(["total_wan", "area_ping", "price_wan_ping", "rent_per_ping", "rooms", "bogus", "(", ")",
+                                 "+", "-", "*", "/", "**", "1", "2.5", "1e3", ";", "'", " "])
+
+
+def histogram(totals, width, **extra):
+    deals = [deal(i, "信義區", "highrise", RECENT, total, 50, 5.0) for i, total in enumerate(totals, 1)]
+    return build({"kind": "hist", "x": "total_wan", "bin_width": width, "scope": "district", **extra},
+                 data=book(deals, ()), located=points([]))
+
+
+@settings(max_examples=60, deadline=None)
+@given(TOTALS, WIDTHS)
+def test_histogram_puts_every_deal_in_one_left_closed_bin(totals, width):
+    result = histogram(totals, width)
+    assert result["n"] == len(totals)
+    assert {int(row["from"]) // width: row["n"] for row in result["rows"] if row["n"]} == dict(
+        Counter(total // width for total in totals))
+    assert all(row["to"] - row["from"] == width for row in result["rows"])
+
+
+@settings(max_examples=60, deadline=None)
+@given(TOTALS, WIDTHS)
+def test_percent_bars_sum_to_one_hundred_within_rounding(totals, width):
+    result = histogram(totals, width, percent=True)
+    assert sum(row["y"] for row in result["rows"]) == pytest.approx(100, abs=0.05 * len(result["rows"]) + 1e-6)
+
+
+def _constants(node):
+    if node[0] == "num":
+        yield node[1]
+    elif node[0] == "bin":
+        yield from _constants(node[2])
+        yield from _constants(node[3])
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.one_of(st.text(max_size=90), st.lists(FORMULA_PARTS, max_size=30).map("".join)))
+def test_formula_parser_yields_only_trees_over_registered_fields_and_constants(text):
+    try:
+        node = parse_formula(text, NUMERIC)
+    except ValueError:  # the only refusal the parser may raise
+        return
+    assert set(_fields_in(node)) <= set(NUMERIC)
+    assert all(value <= MAX_CONSTANT for value in _constants(node))

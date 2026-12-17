@@ -3,12 +3,15 @@ import io
 import json
 import tempfile
 import unittest
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 import polars as pl
+from hypothesis import given, settings, strategies as st
 
 from scripts import geocode_moa_locations as moa
 from scripts import moa_http_transport as http
@@ -565,3 +568,94 @@ class ServiceTests(unittest.TestCase):
         for path in (parquet, links_path, self.state):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.state.parent.stat().st_mode & 0o777, 0o700)
+
+
+# Hypothesis: the reply parser and the worker over random MOA behaviour, not only the replies above.
+JSON_VALUE = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.floats() | st.text(max_size=12),
+    lambda inner: st.lists(inner, max_size=3) | st.dictionaries(st.text(max_size=6), inner, max_size=3), max_leaves=8)
+PAYLOAD = st.fixed_dictionaries({}, optional={
+    "Status": st.sampled_from(["定位成功", "查無資料", "定位失敗"]) | JSON_VALUE,
+    "address": st.sampled_from([ADDRESS, ADDRESS.replace("4", "４"), SECOND]) | JSON_VALUE,
+    "wkid": st.just(4326) | JSON_VALUE, "x": st.floats(115, 128) | JSON_VALUE, "y": st.floats(18, 28) | JSON_VALUE,
+    "Method": JSON_VALUE, "ErrMsg": st.just(ADDRESS_LOOKUP_FAILED["ErrMsg"]) | JSON_VALUE,
+    "error": st.fixed_dictionaries({"code": st.sampled_from([498, "500", 400]) | JSON_VALUE}) | JSON_VALUE,
+})
+# Well-formed matches reach the identity check, which fully random payloads almost never do.
+MATCH = st.fixed_dictionaries({"Status": st.just("定位成功"), "address": st.sampled_from([ADDRESS, ADDRESS.replace("4", "４"), SECOND]),
+                               "wkid": st.just(4326), "x": st.floats(115, 128), "y": st.floats(18, 28)},
+                              optional={"Method": JSON_VALUE})
+BODY = st.one_of(st.binary(max_size=64), (PAYLOAD | MATCH).map(lambda payload: json.dumps(payload).encode()))
+# One MOA outcome per lookup, in call order; once used up, every lookup is a plain no-match.
+OUTCOMES = st.lists(st.sampled_from(["matched", "no_match", "review", "deferred", "throttled", "unknown", "fatal"]),
+                    max_size=30)
+FINAL = {"matched": "matched", "no_match": "no_match", "review": "review", "unknown": "unknown"}
+
+
+def outcome(name):
+    if name == "matched":
+        return "matched", 121.5, 25.0, "ESRI"
+    if name == "no_match":
+        return "no_match", None, None, None
+    raise {"review": moa.AddressReview("fixture"), "deferred": moa.SourceError("fixture", retryable=True),
+           "throttled": moa.SourceError("fixture", retryable=True, throttled=True),
+           "unknown": http.HttpFailure("fixture", retryable=True), "fatal": moa.SourceError("fixture")}[name]
+
+
+class PropertyTests(unittest.TestCase):
+    @settings(max_examples=500)
+    @given(BODY, st.sampled_from([200, 304, 408, 429, 498, 500, 503]) | st.integers(100, 599), st.none() | st.text(max_size=12))
+    def test_any_reply_is_a_known_outcome_or_a_source_error(self, body, status, retry_after):
+        try:
+            result, longitude, latitude, provider = moa.parse_address(http.HttpReply(status, body, retry_after), ADDRESS)
+        except moa.SourceError:
+            return
+        self.assertIn(result, {"matched", "no_match", "review"})
+        self.assertEqual(status, 200)
+        if result == "matched":
+            self.assertTrue(115 <= longitude <= 128 and 18 <= latitude <= 28)
+            self.assertEqual(moa.normalize_address(json.loads(body)["address"]), ADDRESS)
+        else:
+            self.assertEqual((longitude, latitude, provider), (None, None, None))
+
+    @given(st.integers(315532800, 4102444800))  # 1980 to 2100: Asia/Taipei stays UTC+8 throughout
+    def test_quota_day_is_the_asia_taipei_calendar_day(self, epoch):
+        taipei = datetime.fromtimestamp(epoch, ZoneInfo("Asia/Taipei")).date()
+        self.assertEqual(moa.quota_day(epoch), (taipei - date(1970, 1, 1)).days)
+
+    @settings(max_examples=60, deadline=None)
+    @given(st.integers(1, 5), st.integers(1, 3), OUTCOMES)
+    def test_any_outcome_sequence_keeps_quota_and_row_states_consistent(self, count, cap, outcomes):
+        addresses = [f"臺北市中山區樣本路{i}號" for i in range(1, count + 1)]
+        queue, calls, clock = iter(outcomes), [], Clock()
+
+        def lookup(kind, address):
+            name = next(queue, "no_match")
+            calls.append((address, name))
+            return outcome(name)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with moa.open_writer(root / "state" / "state.sqlite3") as db:
+                moa.prepare(db, [write_main(root, "a", [(str(i), address) for i, address in enumerate(addresses)])])
+                try:
+                    drained = moa.run_queue(db, lookup, cap=cap, interval=3, wait=clock.wait, clock=clock)
+                except (moa.SourceError, http.HttpFailure):
+                    drained = None  # a non-retryable failure stops the worker after its checkpoint
+                usage = [attempts for (attempts,) in db.execute("SELECT attempts FROM daily_usage")]
+                rows = {query: (status, retries) for query, status, retries in
+                        db.execute("SELECT query, status, retries FROM locations")}
+        # Each request is debited before it is sent, and no Asia/Taipei day goes over the cap.
+        self.assertEqual(sum(usage), len(calls))
+        self.assertLessEqual(max(usage, default=0), cap)
+        self.assertEqual(drained, None if calls and calls[-1][1] == "fatal" else True)
+        for address in addresses:
+            seen = [name for called, name in calls if called == address]
+            status, retries = rows[address]
+            self.assertLessEqual(retries, moa.MAX_RETRIES)
+            # A row is asked again only after a retryable outcome.
+            self.assertTrue(all(name in ("deferred", "throttled") for name in seen[:-1]))
+            expected = FINAL.get(seen[-1], "pending") if seen else "pending"
+            if seen and seen.count("deferred") >= moa.MAX_RETRIES:
+                expected = "unknown"
+            self.assertEqual(status, expected)

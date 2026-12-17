@@ -5,13 +5,15 @@ import sqlite3
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 
 import polars as pl
 import pytest
+from hypothesis import given, settings, strategies as st
 from pyproj import Transformer
 
-from app.analysis_query import DEAL_SCHEMA, EXCLUDED_SCHEMA, DealBook, analyze, load_book, locate_pin, open_connection, read_points
+from app.analysis_query import (DEAL_SCHEMA, EXCLUDED_SCHEMA, MIN_MEDIAN_N, MIN_SAMPLE_N, DealBook, analyze, load_book,
+                                locate_pin, open_connection, read_points)
 from scripts.moa_villages import BuildError, load_boundary
 from scripts.pin_valuation_data import BUILDING_TYPES, COUNTIES, SPECIAL_NOTES, _resale_candidates
 from test_p0b_data import P_NONE, P_V1, boundary, wgs
@@ -400,3 +402,94 @@ def test_official_historical_presale_uses_contract_and_excludes_transfer_proxy(t
         ("presale", date(2017, 2, 1), 50.0)
     ]
     assert loaded.members["row_id"].to_list() == ["b:1"]
+
+
+# Property tests. Expected values are counted in Python from the generated rows, never from the code under test.
+RADII = [100, 500, 1000, 1500]
+MONTHS = [1, 3, 6, 12, 24, 60]
+OTHER_TOWN = "大安區"
+AXIS_EDGES = [(sign * r, 0) for r in RADII for sign in (1, -1)] + [(0, sign * r) for r in RADII for sign in (1, -1)]  # exactly on a circle
+
+
+def window_start(months: int) -> date:
+    index = TODAY.year * 12 + TODAY.month - 1 - months
+    return date(index // 12, index % 12 + 1, TODAY.day)  # TODAY is the 10th, so this day exists in every month
+
+
+BOUNDARY_DAYS = [edge for m in MONTHS for edge in (window_start(m), window_start(m) - timedelta(days=1))] + [
+    TODAY, TODAY + timedelta(days=1)]
+DAYS = st.one_of(st.sampled_from(BOUNDARY_DAYS), st.dates(date(2024, 1, 1), date(2027, 6, 30)))
+POINT = st.one_of(st.none(), st.tuples(st.integers(-1500, 1500), st.integers(-1500, 1500)), st.sampled_from(AXIS_EDGES))
+ROW = st.fixed_dictionaries({
+    "town": st.sampled_from([PLACE["town"], OTHER_TOWN]), "btype": st.sampled_from(ALL), "day": DAYS,
+    "offset": POINT, "price": st.integers(20, 120).map(float)})
+BOOK_ROWS = st.lists(ROW, min_size=2, max_size=40)
+
+
+def make_book(rows):
+    deals = [deal(i, r["town"], r["btype"], r["day"], 1000, r["price"]) for i, r in enumerate(rows, start=1)]
+    located = [("r1", str(i), X + r["offset"][0], Y + r["offset"][1])
+               for i, r in enumerate(rows, start=1) if r["offset"] is not None]
+    return book(deals, extra_members=()), points(located)
+
+
+def expected_n(rows, radius, months, types):
+    dated = [r for r in rows if window_start(months) <= r["day"] <= TODAY and r["btype"] in types]
+    nearby = [r for r in dated if r["offset"] is not None and r["offset"][0] ** 2 + r["offset"][1] ** 2 <= radius ** 2]
+    district = [r for r in dated if r["town"] == PLACE["town"]]
+    return {"nearby": len(nearby), "district": len(district)}
+
+
+@settings(deadline=None, max_examples=40)
+@given(rows=BOOK_ROWS, radius=st.sampled_from(RADII), months=st.sampled_from(MONTHS),
+       types=st.lists(st.sampled_from(ALL), min_size=1, unique=True))
+def test_any_book_replays_every_displayed_number(rows, radius, months, types):
+    data, located = make_book(rows)
+    result = analyze(data, located, query(radius_m=radius, months=months, building_types=types), PLACE, TODAY)
+    expected = expected_n(rows, radius, months, types)
+    assert {scope: result["scopes"][scope]["n"] for scope in ("nearby", "district")} == expected
+    entry = result["sql"][0]
+    assert entry["name"] == "summary"
+    with closing(open_connection(data, located)) as con:
+        replayed = {row[0]: row[1] for row in con.execute(entry["sql"], entry["params"]).fetchall()}
+    assert replayed == expected
+
+
+@settings(deadline=None, max_examples=40)
+@given(rows=BOOK_ROWS, draws=st.data())
+def test_narrowing_a_filter_never_adds_deals(rows, draws):
+    data, located = make_book(rows)
+    wide_radius = draws.draw(st.sampled_from(RADII))
+    narrow_radius = draws.draw(st.sampled_from([r for r in RADII if r <= wide_radius]))
+    wide_months = draws.draw(st.sampled_from(MONTHS))
+    narrow_months = draws.draw(st.sampled_from([m for m in MONTHS if m <= wide_months]))
+    wide_types = draws.draw(st.lists(st.sampled_from(ALL), min_size=1, unique=True))
+    narrow_types = draws.draw(st.lists(st.sampled_from(wide_types), min_size=1, unique=True))
+    wide = analyze(data, located, query(radius_m=wide_radius, months=wide_months, building_types=wide_types),
+                   PLACE, TODAY)
+    narrow = analyze(data, located, query(radius_m=narrow_radius, months=narrow_months, building_types=narrow_types),
+                     PLACE, TODAY)
+    for scope in ("nearby", "district"):
+        assert narrow["scopes"][scope]["n"] <= wide["scopes"][scope]["n"], scope
+
+
+QUARTER_DAYS = {"2025-Q4": date(2025, 10, 5), "2026-Q3": date(2026, 8, 5)}  # both inside the 60-month window
+
+
+@settings(deadline=None, max_examples=40)
+@given(total=st.one_of(st.sampled_from([18, 19, 20, 21, 22]), st.integers(1, 40)), draws=st.data())
+def test_a_median_is_shown_exactly_when_the_sample_is_large_enough(total, draws):
+    split = draws.draw(st.integers(0, total))  # deals in 2025-Q4; the rest are in 2026-Q3
+    days = [QUARTER_DAYS["2025-Q4"]] * split + [QUARTER_DAYS["2026-Q3"]] * (total - split)
+    deals = [deal(i, PLACE["town"], "highrise", day, 1000, float(50 + i)) for i, day in enumerate(days, start=1)]
+    district_book = book(deals, extra_members=())
+    summary = analyze(district_book, points([]), query(months=60), PLACE, TODAY)["scopes"]["district"]
+    assert summary["n"] == total
+    assert (summary["flag"] == "樣本不足") == (total < MIN_SAMPLE_N)
+    assert (summary["median"] is None) == (total < MIN_MEDIAN_N)
+    trend = analyze(district_book, points([]), query(analysis="trend", months=60), PLACE, TODAY)["chart"]
+    series = next(s for s in trend["series"] if s["scope"] == "district")
+    counts = dict(zip(trend["x"], series["n"]))
+    assert counts["2025-Q4"] == split and counts["2026-Q3"] == total - split
+    for label, value in zip(trend["x"], series["values"]):
+        assert (value is None) == (counts[label] < MIN_MEDIAN_N), label

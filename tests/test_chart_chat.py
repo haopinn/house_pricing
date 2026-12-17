@@ -2,10 +2,12 @@
 import re
 
 import pytest
+from hypothesis import settings, stateful, strategies as st
 
 from app.charts import ChartRequest
-from app.analysis_chat import ChartPatch, DEFAULT_QUERY, Patch, chart_answer, chart_problem, evidence, merge, merge_chart
-from test_analysis_chat import LAT, LON, patch, section, talk
+from app.analysis_chat import (HIST_DROPS, SCATTER_DROPS, ChartPatch, DEFAULT_QUERY, Patch, chart_answer, chart_problem,
+                               evidence, merge, merge_chart)
+from test_analysis_chat import LAT, LON, MONTHS, PINS, QUESTION, ChatMachine, patch, section, talk
 
 LINE = {"kind": "line", "x": "time", "y": "price_wan_ping", "scope": "district"}
 
@@ -267,3 +269,159 @@ def test_radius_after_county_comparison_keeps_metrics_and_uses_local_grid(monkey
     assert items_of(sections, "Spatial Scope")["半徑"] == "1 公里"
     smaller = chat.ask(nearby["thread_id"], "再縮小到五百公尺", LON, LAT)
     assert smaller["chart"]["n"] == 1 and smaller["chart"]["rows"][0]["selected"]
+
+
+LINE_Y = ["price_wan_ping", "total_wan"]
+LINE_COLORS = ["building_type", "county", "town", "scope", "none"]
+BAR_AXES = ["building_type", "town", "time", "scope"]
+HIST_AXES = ["total_wan", "age_years", "area_ping", "rooms"]  # each has a default bin width
+SCATTER_AXES = ["area_ping", "total_wan", "price_wan_ping", "age_years"]
+STATS = ["median", "mean", "p25", "p75"]  # not count: it drops y, which the model does not track
+GRAINS = ["year", "quarter", "auto"]
+SCOPES = ["nearby", "district"]  # county and mainland need the regional fields, which these rules leave out
+BIN_WIDTHS = [500, 1000]
+# Each is refused by ChartRequest whatever the thread inherited: a line or bars chart needs a time or category x,
+# a histogram and a scatter need numeric axes.
+INVALID_CHARTS = [{"kind": "line", "x": x, "y": "price_wan_ping"}
+                  for x in ("age_years", "total_wan", "area_ping", "rooms", "building_type", "town", "scope")] + [
+    {"kind": "bars", "x": "age_years", "y": "price_wan_ping"},
+    {"kind": "hist", "x": "time"},
+    {"kind": "scatter", "x": "time", "y": "price_wan_ping"},
+]
+
+
+def optional(options):
+    return st.one_of(st.none(), st.sampled_from(options))
+
+
+def without_none(**fields):
+    return {k: v for k, v in fields.items() if v is not None}
+
+
+def line_spec(y, stat, grain, color, scope):
+    return without_none(kind="line", x="time", y=y, stat=stat, grain=grain, color=color, scope=scope)
+
+
+def bars_spec(x, y, stat, grain, scope):
+    # color is always "none": x=scope cannot be colored, and an inherited color would make that chart invalid
+    return without_none(kind="bars", x=x, y=y, color="none", stat=stat, scope=scope,
+                        grain=grain if x == "time" else None)  # grain is only valid on a time axis
+
+
+def hist_spec(x, bin_width, percent, scope):
+    return without_none(kind="hist", x=x, bin_width=bin_width, percent=percent, scope=scope)
+
+
+def scatter_spec(x, y, color, scope):
+    return without_none(kind="scatter", x=x, y=y, color=color, scope=scope)
+
+
+# Full chart specs name every field their kind needs, so they are valid whatever the thread inherited.
+FULL_CHARTS = st.one_of(
+    st.builds(line_spec, st.sampled_from(LINE_Y), optional(STATS), optional(GRAINS), optional(LINE_COLORS),
+              optional(SCOPES)),
+    st.builds(bars_spec, st.sampled_from(BAR_AXES), st.sampled_from(LINE_Y), optional(STATS), optional(GRAINS),
+              optional(SCOPES)),
+    st.builds(hist_spec, st.sampled_from(HIST_AXES), optional(BIN_WIDTHS), optional([True, False]), optional(SCOPES)),
+    st.builds(scatter_spec, st.sampled_from(SCATTER_AXES), st.sampled_from(SCATTER_AXES),
+              st.sampled_from(["none", "building_type", "county", "town"]), optional(SCOPES)),
+)
+
+
+def partial_specs(saved: dict) -> list[dict]:
+    """Chart fields that keep the saved kind. Each one is valid on the saved chart."""
+    specs = [{"scope": s} for s in SCOPES]
+    kind = saved["kind"]
+    if kind == "line":
+        specs += [{"y": y} for y in LINE_Y] + [{"stat": s} for s in STATS] + [{"grain": g} for g in GRAINS]
+        specs += [{"color": c} for c in LINE_COLORS]
+    elif kind == "bars":
+        specs += [{"x": x} for x in BAR_AXES] + [{"y": y} for y in LINE_Y] + [{"stat": s} for s in STATS]
+        if saved.get("x") == "time":  # grain is refused on a category axis
+            specs += [{"grain": g} for g in GRAINS]
+    elif kind == "hist":
+        specs += [{"x": x} for x in HIST_AXES] + [{"bin_width": w} for w in BIN_WIDTHS]
+        specs += [{"percent": True}, {"percent": False}]
+    else:  # scatter
+        specs += [{"x": x} for x in SCATTER_AXES] + [{"y": y} for y in SCATTER_AXES]
+        specs += [{"color": c} for c in ("none", "building_type", "county", "town")]
+    return specs
+
+
+def with_chart(step: Patch, chart: dict | None) -> Patch:
+    return step if chart is None else step.model_copy(update={"chart": ChartPatch(**chart)})
+
+
+def expected_chart(old: dict, named: dict) -> dict:
+    """The chart after a turn that names `named`: inherited fields minus the kind-switch drops, named fields laid over."""
+    removed = {"color"} if named.get("color") == "none" else set()  # "none" removes the saved color
+    new = {k: v for k, v in named.items() if k not in removed}
+    inherited = {k: v for k, v in old.items() if k not in new and k not in removed}
+    kind = new.get("kind", old.get("kind"))
+    drops: set[str] = set()
+    if kind != old.get("kind"):
+        if kind == "hist":
+            drops |= set(HIST_DROPS)
+        if kind == "scatter":
+            drops |= set(SCATTER_DROPS)
+        if old.get("kind") == "hist":  # leaving a histogram
+            drops |= {"bin_width", "percent"}
+        if old.get("kind") == "line" and inherited.get("color") == "scope":  # scope colors belong to a line
+            drops.add("color")
+    merged = {**{k: v for k, v in inherited.items() if k not in drops}, **new}
+    if "grain" not in new and merged.get("x") != "time":  # grain only applies to a time axis
+        merged.pop("grain", None)
+    return merged
+
+
+class ChartMachine(ChatMachine):
+    """Chart turns on the pin chat. The model also tracks the chart field and the rules that act on it."""
+
+    def fields(self, analysis, chart=None):
+        if chart is None:
+            return super().fields(analysis)
+        return st.builds(with_chart, super().fields(analysis), chart)
+
+    def expected_query(self, query, step):
+        expected = super().expected_query(query, step)
+        if expected["analysis"] != "chart":  # a saved chart is cleared when the analysis moves elsewhere
+            expected["chart"] = None
+            return expected
+        named = {} if step.chart is None else step.chart.model_dump(exclude_none=True)
+        if step.radius_m is not None:  # a named radius moves the chart to nearby, even when the value is unchanged
+            named = {"scope": "nearby", **named}
+        if named:
+            expected["chart"] = expected_chart(query["chart"] or {}, named)
+        return expected
+
+    @stateful.rule(thread=ChatMachine.threads, data=st.data())
+    def chart_turn(self, thread, data):
+        known = self.model.get(thread)
+        saved = known["query"]["chart"] if known is not None else None
+        # A partial chart needs a saved kind to inherit from; otherwise the chart must name everything it needs.
+        options = [FULL_CHARTS]
+        if saved is not None:
+            options += [st.sampled_from(partial_specs(saved)), st.none()]  # none: this turn changes only the months
+        step = data.draw(self.fields(st.just("chart"), chart=st.one_of(*options)))
+        self.answer(thread, step, data.draw(st.sampled_from(PINS)))
+
+    @stateful.precondition(lambda self: any(known["query"]["analysis"] == "chart" for known in self.model.values()))
+    @stateful.rule(data=st.data())
+    def invalid_chart_turn(self, data):
+        chart_threads = [thread for thread, known in self.model.items() if known["query"]["analysis"] == "chart"]
+        thread = data.draw(st.sampled_from(chart_threads))
+        step = patch(analysis="chart", chart=data.draw(st.sampled_from(INVALID_CHARTS)),
+                     months=data.draw(st.one_of(st.none(), MONTHS)))
+        pin = data.draw(st.sampled_from(PINS))
+        before = self.begin(thread, step)
+        reply = self.chat.ask(thread, QUESTION, *pin)
+        assert reply["thread_id"] == thread and reply["status"] == "clarify"
+        assert reply["query"] == before["query"] and reply["changed"] == []
+        assert reply["turn"] == before["turn"] + 1 and reply["chart"] == {"kind": "none"}
+        # Production keeps the saved query and counts the turn. The new pin is kept as well, but a refused turn
+        # reports changed == [], so the pin move is not listed for it.
+        self.model[thread] = {"query": before["query"], "turn": before["turn"] + 1, "pin": pin}
+
+
+TestChartStateMachine = ChartMachine.TestCase
+TestChartStateMachine.settings = settings(max_examples=30, stateful_step_count=8, deadline=None)

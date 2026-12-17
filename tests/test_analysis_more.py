@@ -1,8 +1,11 @@
 """Acceptance tests for the remaining analyses: building types, totals, district comparison, age, new builds."""
+import math
+from collections import Counter
 from contextlib import closing
 from datetime import date
 
 import pytest
+from hypothesis import given, settings, strategies as st
 
 from app.analysis_query import analyze, open_connection
 from test_analysis_chat import LAT, LON, patch, section, talk
@@ -195,3 +198,112 @@ def test_presale_is_explained_in_the_answer_and_the_evidence():
     assert "臺北市信義區預售屋" in second["answer"] and "預售屋按簽約日計。" in second["answer"]
     quiet = answer([("highrise", RECENT, 1000, 50, 5.0)] * 30, analysis="trend")
     assert "預售屋" not in quiet["answer"]
+
+
+# Totals on and around the 500 bin edges, the 5000 cap, and large values.
+TOTALS = st.one_of(
+    st.integers(min_value=0, max_value=12_000),
+    st.integers(min_value=0, max_value=30).map(lambda k: 500 * k),
+    st.builds(lambda k, gap: 500 * k + gap, st.integers(min_value=1, max_value=30), st.sampled_from([-1.0, -0.001, 0.0])),
+    st.sampled_from([4999, 5000, 5000.5, 5499.5, 10**6, 10**9]),
+)
+
+
+@settings(deadline=None, max_examples=40)
+@given(totals=st.lists(TOTALS, min_size=1, max_size=40), located=st.booleans())
+def test_any_totals_fill_half_open_capped_bins(totals, located):
+    specs = [("highrise", RECENT, total, 50, 5.0) for total in totals]
+    chart = run(specs, {i: 100 for i in range(len(totals))} if located else None, analysis="total_hist")["chart"]
+    assert chart["kind"] == "hist" and chart["scope"] == ("nearby" if located else "district")
+    expected = Counter(min(math.floor(total / 500), 10) for total in totals)
+    bins = chart["bins"]
+    assert [b["n"] for b in bins] == [expected[i] for i in range(11)]
+    assert sum(b["n"] for b in bins) == len(totals)
+    assert [(b["from"], b["to"]) for b in bins] == [(500 * i, 500 * (i + 1) if i < 10 else None) for i in range(11)]
+
+
+# budget needs budget_wan, estimate needs area and age, chart needs a spec: these are left out.
+ANSWERS_WITHOUT_INPUTS = ["summary", "trend", "by_type", "total_hist", "vs_district", "age_price", "new_build"]
+TYPE_OF_LABEL = {"公寓": "apartment", "華廈": "midrise", "住宅大樓": "highrise"}
+SPECS = st.tuples(
+    st.sampled_from(["apartment", "midrise", "highrise"]),
+    st.sampled_from([RECENT, PREVIOUS, date(2025, 12, 9), date(2025, 12, 10), date(2026, 12, 1), date(2024, 1, 1)]),
+    TOTALS,
+    st.integers(min_value=10, max_value=200).map(float),
+    st.one_of(st.none(), st.sampled_from([0.0, 2.0, 2.5, 5.0]), st.floats(min_value=0, max_value=60, allow_nan=False)),
+)
+# Metres from the pin; 1000 is the radius edge (inclusive).
+METRES = st.one_of(st.none(), st.sampled_from([0, 500, 999, 1000, 1001]), st.integers(min_value=0, max_value=3000))
+SPLIT = date(2025, 12, 10)  # new_build's previous/recent split: TODAY minus 12 months
+
+
+def window_start(analysis: str) -> date:
+    years = 2 if analysis == "new_build" else 1  # new_build always looks back 24 months
+    return date(TODAY.year - years, TODAY.month, TODAY.day)
+
+
+def assert_replay_matches(result, name, rows, expect):
+    """Each replayed SQL entry must give the counts the result displays; `expect` holds independent counts."""
+    chart = result["chart"]
+    if name == "summary":
+        assert {scope: n for scope, n, *_ in rows} == expect["n"]
+        assert {scope: result["scopes"][scope]["n"] for scope in expect["n"]} == expect["n"]
+    elif name == "presale":
+        assert all(n == 0 for _scope, n, *_ in rows)
+        assert all(result["presale"][scope]["n"] == n for scope, n, *_ in rows)
+        assert result["missing_age"] == rows[0][3] == expect["missing_age"]
+        assert result["excluded"] == rows[0][4] == 0
+    elif name == "trend" and chart["kind"] == "line":
+        found = {(scope, label): n for scope, label, n, _median in rows}
+        for series in chart["series"]:
+            if series["scope"] != "presale":
+                assert series["n"] == [found.get((series["scope"], q), 0) for q in chart["x"]]
+    elif name == "trend_presale" and chart["kind"] == "line":
+        found = {label: n for label, n, _median in rows}
+        for series in chart["series"]:
+            if series["scope"] == "presale":
+                assert series["n"] == [found.get(q, 0) for q in chart["x"]]
+    elif name == "by_type" and chart["kind"] == "box":
+        found = {(scope, building_type): n for scope, building_type, n, *_ in rows}
+        for box in chart["boxes"]:
+            assert box["n"] == found.get((chart["scope"], TYPE_OF_LABEL[box["label"]]), 0)
+    elif name == "total_hist" and chart["kind"] == "hist":
+        found = {int(bin_): n for scope, bin_, n in rows if scope == chart["scope"]}
+        assert [b["n"] for b in chart["bins"]] == [found.get(i, 0) for i in range(11)]
+    elif name == "vs_district" and chart["kind"] == "bars":
+        bars = chart["groups"][0]["bars"]
+        assert (bars[0]["n"], bars[1]["n"]) == (rows[0][0], rows[0][1])
+    elif name == "vs_district_by_type" and chart["kind"] == "bars":
+        found = {building_type: (nearby_n, district_n) for building_type, nearby_n, district_n, *_ in rows}
+        for group in chart["groups"][1:]:
+            bars = group["bars"]
+            assert (bars[0]["n"], bars[1]["n"]) == found.get(TYPE_OF_LABEL[group["label"]], (0, 0))
+    elif name == "age_price":
+        assert result["age_price"]["n"] == rows[0][0]
+    elif name == "age_points" and chart["kind"] == "scatter":
+        assert [list(row) for row in rows] == chart["points"]
+    elif name == "new_build":
+        shown = (result["new_build"]["previous"]["n"], result["new_build"]["recent"]["n"])
+        assert shown == (rows[0][0], rows[0][1]) == (expect["prev_n"], expect["recent_n"])
+
+
+@settings(deadline=None, max_examples=40)
+@given(pairs=st.lists(st.tuples(SPECS, METRES), min_size=1, max_size=30))
+def test_every_analysis_replays_its_sql_for_any_book(pairs):
+    specs = [spec for spec, _metres in pairs]
+    located = {i: metres for i, (_spec, metres) in enumerate(pairs) if metres is not None}
+    data, frame = make(specs, located)
+    for analysis in ANSWERS_WITHOUT_INPUTS:
+        result = analyze(data, frame, query(analysis=analysis), PLACE, TODAY)
+        start = window_start(analysis)
+        inside = [i for i, spec in enumerate(specs) if start <= spec[1] <= TODAY]
+        expect = {
+            "n": {"nearby": sum(1 for i in inside if i in located and located[i] <= 1000), "district": len(inside)},
+            "missing_age": sum(1 for i in inside if specs[i][4] is None),
+            "prev_n": sum(1 for i in inside if specs[i][1] < SPLIT and specs[i][4] is not None),
+            "recent_n": sum(1 for i in inside if specs[i][1] >= SPLIT and specs[i][4] is not None),
+        }
+        with closing(open_connection(data, frame)) as con:
+            for entry in result["sql"]:
+                rows = con.execute(entry["sql"], entry["params"]).fetchall()
+                assert_replay_matches(result, entry["name"], rows, expect)

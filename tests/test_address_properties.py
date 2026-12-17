@@ -100,3 +100,37 @@ class FloorTests(unittest.TestCase):
     @given(st.one_of(st.text(), ADDRESS))
     def test_building_is_idempotent(self, text):
         self.assertEqual(building(building(text)), building(text))
+
+
+FULL_WIDTH = str.maketrans("0123456789", "０１２３４５６７８９")
+
+
+def section_door(road, kind, section, number, floor=""):
+    return f"臺北市大安區{road}{kind}{section}段{number}號{floor}"
+
+
+class RoadSectionTests(unittest.TestCase):
+    """二段, 2段 and ２段 name one road section, so they share one MOA query."""
+
+    @settings(max_examples=300)
+    @given(ROAD, st.sampled_from(["路", "街", "大道"]), st.integers(1, 99), NUMBER, st.one_of(st.just(""), FLOOR))
+    def test_digit_sections_share_one_han_query(self, road, kind, section, number, floor):
+        result = classify(section_door(road, kind, section, number, floor), "臺北市", "大安區")
+        self.assertEqual(result[0], "address")
+        self.assertNotRegex(result[1], r"[0-9]段")
+        self.assertEqual(classify(section_door(road, kind, str(section).translate(FULL_WIDTH), number, floor),
+                                  "臺北市", "大安區"), result)
+        # The han spelling is already the key, and another section never collapses onto it.
+        self.assertEqual(classify(result[1], "臺北市", "大安區"), result)
+        self.assertNotEqual(classify(section_door(road, kind, section % 99 + 1, number, floor), "臺北市", "大安區"),
+                            result)
+
+    def test_section_numerals(self):
+        for digits, han in (("1", "一"), ("2", "二"), ("9", "九"), ("10", "十"), ("11", "十一"), ("20", "二十"),
+                            ("21", "二十一"), ("99", "九十九")):
+            with self.subTest(digits=digits):
+                self.assertEqual(classify(section_door("中華", "路", digits, 5), "臺北市", "大安區"),
+                                 ("address", section_door("中華", "路", han, 5)))
+        # Not a section number: left as written.
+        for odd in ("0", "05", "100"):
+            self.assertEqual(building(section_door("中華", "路", odd, 5)), section_door("中華", "路", odd, 5))

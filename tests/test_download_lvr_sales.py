@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import tempfile
@@ -10,7 +11,17 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.download_lvr_sales import ArchiveValidationError, download_latest, validate_archive
+from hypothesis import given, settings, strategies as st
+
+from scripts.download_lvr_sales import (
+    ArchiveValidationError,
+    canonical_header,
+    download_latest,
+    validate_archive,
+)
+
+LEGACY_SQUARE_METRE_HEADER = "車位移轉總面積(平方公尺)"
+CANONICAL_SQUARE_METRE_HEADER = "車位移轉總面積平方公尺"
 
 
 def make_archive(
@@ -139,6 +150,84 @@ class DownloadArchiveTests(unittest.TestCase):
             Path(first["archive_path"]).write_bytes(b"corrupt")
             with self.assertRaisesRegex(RuntimeError, "existing content-addressed archive is corrupt"):
                 download_latest("https://example.test/sales.zip", Path(directory))
+
+    @settings(deadline=None, max_examples=20)
+    @given(
+        fields=st.lists(
+            st.one_of(
+                st.sampled_from([
+                    LEGACY_SQUARE_METRE_HEADER,
+                    CANONICAL_SQUARE_METRE_HEADER,
+                    "總面積(平方公尺)",  # near miss: must not be rewritten
+                    "交易標的",
+                    "",
+                ]),
+                st.text(max_size=12),
+            ),
+            max_size=12,
+        )
+    )
+    def test_canonical_header_only_renames_the_legacy_column(self, fields):
+        result = canonical_header(fields)
+        self.assertEqual(len(result), len(fields))
+        for original, renamed in zip(fields, result):
+            if original == LEGACY_SQUARE_METRE_HEADER:
+                self.assertEqual(renamed, CANONICAL_SQUARE_METRE_HEADER)
+            else:
+                self.assertEqual(renamed, original)
+        self.assertEqual(canonical_header(result), result)
+
+    @settings(deadline=None, max_examples=20)
+    @given(
+        first_rows=st.lists(st.text(alphabet="0123456789abcdef", min_size=1, max_size=6), max_size=4),
+        second_rows=st.one_of(
+            st.lists(st.text(alphabet="0123456789abcdef", min_size=1, max_size=6), max_size=4),
+            st.sampled_from([[], ["0"]]),
+        ),
+    )
+    def test_same_bytes_are_stored_once_at_their_digest(self, first_rows, second_rows):
+        def sales_archive(data_rows: list[str]) -> bytes:
+            # Start from the fixture archive and vary only its sales CSV data rows.
+            source = zipfile.ZipFile(io.BytesIO(make_archive()))
+            output = io.BytesIO()
+            with source, zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for info in source.infolist():
+                    content = source.read(info)
+                    if info.filename == "a_lvr_land_a.csv":
+                        rows = ["鄉鎮市區,交易標的", "district,transaction sign", "大安區,房地(土地+建物)"]
+                        rows += [f"區{value},房地(土地+建物)" for value in data_rows]
+                        content = ("\n".join(rows) + "\n").encode("utf-8")
+                    archive.writestr(info.filename, content)
+            return output.getvalue()
+
+        first = sales_archive(first_rows)
+        second = sales_archive(second_rows)
+        url = "https://example.test/sales.zip"
+        # Each FakeResponse is a BytesIO consumed by one download, so build one per call.
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            urllib.request, "urlopen",
+            side_effect=[FakeResponse(first), FakeResponse(first), FakeResponse(second)],
+        ):
+            output_dir = Path(directory)
+            stored = download_latest(url, output_dir)
+            self.assertEqual(stored["status"], "downloaded")
+            self.assertEqual(stored["release_id"], f"sha256-{hashlib.sha256(first).hexdigest()}")
+            self.assertEqual(Path(stored["archive_path"]).read_bytes(), first)
+            metadata_before = Path(stored["metadata_path"]).read_bytes()
+
+            repeat = download_latest(url, output_dir)
+            self.assertEqual(repeat["status"], "unchanged")
+            self.assertEqual(repeat["release_id"], stored["release_id"])
+            self.assertEqual(Path(stored["metadata_path"]).read_bytes(), metadata_before)
+
+            other = download_latest(url, output_dir)
+            self.assertEqual(other["status"], "unchanged" if first == second else "downloaded")
+            self.assertEqual(other["release_id"] != stored["release_id"], first != second)
+            self.assertEqual(
+                sorted(path.name for path in output_dir.glob("*.zip")),
+                sorted(f"sha256-{hashlib.sha256(data).hexdigest()}.zip" for data in {first, second}),
+            )
+            self.assertEqual(list(output_dir.glob("*.part")), [])
 
 
 if __name__ == "__main__":

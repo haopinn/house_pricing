@@ -6,11 +6,13 @@ created by scripts.geocode_moa_locations.prepare.
 import json
 import socket
 import sqlite3
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
 import polars as pl
 import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 pytest.importorskip("duckdb")
 gpd = pytest.importorskip("geopandas")
@@ -340,3 +342,118 @@ def test_fifth_committed_trade_updates_the_explorer_without_restart(tmp_path, mo
         assert browser.get("/api/overview").json()["count"] == 5
         annual = {row["year"]: row for row in after["annual"]}
         assert annual[2024] == {"year": 2024, "n": 5, "median": 300000.0, "ping_wan": "99.2"}
+
+
+POINT_BASES = [P_V1, P_V2, P_UNNAMED, P_OVERLAP, P_NONE]
+CACHE_STATES = ["missing", "fresh", "stale", "other_sha"]
+FOREIGN_BOUNDARY = "f" * 64  # a cache row for some other boundary; never this boundary's digest
+
+
+def projected_points():
+    """Named boundary points most of the time; otherwise up to 40 m away, inside the 250000-251000 x 2770000-2770100 box."""
+    offset = st.integers(min_value=-40, max_value=40)
+    near = st.tuples(st.sampled_from(POINT_BASES), offset, offset).map(lambda t: (t[0][0] + t[1], t[0][1] + t[2]))
+    return st.one_of(st.sampled_from(POINT_BASES), near)
+
+
+@settings(deadline=None, max_examples=15, suppress_health_check=[HealthCheck.function_scoped_fixture])  # autouse no_network is idempotent
+@given(data=st.data())
+def test_backfill_twice_writes_nothing_new_for_any_points(data):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        boundary_path = boundary(root / "boundary")
+        boundary_obj = load_boundary(boundary_path)
+        count = data.draw(st.integers(min_value=1, max_value=6))
+        state, _ = make_state(root, {RELEASE: [transaction(RELEASE, str(i), address(i)) for i in range(1, count + 1)]})
+        keys = keys_for(state)
+        location_keys = [keys[(RELEASE, str(i))] for i in range(1, count + 1)]
+        points = [data.draw(projected_points()) for _ in location_keys]
+        with closing(sqlite3.connect(state)) as db, db:
+            for key, point in zip(location_keys, points):
+                db.execute("UPDATE locations SET status='matched', longitude=?, latitude=? WHERE location_key=?",
+                           (*wgs(*point), key))
+
+        first = moa.backfill_villages(state, boundary_path)
+        assert first["written"] == count and first["already_current"] == 0
+        second = moa.backfill_villages(state, boundary_path)
+        assert second["written"] == 0 and second["already_current"] == count
+
+        cached = [wgs(*point) for point in points]
+        moved = []
+        for lon, lat in cached:
+            kind = data.draw(st.sampled_from(["keep", "latitude", "anywhere"]))
+            if kind == "latitude":
+                # WGS84 latitude only: the longitude float stays identical to the cached one.
+                # Steps of 1e-7 to 1e-5 degrees (about 0.01 to 1.1 m), never zero, so the point stays in the box.
+                step = data.draw(st.one_of(st.sampled_from([-1e-5, -1e-7, 1e-7, 1e-5]),
+                                           st.integers(min_value=1, max_value=100).map(lambda k: k * 1e-7),
+                                           st.integers(min_value=1, max_value=100).map(lambda k: -k * 1e-7)))
+                moved.append((lon, lat + step))
+            elif kind == "anywhere":
+                moved.append(wgs(*data.draw(projected_points())))
+            else:
+                moved.append((lon, lat))
+        # Refresh happens exactly when the exact WGS84 pair differs from the cached one.
+        expected_written = sum(new != old for new, old in zip(moved, cached))
+        with closing(sqlite3.connect(state)) as db, db:
+            for key, (lon, lat) in zip(location_keys, moved):
+                db.execute("UPDATE locations SET longitude=?, latitude=? WHERE location_key=?", (lon, lat, key))
+
+        third = moa.backfill_villages(state, boundary_path)
+        assert third["written"] == expected_written and third["already_current"] == count - expected_written
+        with closing(sqlite3.connect(state)) as db:
+            cache = {key: (lon, lat, code, status) for key, lon, lat, code, status in db.execute(
+                "SELECT location_key, longitude, latitude, village_code, status FROM location_villages "
+                "WHERE boundary_sha256 = ?", (boundary_obj.sha,))}
+        assert set(cache) == set(location_keys)
+        expected = boundary_obj.assigner.assign_pairs(moved)
+        for key, pair, (code, status) in zip(location_keys, moved, expected):
+            assert cache[key] == (*pair, code, status)
+
+
+@settings(deadline=None, max_examples=15, suppress_health_check=[HealthCheck.function_scoped_fixture])  # autouse no_network is idempotent
+@given(data=st.data())
+def test_cache_and_fallback_agree_for_any_cache_state(data):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        boundary_path = boundary(root / "boundary")
+        boundary_obj = load_boundary(boundary_path)
+        count = data.draw(st.integers(min_value=1, max_value=6))
+        state, mains = make_state(root, {RELEASE: [transaction(RELEASE, str(i), address(i)) for i in range(1, count + 1)]})
+        keys = keys_for(state)
+        village = moa.VillageWriter(boundary_obj)
+        row_ids = [str(i) for i in range(1, count + 1)]
+        points = []
+        for row_id in row_ids:
+            key = keys[(RELEASE, row_id)]
+            point = data.draw(projected_points())
+            points.append(point)
+            cache_state = data.draw(st.sampled_from(CACHE_STATES))
+            if cache_state == "stale":
+                # The cache holds another point's coordinates and village; the location has since moved to `point`.
+                current_village = boundary_obj.assigner.assign_pairs([wgs(*point)])[0][0]
+                others = [base for base in POINT_BASES
+                          if boundary_obj.assigner.assign_pairs([wgs(*base)])[0][0] != current_village]
+                commit_match(state, village, key, data.draw(st.sampled_from(others)))
+                with closing(sqlite3.connect(state)) as db, db:
+                    db.execute("UPDATE locations SET longitude=?, latitude=? WHERE location_key=?", (*wgs(*point), key))
+            else:
+                commit_match(state, village, key, point)
+                if cache_state == "missing":
+                    with closing(sqlite3.connect(state)) as db, db:
+                        db.execute("DELETE FROM location_villages WHERE location_key=?", (key,))
+                elif cache_state == "other_sha":
+                    with closing(sqlite3.connect(state)) as db, db:
+                        db.execute("UPDATE location_villages SET boundary_sha256=? WHERE location_key=?",
+                                   (FOREIGN_BOUNDARY, key))
+
+        expected = dict(zip(row_ids, boundary_obj.assigner.assign_pairs([wgs(*point) for point in points])))
+        located = builder.read_located(state, [RELEASE], boundary_obj.sha)
+        cohort = builder.TransactionCohort(mains, AS_OF)
+        try:
+            tx = cohort.publish_located(boundary_obj, located)
+        finally:
+            cohort.close()
+        assert tx.height == count
+        by_row = dict(zip(tx["source_row_id"].to_list(), zip(tx["village_code"].to_list(), tx["status"].to_list())))
+        assert by_row == expected
