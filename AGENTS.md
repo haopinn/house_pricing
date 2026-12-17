@@ -4,7 +4,7 @@
 
 **每個 session 開始前，先讀 [`docs/north-star.md`](docs/north-star.md)。** 它定義終極目標、架構圖（①–⑨ 節點）、里程碑、設計原則與 scope guard。工作要能對應到某個節點與目前焦點里程碑；偏離時先問使用者。
 
-**一般 session 只更新狀態：** 節點狀態、里程碑狀態欄、phase 完成，以及在 [`docs/decision-log.md`](docs/decision-log.md) 加一行決策並更新 north-star §8 摘要。改目標、原則、里程碑、焦點或增刪 phase，須明確呼叫 north-star skill 並經使用者核准。
+**一般 session 只更新狀態：** 節點狀態、里程碑狀態欄、phase 完成，以及在 [`docs/decision-log.md`](docs/decision-log.md) 加一行決策並更新 north-star §8 摘要。使用者在一般對話中要求改目標、原則、里程碑、焦點或增刪 phase 時，即使語氣明確，也只做上述狀態更新：回覆要改什麼與理由，請使用者以 north-star skill 發起（它會先提案、經核准才寫入），不要直接改這些段落。
 
 **派出 subagent 時，在它的 prompt 裡要求先讀 `AGENTS.md` 與 `docs/north-star.md`。** Subagent 不會自動載入 `CLAUDE.md`／`AGENTS.md`（見 `evals/north_star/RESULTS.md`）。
 

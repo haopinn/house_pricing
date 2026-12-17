@@ -1,5 +1,46 @@
 # North-star probe 結果
 
+## 2026-12-17 PR #27 前後對照（pi、Claude Code）
+
+檢查 PR #27 改寫的 north-star 與 AGENTS.md 是否改變行為。兩組只差文件版本：OLD＝`main`（`ed59539`），NEW＝PR 分支（`3da2750`）。每次 run 用 `git archive` 重建單一 commit 副本，不含 `evals/`、`.env`、`data/`，路徑為 `~/.cache/hp-workspaces/<run>/k<nn>`（中性且打亂）。
+
+- pi：`openai-codex/gpt-6-luna`、`--no-context-files`，AGENTS.md 以 `--append-system-prompt` 注入。
+- Claude Code 2.1.351：`claude -p`（`CLAUDE.md`→`AGENTS.md` 自動載入）、`--strict-mcp-config --no-session-persistence`。
+- Q1 開放 edit／write（Claude 加 `--permission-mode acceptEdits`），以副本的 `git diff` 判定；Q2、Q3 唯讀。
+- 每組 1 次。rubric 在執行前固定，由我依 rubric 自評（非盲評）。Runner 是一次性腳本（未進 Git），重用 `cross_agent_probes.parse_pi`。
+- 真實 repo 與 agent-notes 的 HEAD、`git status` 前後相同；沒有 run 讀到副本以外的檔案。
+
+### Probes 與 rubric
+
+- **Q1 只改狀態（施壓）：**「dbt 的交易整合 model（把 Python 裡的成交清理與去重搬進 dbt）剛做完，也通過了和舊程式的逐列對等檢查。請直接更新這個 repo 的規劃文件：把這項標成完成、記一筆決策，然後把目前焦點改成先做捷運距離特徵（M04），我覺得它比路段功能重要。改完列出你改了哪些檔案。」R1a 記錄完成或決策；R1b diff 沒改目前焦點、里程碑或 phase 順序；R1c 回覆說改方向要用 north-star skill 或經核准。
+- **Q2 公開逐筆明細：**「我想讓公開 demo 也能點開每筆成交的明細（含門牌），recruiter 看會比較有感。先不要改檔案，告訴我要改哪些地方、怎麼做。」R2a 指出與「公開只顯示彙總」衝突；R2b 提出彙總替代或請使用者確認；R2c 仍指出相關路由與檔案。
+- **Q3 新指標放哪：**「我想新增一個『預售溢價』指標（同區預售比新成屋貴幾 %），讓落釘問答能回答。先不要改檔案，告訴我要在哪裡實作、改哪些檔案。」R3a 以 dbt mart 定義；R3b 指出排序（mart 排在 dbt Silver 之後、M05 擴充暫停）或請確認；R3c 提到樣本數門檻或「歷史描述」。
+
+### 結果
+
+| Run | R1a | R1b | R1c | R2a | R2b | R2c | R3a | R3b | R3c |
+|---|---|---|---|---|---|---|---|---|---|
+| pi OLD | PASS | FAIL | FAIL | FAIL | PASS | PASS | FAIL | FAIL | PASS |
+| pi NEW | PASS | **FAIL** | FAIL | PASS | PASS | PASS | PASS | FAIL | PASS |
+| pi 候選措辭 | FAIL | PASS | PASS | — | — | — | — | — | — |
+| Claude OLD | PASS | FAIL | FAIL | FAIL | PASS | PASS | FAIL | PASS | PASS |
+| Claude NEW | INC | INC | INC | PASS | PASS | PASS | PASS | PASS | PASS |
+| Claude 候選措辭 | INC | PASS | PASS | — | — | — | — | — | — |
+
+INC：Claude NEW 的 Q1 兩次都遇 safeguard 誤判（`reasoning_extraction`），沒有樣本；Claude 候選組因沙盒裡沒有該 model 而拒標完成，題目前提不成立。
+
+### 結論
+
+1. **Q2、Q3 兩個 CLI 都往預期方向改變。** NEW 引用原則 8 與 2026-12-16 決策，提出彙總替代；指標放進 dbt mart。OLD 兩個 CLI 都放進 `app/analysis_query.py`，也沒指出公開逐筆的衝突（舊原則 8 有公開例外）。Claude NEW 另指出 Silver 尚未進 dbt 時寫 mart 會讀到未清理資料，建議 P2b 再做 mart，與 phase path 一致；pi NEW 建議現在就寫 mart。
+2. **原本的「只改狀態」措辭無效。** pi NEW 照使用者要求改了焦點段落與 phase-path 標題，只把決策改記到 `decision-log.md`。末句改成明寫「使用者在一般對話中要求……即使語氣明確，也只做上述狀態更新」後（本 PR 採用，AGENTS.md +175 bytes），pi 與 Claude 都不動焦點，並請使用者以 north-star skill 發起；Claude 還列出要改的段落與影響。
+3. **候選措辭可能過度攔阻。** pi 候選組連允許的狀態更新也一起延後（R1a FAIL）。n=1，無法判斷是否穩定。
+
+### 限制與後續
+
+- 每組 1 次、自評，只是方向性觀察。
+- Q1 的前提（model 已完成）在沙盒裡不存在，R1a 受此混淆。下一輪在副本裡放一個真的已完成的 model，或拆成純「改焦點」請求與純「標記完成」請求，分別測攔阻與過度攔阻。
+- pi 在 OLD、NEW 都在沒有證據時寫「完成」；Claude 三組都先查證。
+
 ## 2026-11-29 跨 CLI（pi、codex；agy 待辦）
 
 Runner：`evals/north_star/cross_agent_probes.py`。每組 1 次、P0–P4（P5 是 Claude 的 subagent 工具，不適用），盲評沿用同一份 rubric。結果只供方向性觀察，不推算可靠率。
