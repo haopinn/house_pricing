@@ -2,6 +2,7 @@
 
 The raw question, the exact pin and the SQL parameters are kept on purpose (2026-12-15 decision). The file stays on
 this machine (data/, not in Git, mode 0600) and is never pruned automatically; service logs keep omitting them.
+Thumbs up/down feedback on a turn is kept in the same file, one row per turn (the last rating wins).
 """
 from __future__ import annotations
 
@@ -19,6 +20,9 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS turns (
     question TEXT NOT NULL, longitude REAL, latitude REAL, status TEXT, error TEXT, answer TEXT,
     query_before TEXT, patch TEXT, query TEXT, changed TEXT,
     model_messages TEXT, steps TEXT, sql TEXT, chart_revision TEXT)"""
+FEEDBACK_SCHEMA = """CREATE TABLE IF NOT EXISTS feedback (
+    id INTEGER PRIMARY KEY, at TEXT NOT NULL, thread_id TEXT NOT NULL, turn INTEGER NOT NULL, rating TEXT NOT NULL,
+    reasons TEXT NOT NULL, comment TEXT NOT NULL, UNIQUE (thread_id, turn))"""
 COLUMNS = ("thread_id", "turn", "model", "question", "longitude", "latitude", "status", "error", "answer",
            "query_before", "patch", "query", "changed", "model_messages", "steps", "sql", "chart_revision")
 
@@ -31,6 +35,7 @@ class ChatTrace:
         os.chmod(path, 0o600)
         with closing(sqlite3.connect(path)) as db, db:
             db.execute(SCHEMA)
+            db.execute(FEEDBACK_SCHEMA)
 
     def record(self, **row) -> None:
         """Append one turn. A failed write is logged without content and never breaks the answer."""
@@ -46,3 +51,15 @@ class ChatTrace:
                            list(values.values()))
         except sqlite3.Error as error:
             logging.getLogger("uvicorn.error").warning("chat trace write failed: %s", type(error).__name__)
+
+    def feedback(self, thread_id: str, turn: int, rating: str, reasons: list[str], comment: str) -> bool:
+        """Save a rating for a recorded turn; False if that turn does not exist. Errors propagate to the caller."""
+        at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            cursor = db.execute(
+                "INSERT INTO feedback (at, thread_id, turn, rating, reasons, comment) "
+                "SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM turns WHERE thread_id = ? AND turn = ?) "
+                "ON CONFLICT (thread_id, turn) DO UPDATE SET at = excluded.at, rating = excluded.rating, "
+                "reasons = excluded.reasons, comment = excluded.comment",
+                (at, thread_id, turn, rating, json.dumps(reasons, ensure_ascii=False), comment, thread_id, turn))
+        return cursor.rowcount == 1

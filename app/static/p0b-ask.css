@@ -39,3 +39,17 @@
 .ask-evidence dt { font-weight: 700; color: #465853; }
 .ask-evidence dd { margin: 0 0 .2rem; padding-inline-start: .6rem; overflow-wrap: anywhere; }
 #ask-input:focus-visible { outline: 3px solid #b8571f; outline-offset: 2px; }
+.ask-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin: .35rem 0 0; font-size: .8rem; }
+.ask-feedback button { padding: .2rem .5rem; border: 1px solid #285d4f; border-radius: .35rem; background: #fff; color: #19382e; font: inherit; font-size: .85rem; cursor: pointer; }
+.ask-feedback button[aria-pressed="true"] { background: #285d4f; color: #fff; }
+.ask-feedback button:disabled { opacity: .55; cursor: default; }
+.ask-feedback button:focus-visible, .ask-feedback input:focus-visible, .ask-feedback textarea:focus-visible { outline: 3px solid #b8571f; outline-offset: 2px; }
+.ask-feedback [role="status"] { flex-basis: 100%; margin: 0; color: #465853; overflow-wrap: anywhere; }
+.ask-feedback form { flex-basis: 100%; display: grid; gap: .35rem; min-inline-size: 0; }
+.ask-feedback form[hidden] { display: none; }
+.ask-feedback fieldset { margin: 0; padding: .3rem .45rem; border: 1px solid #d6e0db; border-radius: .35rem; min-inline-size: 0; }
+.ask-feedback legend { padding-inline: .2rem; font-size: .8rem; color: #19382e; }
+.ask-feedback fieldset label { display: inline-block; max-inline-size: 100%; margin: .15rem .6rem .15rem 0; overflow-wrap: anywhere; }
+.ask-feedback form > label { display: grid; gap: .2rem; }
+.ask-feedback textarea { display: block; inline-size: 100%; box-sizing: border-box; min-inline-size: 0; font: inherit; font-size: .85rem; resize: vertical; }
+.ask-feedback form > button { justify-self: start; }

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 import app.p0b as p0b
 from app.analysis_chat import Conversation
 from app.analysis_query import LiveAnalysis
+from app.chat_trace import ChatTrace
 from scripts.moa_villages import load_boundary
 
 # shortcut: demo reuses test fixtures; move them to a fixtures module if the demo grows
@@ -56,7 +57,9 @@ def build(root):
     source = p0b.live_source(prepared, mains, state)
     analysis = LiveAnalysis(mains, archives, state, prepared)
     return p0b.create_app(source, prepared, FakeClassifier(), deals=p0b.deal_lookup(source, mains),
-                          pin_overview=analysis.overview, conversation=Conversation(interpret, analysis, p0b.taipei_today))
+                          pin_overview=analysis.overview,
+                          conversation=Conversation(interpret, analysis, p0b.taipei_today,
+                                                    trace=ChatTrace(root / "p0b" / "chat_traces.sqlite")))
 
 
 def check(app):

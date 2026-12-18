@@ -68,7 +68,9 @@ LangGraph 的 `interpret` 節點經 pydantic-ai 呼叫模型（`app/llm.py` 的 
 
 每輪問答（含失敗）寫入 `data/p0b/chat_traces.sqlite` 的 `turns` 表，包括問題原文、圖釘座標、模型的全部請求與回覆（含重試）、各節點耗時、合併前後條件與 SQL 參數。公開實例也記錄，頁面會告知。檔案只在本機（0600、不進 Git），不自動刪除。服務日誌仍不記問題與座標。查詢範例：`sqlite3 data/p0b/chat_traces.sqlite "SELECT at, status, question FROM turns ORDER BY id DESC LIMIT 20"`。
 
-落釘後可用自然語言連續追問臺灣本島的成屋成交（2026-12-10 起由雙北開放到本島 19 縣市）。模型（預設 Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。落釘面板自 2026-12-10 起移除查詢表單，一落釘就顯示 1 公里內自 2017 年起的年度平均單價圖（公寓、華廈、住宅大樓，與問答同一份資料，`/api/pin-overview`）。成屋畫實線，官方預售屋簽約紀錄畫虛線，分市場按年計算平均。年份只顯示年，兩個市場各標最新採計月份。缺值斷線。成屋的 95% 信賴區間以成交位置為單位重抽樣。`/api/pin-investigation` 保留。
+每輪回答下有 👍／👎（`POST /api/feedback`，同源 JSON），寫入同檔的 `feedback` 表：以 `(thread_id, turn)` 為鍵，每輪一列，後送的覆蓋先送的，只接受 `turns` 已記錄的輪。👍 立即送出；👎 先送出不帶原因的 👎，再展開選填表單：原因代碼多選（`wrong_numbers`、`misunderstood`、`bad_chart`、`wrongly_refused`、`slow`，去重排序存 JSON），自由文字 strip 後最多 500 字。寫入失敗回 503，回饋內容不進服務日誌。查詢範例：`sqlite3 data/p0b/chat_traces.sqlite "SELECT f.at, f.rating, f.reasons, f.comment, t.question, t.answer FROM feedback f JOIN turns t USING (thread_id, turn) ORDER BY f.at DESC LIMIT 20"`。
+
+落釘後可用自然語言連續追問臺灣本島的成屋成交（2026-12-10 起由雙北開放到本島 19 縣市）。模型（預設 Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。對話被清空或超過 500 個被移出後再問，伺服器會發新的對話識別碼，從第 1 輪重來，所以 `(thread_id, turn)` 不會重複。落釘面板自 2026-12-10 起移除查詢表單，一落釘就顯示 1 公里內自 2017 年起的年度平均單價圖（公寓、華廈、住宅大樓，與問答同一份資料，`/api/pin-overview`）。成屋畫實線，官方預售屋簽約紀錄畫虛線，分市場按年計算平均。年份只顯示年，兩個市場各標最新採計月份。缺值斷線。成屋的 95% 信賴區間以成交位置為單位重抽樣。`/api/pin-investigation` 保留。
 
 ```sh
 # 訓練可解釋回歸（既有檔案不覆寫）
