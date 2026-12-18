@@ -1,6 +1,6 @@
 // Multi-turn question panel inside the pin panel. The server keeps the conversation state; this script only
-// sends the pinned point and renders the answer, chart and evidence. All nodes are built with createElement,
-// createElementNS and textContent.
+// sends the pinned point and feedback, and renders the answer, chart and evidence. All nodes are built with
+// createElement, createElementNS and textContent.
 (() => {
   'use strict';
 
@@ -889,6 +889,117 @@
     return details;
   }
 
+  // ---- feedback on one turn: 👍, or 👎 with optional reasons ----
+
+  const ASK_FEEDBACK_REASONS = [
+    ['wrong_numbers', '數字或結果有誤'],
+    ['misunderstood', '誤解問題（範圍、期間、屋型不對）'],
+    ['bad_chart', '圖表不對或看不懂'],
+    ['wrongly_refused', '不該拒答或追問'],
+    ['slow', '回答太慢'],
+  ];
+
+  // Sends one feedback record for a turn and disables the given controls while it is in flight.
+  // Resolves true when saved; on failure it writes the server's message (or a fallback) into status.
+  async function askPostFeedback(data, payload, controls, status) {
+    controls.forEach((el) => { el.disabled = true; });
+    try {
+      const response = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ thread_id: data.thread_id, turn: data.turn, ...payload }),
+        cache: 'no-store',
+      });
+      if (response.ok) return true;
+      const body = await response.json().catch(() => ({}));
+      status.textContent = typeof body.detail === 'string' ? body.detail : '無法送出回饋。';
+    } catch (error) {
+      status.textContent = '無法送出回饋。';
+    } finally {
+      controls.forEach((el) => { el.disabled = false; });
+    }
+    return false;
+  }
+
+  function askFeedback(data) {
+    const rateButton = (text, label) => {
+      const button = askEl('button', text);
+      button.type = 'button';
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.setAttribute('aria-pressed', 'false');
+      return button;
+    };
+    const wrap = askEl('div', null, 'ask-feedback');
+    wrap.setAttribute('role', 'group');
+    wrap.setAttribute('aria-label', '這輪回答的回饋');
+    const up = rateButton('👍', '這輪回答有幫助');
+    const down = rateButton('👎', '這輪回答有問題');
+    const status = askEl('span');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+
+    const form = askEl('form');
+    form.hidden = true;
+    const fieldset = askEl('fieldset');
+    fieldset.append(askEl('legend', '哪裡有問題？（選填）'));
+    const boxes = ASK_FEEDBACK_REASONS.map(([code, label]) => {
+      const box = askEl('input');
+      box.type = 'checkbox';
+      box.value = code;
+      const row = askEl('label');
+      row.append(box, ` ${label}`);
+      fieldset.append(row);
+      return box;
+    });
+    const textarea = askEl('textarea');
+    textarea.maxLength = 500;
+    textarea.rows = 2;
+    textarea.placeholder = '選填，最多 500 字，請勿填寫個資';
+    const note = askEl('label', '其他說明 ');
+    note.append(textarea);
+    const submit = askEl('button', '送出原因');
+    submit.type = 'submit';
+    form.append(fieldset, note, submit);
+    wrap.append(up, down, status, form);
+    const controls = [up, down, submit];
+
+    up.addEventListener('click', async () => {
+      const saved = await askPostFeedback(data, { rating: 'up' }, controls, status);
+      if (!saved) return;
+      up.setAttribute('aria-pressed', 'true');
+      down.setAttribute('aria-pressed', 'false');
+      form.hidden = true;
+      for (const box of boxes) box.checked = false;
+      textarea.value = '';
+      status.textContent = '已記錄，謝謝。';
+    });
+
+    down.addEventListener('click', async () => {
+      if (down.getAttribute('aria-pressed') === 'true') {  // already 👎: reopen the form, keep the saved reasons
+        form.hidden = false;
+        return;
+      }
+      const saved = await askPostFeedback(data, { rating: 'down' }, controls, status);
+      if (!saved) return;
+      up.setAttribute('aria-pressed', 'false');
+      down.setAttribute('aria-pressed', 'true');
+      form.hidden = false;
+      status.textContent = '已記錄，可補充原因。';
+    });
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const reasons = boxes.filter((box) => box.checked).map((box) => box.value);
+      const payload = { rating: 'down', reasons, comment: textarea.value };
+      const saved = await askPostFeedback(data, payload, controls, status);
+      if (!saved) return;
+      form.hidden = true;
+      status.textContent = '已記錄原因，謝謝。';
+    });
+    return wrap;
+  }
+
   // ---- one turn ----
 
   function askEntry(data, question) {
@@ -902,6 +1013,7 @@
     }
     const chart = askChart(data.chart);
     if (chart) li.append(chart);
+    li.append(askFeedback(data));
     li.append(askEvidence(data.evidence));
     return li;
   }

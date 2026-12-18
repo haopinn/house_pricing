@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sqlite3
 import sys
 from dataclasses import dataclass
 from datetime import date
@@ -20,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -107,6 +108,37 @@ class AskRequest(PinPoint):
         if not 1 <= len(value) <= 200:
             raise ValueError("問題需為 1 到 200 字。")
         return value
+
+
+Reason = Literal["wrong_numbers", "misunderstood", "bad_chart", "wrongly_refused", "slow"]
+
+
+class FeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    thread_id: str = Field(min_length=1, max_length=64)
+    turn: int = Field(ge=1, le=2**31 - 1, strict=True)  # strict: true is not turn 1; bounded: SQLite binds it
+    rating: Literal["up", "down"]
+    reasons: list[Reason] = Field(default_factory=list, max_length=5)
+    comment: str = ""
+
+    @field_validator("reasons")
+    @classmethod
+    def sort_reasons(cls, value: list[Reason]) -> list[Reason]:
+        return sorted(set(value))
+
+    @field_validator("comment")
+    @classmethod
+    def strip_comment(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) > 500:
+            raise ValueError("留言最多 500 字。")
+        return value
+
+    @model_validator(mode="after")
+    def up_has_no_details(self):
+        if self.rating == "up" and (self.reasons or self.comment):
+            raise ValueError("讚不需要原因或留言。")
+        return self
 
 
 class IntentResult(BaseModel):
@@ -398,6 +430,20 @@ def create_app(source: LiveSource, boundary: Boundary,
             raise HTTPException(error.status, str(error)) from None
         except Exception:
             raise HTTPException(503, "查詢資料暫時無法使用。") from None
+
+    @app.post("/api/feedback")
+    def feedback(body: FeedbackRequest, request: Request):
+        require_same_origin_json(request, public_origin)
+        trace = conversation.trace if conversation is not None else None
+        if trace is None:
+            raise HTTPException(503, "尚未設定回饋。")
+        try:
+            saved = trace.feedback(body.thread_id, body.turn, body.rating, body.reasons, body.comment)
+        except sqlite3.Error:
+            raise HTTPException(503, "回饋暫時無法儲存。") from None
+        if not saved:
+            raise HTTPException(404, "找不到這一輪問答。")
+        return {"status": "saved"}
 
     @app.post("/api/chat")
     def chat(body: ChatRequest, request: Request):

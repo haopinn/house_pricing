@@ -719,8 +719,9 @@ class Conversation:
         return {"answer": text}
 
     def ask(self, thread_id: str | None, question: str, longitude: float, latitude: float) -> dict:
-        thread_id = thread_id or uuid4().hex
         with self.lock:  # FastAPI runs sync endpoints in a thread pool
+            if thread_id not in self.threads:  # new, dropped or from before a restart: a fresh id keeps (thread_id, turn) unique
+                thread_id = uuid4().hex
             self.threads[thread_id] = None
             self.threads.move_to_end(thread_id)
             if len(self.threads) > MAX_THREADS:

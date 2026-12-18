@@ -71,6 +71,19 @@ def test_rows_chart_contract(page):
         assert "create_chart" in (Path(__file__).resolve().parents[1] / "docs" / name).read_text(encoding="utf-8")
 
 
+def test_feedback_controls_contract(page):
+    _, html = page
+    assert "問題、圖釘位置、查詢紀錄與回饋內容會保存在本服務的主機上" in html
+    script = (STATIC / "p0b-ask.js").read_text(encoding="utf-8")
+    for kept in ("/api/feedback", "aria-pressed", "data.thread_id", "data.turn", "這輪回答有幫助", "這輪回答有問題",
+                 "請勿填寫個資", "500", "無法送出回饋。"):
+        assert kept in script
+    # The codes are the stored contract; the labels are what the reader sees.
+    for code, label in [("wrong_numbers", "數字或結果有誤"), ("misunderstood", "誤解問題（範圍、期間、屋型不對）"),
+                        ("bad_chart", "圖表不對或看不懂"), ("wrongly_refused", "不該拒答或追問"), ("slow", "回答太慢")]:
+        assert code in script and label in script
+
+
 def test_scripts_never_inject_markup_and_parse():
     script = (STATIC / "p0b-ask.js").read_text(encoding="utf-8")
     for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):

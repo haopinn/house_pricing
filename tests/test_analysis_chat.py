@@ -3,7 +3,6 @@ import copy
 import json
 import subprocess
 from datetime import date
-from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -125,8 +124,10 @@ def test_oldest_thread_is_dropped_past_the_cap(monkeypatch):
     monkeypatch.setattr("app.analysis_chat.MAX_THREADS", 2)
     chat, _ = talk(*[patch(analysis="summary")] * 5)
     a, _, c = (chat.ask(None, "最近房價", LON, LAT)["thread_id"] for _ in range(3))
-    assert chat.ask(a, "再問", LON, LAT)["turn"] == 1   # dropped, so it starts over
-    assert chat.ask(c, "再問", LON, LAT)["turn"] == 2   # still kept
+    again = chat.ask(a, "再問", LON, LAT)
+    assert again["turn"] == 1 and again["thread_id"] != a   # dropped, so it starts over under a fresh id
+    kept = chat.ask(c, "再問", LON, LAT)
+    assert (kept["thread_id"], kept["turn"]) == (c, 2)   # still kept, so it goes on
 
 
 def test_missing_inputs_are_asked_for_by_the_program():
@@ -339,19 +340,30 @@ class ChatMachine(stateful.RuleBasedStateMachine):
             expected["radius_m"] = step.radius_m
         return expected
 
-    def admit(self, thread):
-        # Mirrors the store: the asked thread becomes the most recent, and the least recent is dropped past the cap.
-        if thread in self.order:
-            self.order.remove(thread)
+    def admit(self, thread, state):
+        # Mirrors the store: a new id becomes the most recent, and the least recent is dropped past the cap.
         self.order.append(thread)
-        self.model.setdefault(thread, {"query": copy.deepcopy(DEFAULT_QUERY), "turn": 0, "pin": None})
+        self.model[thread] = state
         while len(self.order) > self.cap:
             del self.model[self.order.pop(0)]
 
     def begin(self, thread, step):
-        self.admit(thread)
         self.step = step
-        return copy.deepcopy(self.model[thread])
+        if thread in self.model:  # held: it becomes the most recent and goes on
+            self.order.remove(thread)
+            self.order.append(thread)
+            return copy.deepcopy(self.model[thread])
+        return {"query": copy.deepcopy(DEFAULT_QUERY), "turn": 0, "pin": None}  # new or dropped: starts over
+
+    def settle(self, thread, reply, state):
+        """A held thread keeps its id; any other gets a fresh one, so (thread_id, turn) never repeats."""
+        if thread in self.model:
+            assert reply["thread_id"] == thread
+            self.model[thread] = state
+        else:
+            assert reply["thread_id"] != thread and reply["thread_id"] not in self.model
+            self.admit(reply["thread_id"], state)
+        return reply["thread_id"]
 
     def answer(self, thread, step, pin):
         before = self.begin(thread, step)
@@ -360,34 +372,36 @@ class ChatMachine(stateful.RuleBasedStateMachine):
         changed = [field for field in DEFAULT_QUERY if query[field] != before["query"][field]]
         if before["pin"] is not None and before["pin"] != pin:
             changed.append("pin")  # listed after the fields, whether or not a field also changed
-        assert reply["thread_id"] == thread and reply["status"] == "answered"
+        assert reply["status"] == "answered"
         assert reply["query"] == query
         assert reply["changed"] == changed
         assert reply["turn"] == before["turn"] + 1
-        self.model[thread] = {"query": query, "turn": before["turn"] + 1, "pin": pin}
+        return self.settle(thread, reply, {"query": query, "turn": before["turn"] + 1, "pin": pin})
 
     def unsupported(self, thread, step, pin):
         before = self.begin(thread, step)
         reply = self.chat.ask(thread, QUESTION, *pin)
-        assert reply["thread_id"] == thread and reply["status"] == "unsupported"
+        assert reply["status"] == "unsupported"
         assert reply["query"] == before["query"] and reply["changed"] == []
         assert reply["turn"] == before["turn"] + 1  # the store counts this turn, the query does not change
-        self.model[thread] = {"query": before["query"], "turn": before["turn"] + 1, "pin": pin}
+        return self.settle(thread, reply, {"query": before["query"], "turn": before["turn"] + 1, "pin": pin})
 
     def failed(self, thread, pin):
+        held = thread in self.model
         before = self.begin(thread, ChatFailure(504, "模型回應逾時。"))
         with pytest.raises(ChatFailure):
             self.chat.ask(thread, QUESTION, *pin)
-        assert self.model[thread] == before  # no query, turn or pin change; only recency moved
+        if held:
+            assert self.model[thread] == before  # no query, turn or pin change; only recency moved
+        else:
+            self.admit(object(), before)  # the store opened a fresh id the client never learns
 
     @stateful.rule(target=threads, data=st.data())
     def start_thread(self, data):
         step = data.draw(self.fields(st.sampled_from(ANALYSES)))
-        thread = uuid4().hex
-        self.answer(thread, step, data.draw(st.sampled_from(PINS)))
-        return thread
+        return self.answer(None, step, data.draw(st.sampled_from(PINS)))
 
-    @stateful.rule(thread=threads, data=st.data())
+    @stateful.rule(target=threads, thread=threads, data=st.data())
     def follow_up(self, thread, data):
         known = self.model.get(thread)
         # A thread the store dropped starts over, and a patch with no analysis would ask a question instead of answering.
@@ -396,13 +410,13 @@ class ChatMachine(stateful.RuleBasedStateMachine):
         else:
             analysis = st.one_of(st.none(), st.sampled_from(ANALYSES))
         step = data.draw(self.fields(analysis))
-        self.answer(thread, step, data.draw(st.sampled_from(PINS)))
+        return self.answer(thread, step, data.draw(st.sampled_from(PINS)))
 
-    @stateful.rule(thread=threads, data=st.data())
+    @stateful.rule(target=threads, thread=threads, data=st.data())
     def unsupported_turn(self, thread, data):
         step = data.draw(self.fields(st.one_of(st.none(), st.sampled_from(ANALYSES))))
         step = step.model_copy(update={"intent": "unsupported", "reason": data.draw(st.sampled_from(REASONS))})
-        self.unsupported(thread, step, data.draw(st.sampled_from(PINS)))
+        return self.unsupported(thread, step, data.draw(st.sampled_from(PINS)))
 
     @stateful.rule(thread=threads, data=st.data())
     def failed_turn(self, thread, data):
