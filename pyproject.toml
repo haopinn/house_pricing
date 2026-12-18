@@ -25,7 +25,7 @@ p0b = [
     "pyproj>=3.6",
     "shapely>=2.0,<3",
 ]
-# Local MLflow tracking/registry for the pin model (data/mlflow) and the ExtraTrees baseline: uv run --locked --extra mlflow python -m scripts.pin_valuation_model
+# Local MLflow registry for the served single valuation model and its /api/ask monitoring (data/mlflow): uv run --locked --extra mlflow python -m scripts.pin_mlflow status
 mlflow = [
     "mlflow>=3.1,<4",
     "scikit-learn>=1.5",

@@ -775,4 +775,5 @@ class Conversation:
                 "answer": state["answer"], "changed": state["changed"], "query": state["current"],
                 "chart": chart,
                 "scopes": scopes,
+                "revision": (state.get("result") or {}).get("revision"),  # the Silver build the numbers came from
                 "evidence": evidence(state, trace, self.model)}

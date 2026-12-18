@@ -1,27 +1,24 @@
 """Acceptance tests for app.analysis_query. Expected values are worked out by hand."""
 import hashlib
 import json
-import sqlite3
-from collections import Counter
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, timedelta
+from pathlib import Path
 
 import polars as pl
 import pytest
 from hypothesis import given, settings, strategies as st
-from pyproj import Transformer
 
-from app.analysis_query import (DEAL_SCHEMA, EXCLUDED_SCHEMA, MIN_MEDIAN_N, MIN_SAMPLE_N, DealBook, analyze, load_book,
-                                locate_pin, open_connection, read_points)
+from app.analysis_query import (DEAL_SCHEMA, EXCLUDED_SCHEMA, MIN_MEDIAN_N, MIN_SAMPLE_N, DealBook, analyze,
+                                locate_pin, open_connection)
 from scripts.moa_villages import BuildError, load_boundary
-from scripts.pin_valuation_data import BUILDING_TYPES, COUNTIES, SPECIAL_NOTES, _resale_candidates
+from scripts.pin_valuation_data import COUNTIES
 from test_p0b_data import P_NONE, P_V1, boundary, wgs
-from test_p0b_service import live_world
+from test_silver_build import silver_book
 
 TODAY = date(2026, 12, 10)
 X, Y = 304000.0, 2771000.0
-INVERSE = Transformer.from_crs(3826, 4326, always_xy=True)
 PLACE = {"x": X, "y": Y, "county": "臺北市", "town": "信義區"}
 ALL = ["apartment", "midrise", "highrise"]
 SQM_PER_PING = 400 / 121
@@ -182,9 +179,9 @@ def sources(tmp_path):
     return write_batches(tmp_path, batches)
 
 
-def test_load_book_dedupes_keeps_apartments_and_counts_missing_age(sources):
+def test_the_book_dedupes_keeps_apartments_and_counts_missing_age(sources):
     mains, archives = sources
-    loaded = load_book(mains, archives, TODAY, COUNTIES)
+    loaded = silver_book(mains, archives, TODAY, COUNTIES)
     deals = loaded.deals.sort("building_type")
     assert deals["building_type"].to_list() == ["apartment", "highrise", "highrise"]
     assert deals["town"].to_list() == ["大安區", "信義區", "信義區"] and set(deals["county"]) == {"臺北市"}
@@ -198,30 +195,9 @@ def test_load_book_dedupes_keeps_apartments_and_counts_missing_age(sources):
     assert result["missing_age"] == 1
 
 
-def test_load_book_covers_the_main_island_by_default(sources):
-    deals = load_book(*sources, TODAY).deals
+def test_the_book_covers_the_main_island_by_default(sources):
+    deals = silver_book(*sources, TODAY).deals
     assert set(deals.select("county", "town").rows()) == {("臺北市", "信義區"), ("臺北市", "大安區"), ("桃園市", "中壢區")}
-
-
-def test_apartments_never_reach_existing_training_or_pin_data(sources):
-    mains, _ = sources
-    assert "apartment" not in BUILDING_TYPES.values()
-    released = {path.parent.name: date(2026, 11, 20) for path in mains}
-    rows = [r for path in mains for r in _resale_candidates(path, {}, released, TODAY, {"resale": Counter()})]
-    assert {r["building_type"] for r in rows} <= {"highrise", "midrise", None}
-    assert {r["record_id"]: r["reason"] for r in rows}["R3"] == "invalid_age"     # training still needs an age
-
-
-def test_read_points_projects_matched_addresses_only(tmp_path):
-    _, _, state = live_world(tmp_path)
-    lon, lat = INVERSE.transform(X, Y)
-    with closing(sqlite3.connect(state)) as db, db:
-        db.execute("UPDATE locations SET longitude=?, latitude=?, checked_epoch=1765000000 WHERE status='matched'",
-                   (lon, lat))
-    frame, epoch = read_points(state)
-    assert frame.columns == ["release", "row_id", "x", "y"] and frame.height == 4   # the fifth is pending
-    assert frame["x"][0] == pytest.approx(X, abs=0.01) and frame["y"][0] == pytest.approx(Y, abs=0.01)
-    assert epoch == 1765000000
 
 
 def test_locate_pin_uses_village_boundaries(tmp_path, monkeypatch):
@@ -261,14 +237,12 @@ def test_presale_is_recognised_by_a_completion_after_the_trade(tmp_path):
     # total_wan doubles as the record's name: the book does not keep record ids
     rows = [{**r, "總價元": r["總價元"] if r["編號"] == "NOPRICE" else str((i + 1) * 10_000_000)} for i, r in enumerate(rows)]
     pl.DataFrame([{**r, "source_release_id": main.parent.name} for r in rows]).write_parquet(main)
-    deals = load_book([main], [archive], TODAY).deals.sort("total_wan")
+    deals = silver_book([main], [archive], TODAY).deals.sort("total_wan")
+    # AFTER is a presale contract: the presale registers carry those, so the sales copy is dropped
     assert deals.select("total_wan", "age_years", "kind").rows() == [
-        (1000.0, 0.0, "resale"), (2000.0, 0.0, "resale"), (3000.0, None, "presale"), (4000.0, None, "resale"),
-        (5000.0, None, "resale")]
-    default = _resale_candidates(main, {}, {main.parent.name: date(2026, 11, 20)}, TODAY, {"resale": Counter()})
-    assert {r["record_id"]: r["reason"] for r in default} == {
-        "BEFORE": None, "SAME": None, "AFTER": "invalid_age", "BLANK": "invalid_age", "BROKEN": "invalid_age",
-        "NOPRICE": "invalid_price"}
+        (1000.0, 0.0, "resale"), (2000.0, 0.0, "resale"), (4000.0, None, "resale"), (5000.0, None, "resale")]
+    uncleaned = silver_book([main], [archive], TODAY, clean=False).deals.sort("total_wan")
+    assert uncleaned.filter(pl.col("total_wan") == 3000.0)["kind"].to_list() == ["presale"]
 
 
 def presale_mix(existing=5, presale=5):
@@ -338,36 +312,40 @@ def test_special_deals_and_impossible_prices_never_enter_the_book(tmp_path):
          source_row("7", "LOW", **{"總價元": "800000"}),                             # exactly 2
          source_row("8", "HIGH", **{"總價元": "200000000"})],                        # exactly 500
         [source_row("1", "TWICE", **{"備註": "急買急賣；"})]])
-    loaded = load_book(mains, archives, TODAY)
+    loaded = silver_book(mains, archives, TODAY)
+    # SPOUSE completes after the trade: a presale contract, carried by the presale registers instead
     assert sorted(loaded.deals.select("total_wan", "kind").rows()) == [
-        (80.0, "resale"), (2000.0, "presale"), (2000.0, "resale"), (20000.0, "resale")]
-    assert loaded.members.height == 4
+        (80.0, "resale"), (2000.0, "resale"), (20000.0, "resale")]
+    assert loaded.members.height == 3
     assert sorted(loaded.excluded["reason"].to_list()) == ["price_range", "price_range", "special", "special"]
     assert set(loaded.excluded.select("kind", "county", "town", "building_type", "trade_date").rows()) == {
         ("resale", "臺北市", "信義區", "highrise", date(2026, 8, 1))}
-    released = {main.parent.name: date(2026, 11, 20) for main in mains}
-    default = [r for main in mains for r in _resale_candidates(main, {}, released, TODAY, {"resale": Counter()})]
-    assert {r["record_id"] for r in default if r["reason"] is None} >= {"KIN", "TWICE", "CHEAP", "TYPO"}   # old pin training
 
 
 def test_the_special_notes_are_the_approved_list():
-    assert SPECIAL_NOTES == ("特殊關係", "親友", "親屬", "親等", "急買急賣", "債權", "債務", "抵償", "瑕疵", "漏水", "海砂",
-                             "輻射", "非自然", "標讓售", "標售", "合建", "建商與地主", "都更", "未登記建物", "持分", "贈與",
-                             "部分範圍")
+    seed = Path(__file__).resolve().parents[1] / "dbt/seeds/silver/silver_special_notes.csv"
+    assert tuple(seed.read_text(encoding="utf-8").split()[1:]) == (
+        "特殊關係", "親友", "親屬", "親等", "急買急賣", "債權", "債務", "抵償", "瑕疵", "漏水", "海砂",
+        "輻射", "非自然", "標讓售", "標售", "合建", "建商與地主", "都更", "未登記建物", "持分", "贈與", "部分範圍")
 
 
-@pytest.mark.parametrize("note,kept", [("含贈與之交易", False), ("本案有漏水情形", False), ("含未登記建物；", False),
-                                       ("其他增建；", True), ("頂樓加蓋；", True), ("夫妻共同購買", True), (None, True)])
-def test_a_note_decides_whether_a_deal_is_ordinary(tmp_path, note, kept):
-    rows = [source_row("1", "A", **{"備註": note}), source_row("2", "B")]
-    assert load_book(*write_batches(tmp_path, [rows]), TODAY).deals.height == (2 if kept else 1)
+NOTES = [("含贈與之交易", False), ("本案有漏水情形", False), ("含未登記建物；", False),
+         ("其他增建；", True), ("頂樓加蓋；", True), ("夫妻共同購買", True), (None, True)]
+
+
+def test_a_note_decides_whether_a_deal_is_ordinary(tmp_path):
+    """One build for every note: each deal's total names it (10,000 萬 times its position)."""
+    rows = [source_row(str(i), f"N{i}", **{"備註": note, "總價元": str((i + 1) * 10_000_000)})
+            for i, (note, _kept) in enumerate(NOTES)]
+    kept = set(silver_book(*write_batches(tmp_path, [rows]), TODAY).deals["total_wan"])
+    assert kept == {(i + 1) * 1000.0 for i, (_note, ordinary) in enumerate(NOTES) if ordinary}
 
 
 def test_a_release_without_notes_is_refused(tmp_path):
     row = source_row("1", "A")
     del row["備註"]
     with pytest.raises(BuildError):
-        load_book(*write_batches(tmp_path, [[row]]), TODAY)
+        silver_book(*write_batches(tmp_path, [[row]]), TODAY)
 
 
 def test_left_out_deals_are_counted_for_the_same_place_time_and_kind():
@@ -397,7 +375,7 @@ def test_official_historical_presale_uses_contract_and_excludes_transfer_proxy(t
                                            "source_area_description": "臺北市預售屋買賣"})
     other = source_row("b:2", "CANCELLED", **{"交易年月日": "1060301", "解約情形": "是"})
     paths, raw = write_batches(tmp_path, [[proxy], [old], [other]])
-    loaded = load_book(paths[:1], raw, TODAY, presales=paths[1:])
+    loaded = silver_book(paths[:1], raw, TODAY, presales=paths[1:])
     assert loaded.deals.select("kind", "trade_date", "price_wan_ping").rows() == [
         ("presale", date(2017, 2, 1), 50.0)
     ]
@@ -493,3 +471,13 @@ def test_a_median_is_shown_exactly_when_the_sample_is_large_enough(total, draws)
     assert counts["2025-Q4"] == split and counts["2026-Q3"] == total - split
     for label, value in zip(trend["x"], series["values"]):
         assert (value is None) == (counts[label] < MIN_MEDIAN_N), label
+
+
+def test_points_keyed_by_deal_give_the_same_located_deals_as_release_rows():
+    """The served build hands one point per deal (fct_located_deals); the view must equal the release-row path."""
+    data, by_row = book(), points()
+    with closing(open_connection(data, by_row)) as con:
+        expected = con.execute("SELECT * FROM located_deals ORDER BY deal_id").fetchall()
+        chosen = con.sql("SELECT deal_id, x, y FROM located_deals WHERE x IS NOT NULL").pl()
+    with closing(open_connection(replace(data, members=data.members.head(0)), chosen)) as con:
+        assert con.execute("SELECT * FROM located_deals ORDER BY deal_id").fetchall() == expected

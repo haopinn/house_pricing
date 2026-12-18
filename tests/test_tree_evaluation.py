@@ -1,12 +1,9 @@
 """Acceptance tests for the single model's data and protocol: what it may see, when it may go live, what is published."""
-import csv
 import hashlib
-import io
 import json
 import math
 from dataclasses import replace
 from datetime import date, timedelta
-from zipfile import ZipFile
 
 import numpy as np
 import polars as pl
@@ -16,8 +13,8 @@ from hypothesis import given, settings, strategies as st
 from scripts import tree_model
 from scripts.hedonic_model import load_hedonic, save
 from scripts.tree_model import (WINDOWS, block_folds, calibration_split, evaluation_frame, fence, fit, half_widths, main,
-                                paired_interval, predict_log, presale_register, publish, release_days, split, verdict, verify)
-from test_analysis_query import KIN, TODAY, book, deal, points
+                                paired_interval, predict_log, publish, release_days, split, verdict, verify)
+from test_analysis_query import book, deal, points
 
 ORIGIN, END = date(2026, 1, 1), date(2026, 6, 10)
 
@@ -56,47 +53,6 @@ def test_a_deal_is_known_after_ninety_days_and_not_before_it_was_first_published
     assert rows[1]["available_on"] == date(2025, 5, 2)               # trade + 90 days; r1 is the first release
     assert rows[2]["available_on"] == date(2025, 6, 30)              # presale: public only once handed over
     assert (rows[1]["x"], rows[1]["y"]) == (1.0, 2.0) and rows[3]["x"] is None
-
-
-def presale_zip(folder, rows, county="臺中市"):
-    """One official package with presale contracts; every row overrides one ordinary contract at 50 萬元/坪."""
-    contract = {"鄉鎮市區": "西屯區", "交易標的": "房地(土地+建物)+車位", "交易年月日": "1150701", "主要用途": "住家用",
-                "建物型態": "住宅大樓(11層含以上有電梯)", "建物移轉總面積平方公尺": str(50 * 400 / 121),
-                "建物現況格局-房": "3", "建築完成年月": "", "總價元": "22000000", "車位總價元": "2000000",
-                "車位移轉總面積平方公尺": str(10 * 400 / 121), "編號": "A", "備註": "", "建案名稱": "甲", "解約情形": ""}
-
-    def table(lines):
-        out = io.StringIO()
-        csv.writer(out).writerows(lines)
-        return out.getvalue()
-
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "raw.zip"
-    with ZipFile(path, "w") as bundle:
-        bundle.writestr("manifest.csv", table([["name", "schema", "description"],
-                                               ["b_lvr_land_b.csv", "schema-main-sale.csv", f"{county}預售屋買賣"]]))
-        bundle.writestr("schema-main-sale.csv", table([["name", "title"], *[[c, c] for c in contract]]))
-        bundle.writestr("b_lvr_land_b.csv", table([list(contract), list(contract),
-                                                   *[list({**contract, **row}.values()) for row in rows]]))
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    path = path.rename(folder / f"sha256-{digest}.zip")
-    path.with_suffix(".json").write_text(json.dumps({"downloaded_at_utc": "2026-11-24T20:00:00+00:00", "sha256": digest}))
-    return path
-
-
-def test_presale_contracts_come_from_the_official_register(tmp_path):
-    first = presale_zip(tmp_path / "season=115S2", [
-        {}, {"編號": "KIN", "備註": KIN}, {"編號": "TYPO", "總價元": "2900000000"}, {"編號": "GONE", "解約情形": "全部解約"},
-        {"編號": "SHOP", "主要用途": "商業用"}, {"編號": "LATER"}])
-    second = presale_zip(tmp_path / "season=115S3", [{"編號": "LATER", "備註": "急買急賣"}, {"編號": "B", "交易年月日": "1150601"}])
-    frame = presale_register([first, second], release_days([first, second]), TODAY)
-    assert sorted(frame.select("trade_date", "available_on").rows()) == [
-        (date(2026, 6, 1), date(2026, 9, 30)),                       # published with the quarter that ends in September
-        (date(2026, 7, 1), date(2026, 9, 29))]                       # ninety days after the contract
-    row = frame.filter(pl.col("trade_date") == date(2026, 7, 1)).row(0, named=True)
-    assert (row["county"], row["town"], row["building_type"], row["kind"], row["rooms"]) == ("臺中市", "西屯區", "highrise", "presale", 3)
-    assert row["price_wan_ping"] == pytest.approx(50) and row["area_ping"] == pytest.approx(40)
-    assert row["age_years"] is row["x"] is row["y"] is None
 
 
 def group(prices, kind="resale", town="信義區"):

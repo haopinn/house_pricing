@@ -8,7 +8,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.p0b as p0b
-from scripts.moa_villages import load_boundary
 from test_p0b_service import ORIGIN, live_world
 
 STATIC = Path(p0b.ASSETS) / "static"
@@ -16,10 +15,8 @@ STATIC = Path(p0b.ASSETS) / "static"
 
 @pytest.fixture
 def page(tmp_path):
-    boundary_path, main_path, state = live_world(tmp_path)
-    prepared = load_boundary(boundary_path)
-    with TestClient(p0b.create_app(p0b.live_source(prepared, [main_path], state), prepared),
-                    base_url=ORIGIN["Origin"]) as session:
+    prepared, source, _ = live_world(tmp_path)
+    with TestClient(p0b.create_app(source, prepared), base_url=ORIGIN["Origin"]) as session:
         yield session, session.get("/").text
 
 

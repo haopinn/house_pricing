@@ -1,7 +1,7 @@
 # North Star：Taiwan Housing GeoAsk
 
 > 這份文件定義本 repo 的**終極目標、系統架構與里程碑**。每個 session 開始前先讀這份；所做的工作都應能對應到下方架構圖的某個節點與某個里程碑。
-> 最後更新：2026-12-17
+> 最後更新：2026-12-18
 
 ## 1. 終極目標
 
@@ -67,9 +67,9 @@ flowchart TB
   subgraph WH["③ Lakehouse（Parquet + DuckDB + dbt）"]
     direction LR
     B["Bronze✅<br/>raw ZIP snapshot<br/>hash + release_id"]
-    SV["Silver🟡（P2a）<br/>stg_lvr__*✅<br/>int_deals 清理旗標與去重⬜<br/>geocode join⬜ 路段字典⬜<br/>現況：app 以 Python 組裝"]
+    SV["Silver✅（P2a）<br/>stg／int／fct✅ geocode join✅<br/>路段字典⬜"]
     GD["Gold⬜<br/>核心指標 mart（棟／路段／行政區）<br/>point-in-time 特徵表<br/>每日 build、build ID"]
-    DQ["DQ／Quarantine🟡<br/>dbt tests✅ preflight🟡<br/>release DQ 摘要⬜"]
+    DQ["DQ／Quarantine🟡<br/>dbt tests✅ preflight🟡<br/>release DQ 摘要✅"]
   end
 
   subgraph FE["④ 空間特徵（point-in-time）⬜"]
@@ -182,7 +182,7 @@ sequenceDiagram
 
 | # | 里程碑 | 驗收條件（exit criteria） | 狀態 |
 |---|---|---|---|
-| 01 | **Spatial Data Foundation**（DE / GIS；P1–P4 的資料可信度，H2） | 近 10 年（2017 起）買賣、預售、租賃可安全重跑；dbt Silver（清理旗標、車位拆分、去重、geocode join）取代 Python 路徑並通過對等檢查；geocode 附 precision（`building`／`road_center`＋`provider`）；每日 build＋SQLite 快照 SHA-256；dbt tests 產出 release DQ 摘要（含逐年覆蓋率，不設門檻）；路段字典 | 🟡 買賣 2017 起已回補、staging＋dbt tests 完成；MOA 門牌 189,249／493,903 棟已定位（38.3%，含租賃；2017–2022 歷史門牌未入列，只沿用既有比對；2026-12-16），待查 296,615；地號中心點 9,598 暫停；Silver 仍由 Python 組裝（`app/analysis_query.py` 的 `load_book`） |
+| 01 | **Spatial Data Foundation**（DE / GIS；P1–P4 的資料可信度，H2） | 近 10 年（2017 起）買賣、預售、租賃可安全重跑；dbt Silver（清理旗標、車位拆分、去重、geocode join）取代 Python 路徑並通過對等檢查；geocode 附 precision（`building`／`road_center`＋`provider`）；每日 build＋SQLite 快照 SHA-256；dbt tests 產出 release DQ 摘要（含逐年覆蓋率，不設門檻）；路段字典 | 🟡 P2a 完成（2026-12-18）：dbt Silver 取代 Python 組裝，app 讀 `CURRENT` 指向的 build；1,501,005 筆成交與 19 縣市舊 Python 成交簿逐列對等，零差異；真實 build 66 s、60／60 節點通過；定位成交 301,897 筆（佇列 196,314、歷史 105,583）；DQ 摘要含逐年覆蓋（成屋 2023 年 42,335／71,857，58.9%）；記憶體未達目標（:8001 常駐 0.92 GiB、峰值 1.07 GiB，目標 ≤1.0／≤1.5 GiB；換 build 後常駐約 1.1 GiB）。買賣 2017 起已回補、staging＋dbt tests 完成；MOA 門牌 189,249／493,903 棟已定位（38.3%，含租賃；2026-12-16）；地號中心點 9,598 暫停；路段字典待 P2b |
 | 02 | **Interactive Housing Explorer**（P1、P4；H1） | 路名（路段字典）與座標（落釘）兩種入口；棟 → 路段 → 行政區各層統計附 `n` 並標示層級；時間篩選 UI；公開實例只顯示彙總；地圖、摘要與問答共用同一 build `revision` | 🟡 落釘入口、可比成交、趨勢附 `n` 已完成；路名搜尋、時間篩選、公開彙總化待做（P2b、P2c） |
 | 03 | **Spatial Data Science**（P2；H3） | 樹模型殘差的 Global／Local Moran（LISA）與權重矩陣敏感度；partial pooling 與逐層退回比較；寫成研究文件。SAR／SEM／MGWR 與 kriging 往前時間回測 ⏸（重開條件：殘差仍有顯著空間自相關） | 🟡 行政區尺度 kernel／kriging PoC（未採用）；逐點 regression kriging 內插 PoC 與 variogram 診斷（非 point-in-time，未取代 baseline） |
 | 04 | **AVM**（P1、P2；H3、MLE） | M0 可比中位數、M1 Ridge、M2 樹模型在時間、空間、時空留出下比較；主指標 MAPE（附 MAE），依稀疏度分組報告；MLflow 紀錄；95% 區間由 `publish` 閘門檢查涵蓋率 | 🟡 單一模型（成屋、預售、租金）已發布，MAPE 成屋 13.8%（n=18,320）、租金 14.2%、預售 13.6%（2025-01 至 2026-12 四個測試期，見 [README](../README.md#估價誤差)）；待依稀疏度分組；擴充暫停至 P2c，下一項為捷運距離特徵 |
@@ -247,6 +247,9 @@ Session 結束時：
 - 2026-12-16：空間層級 棟 → 路段 → 行政區（路段取自門牌字串）；里降為內部基礎設施。
 - 2026-12-16：dbt 成為 DE 主幹，點位每日 build（取代 2026-12-03 每次動作即時讀取）。
 - 2026-12-17：門牌 key 的路段數字統一為國字（`2段`／`２段` → `二段`）。
+- 2026-12-18：Silver 由 dbt 建置（`scripts.build_silver`），app 讀 `CURRENT` 指向的 build，`revision` 為 build ID；`CURRENT` 只在 dbt build（含 data tests）通過後移動，app 不需重啟。
+- 2026-12-18：成屋、預售、租賃共用一個 candidates macro，只有市場參數不同；訓練改讀 app 的預售登錄。
+- 2026-12-18：MOA 以一次唯讀拍攝匯出 Parquet 並記 SHA-256，不複製 SQLite，也不用 DuckDB sqlite extension 讀取。
 
 **服務與公開**
 - 2026-12-03：P0b 以 NLSC 村里界作第一個空間單位，村里年度中位數門檻 `n ≥ 5`；選里面板將在路名搜尋上線時換掉。
@@ -254,7 +257,9 @@ Session 結束時：
 - 2026-12-15：公開 demo 經 Cloudflare named tunnel 架在 homelab；公開實例只用本機 Qwen；對話留在記憶體，上限 500 個。
 - 2026-12-15：落釘問答每輪寫入本機 `data/p0b/chat_traces.sqlite`（含原文與座標，0600、不進 Git）。
 - 2026-12-16：公開實例只顯示彙總，關閉逐筆點位與 `/api/deals`（取代 2026-12-15 的公開逐筆點例外；P2c 實作）。
-- 2026-12-17：公開 demo 上線於使用者網域的子網域（apex 留給作品入口）；公開實例 systemd user unit 綁 8000，私人實例預設 8001。單一實例啟動峰值 6.71 GiB，兩個放不下，待 P2a 改讀 dbt 產物後解決。
+- 2026-12-17：公開 demo 上線於使用者網域的子網域（apex 留給作品入口）；公開實例 systemd user unit 綁 8000，私人實例預設 8001。單一實例啟動峰值 6.71 GiB。**更正（2026-12-18）：** 此為改版前實測；P2a 新程式實測峰值 1.07 GiB、常駐 0.92 GiB（換 build 後約 1.1 GiB）（舊 :8000 峰值 6.26 GiB、常駐 3.44 GiB）。兩個實例可同時執行：各約 1.0 GiB，峰值約 1.1 GiB（2026-12-18 併行實測）。
+- 2026-12-18：雙北落釘調查移除（`/api/pin-investigation`、舊估價模型與訓練包）；落釘概覽與問答以全臺本島為範圍，取代 2026-12-10 「`/api/pin-investigation` 維持雙北」。
+- 2026-12-18：地圖與村里面板改讀 Silver build（`TransactionCohort` 移除）；村里中位數改為萬元／坪，清理規則與問答相同，數字與舊 元/m² 面板不再可比。
 
 **模型與評估**
 - 2026-11-24：行政區尺度 kriging 未採用（`research/spatial_valuation_poc.md`）。
@@ -262,6 +267,7 @@ Session 結束時：
 - 2026-12-10：[單一模型](../research/single_model.md)：成屋、預售、租金共用一組樹，類型是一個變數。
 - 2026-12-14：估價區間為 95%，以模型截止後簽約的成交校準，`publish` 閘門要求涵蓋率 92–98%；模型檔 schema 2。
 - 2026-12-16：M04 主指標改為 MAPE；SAR／SEM／MGWR 與 kriging 回測 ⏸；捷運距離特徵排在 P2c 後。
+- 2026-12-18：單一模型登錄於 MLflow（`valuation-single`，version 1 為 champion）；`app.p0b --hedonic-registry` 讀 champion，與 `--hedonic` 互斥；`/api/ask` 每次估價寫入一筆彙總監測（無座標、非準確度），為 M04 暫停期間的例外。
 
 **Agent 與問答**
 - 2026-12-10：落釘開放自由輸入與多輪追問；模型只輸出要改的條件，SQL 由程式產生。

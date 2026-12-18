@@ -1,0 +1,12 @@
+[Unit]
+Description=House pricing Silver dbt build (P2a): a new build directory, CURRENT moves only after dbt tests pass
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/haopinnn/house_pricing
+Environment=PYTHONUNBUFFERED=1
+# build_silver runs dbt from the project environment
+Environment=PATH=/home/haopinnn/house_pricing/.venv/bin:/usr/bin:/bin
+UMask=0077
+Nice=10
+ExecStart=/home/haopinnn/house_pricing/.venv/bin/python -m scripts.build_silver

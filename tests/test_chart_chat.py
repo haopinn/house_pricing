@@ -250,10 +250,10 @@ def test_radius_after_county_comparison_keeps_metrics_and_uses_local_grid(monkey
                 located.append(("r1", str(i), X + distance, Y))
     data = book(rows, ())
     monkeypatch.setattr(analysis_query, "locate_pin", lambda *_: PLACE)
-    monkeypatch.setattr(analysis_query, "read_points", lambda *_: (points(located), None))
+    monkeypatch.setattr(analysis_query.LiveAnalysis, "_points", lambda *_: (points(located), None))
     monkeypatch.setattr(analysis_query.LiveAnalysis, "_book", lambda *_: data)
     monkeypatch.setattr(chart_regions, "complete_years", lambda *_: (2023, 2025))
-    live = analysis_query.LiveAnalysis([], [], "unused", None)
+    live = analysis_query.LiveAnalysis(None, None)
     spec = {**REGIONAL["chart"], "color": "county"}
     chat, _ = talk(patch(analysis="chart", chart=spec), patch(radius_m=1000), patch(radius_m=500), query=live)
     district = chat.ask(None, "本縣市各區分色", LON, LAT)

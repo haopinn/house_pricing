@@ -341,15 +341,18 @@ def set_priorities(db: sqlite3.Connection, rows: list[tuple[str, str]]) -> dict[
                                "WHERE status = 'pending' AND method = 'address' GROUP BY priority").fetchall())
 
 
-def prioritize_addresses() -> dict[int, int]:
-    """Offline: queue addresses behind eligible LVR transactions first; returns pending address counts by priority."""
-    from .p0b_data import TransactionCohort, taipei_today  # p0b_data imports this module
+def prioritize_addresses(silver_root: Path | None = None) -> dict[int, int]:
+    """Offline: queue addresses behind resale deals of the served Silver build first; returns pending counts by priority."""
+    from .build_silver import OUTPUT_ROOT, current_build  # build_silver imports this module
 
-    cohort = TransactionCohort(release_paths(), taipei_today())
-    try:
-        rows = cohort.eligible_rows()
-    finally:
-        cohort.close()
+    build = current_build(silver_root or OUTPUT_ROOT)
+    if build is None:
+        raise PilotError("No Silver build yet; run python -m scripts.build_silver first")
+    queued = [path.parent.name for path in release_paths()]
+    resale = pl.read_parquet(build / "fct_deals.parquet", columns=["deal_id", "market"]).filter(
+        pl.col("market") == "resale")
+    members = pl.read_parquet(build / "fct_deal_members.parquet").join(resale, on="deal_id")
+    rows = list(members.filter(pl.col("release").is_in(queued)).select("release", "row_id").iter_rows())
     with open_writer(STATE) as db:
         if not is_prepared(db):
             raise PilotError("MOA location queue not prepared; run --prepare")

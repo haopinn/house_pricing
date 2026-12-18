@@ -19,17 +19,11 @@ gpd = pytest.importorskip("geopandas")
 pytest.importorskip("pyarrow")
 pytest.importorskip("pyproj")
 box = pytest.importorskip("shapely.geometry").box
-Polygon = pytest.importorskip("shapely.geometry").Polygon
-pytest.importorskip("fastapi")
-from fastapi.testclient import TestClient  # noqa: E402
 
-import app.p0b as p0b  # noqa: E402
-from app.p0b import create_app, live_source  # noqa: E402
 from scripts import geocode_moa_locations as moa  # noqa: E402
-from scripts import p0b_data as builder  # noqa: E402
 from scripts.moa_villages import load_boundary  # noqa: E402
 from test_geocode_moa_locations import Clock  # noqa: E402
-from test_p0b_data import AS_OF, P_NONE, P_OVERLAP, P_UNNAMED, P_V1, P_V2, boundary, row, sha, wgs  # noqa: E402
+from test_p0b_data import P_NONE, P_OVERLAP, P_UNNAMED, P_V1, P_V2, boundary, row, sha, wgs  # noqa: E402
 
 ORIGIN = "http://127.0.0.1"
 A = "1000101001"
@@ -131,63 +125,7 @@ def test_failed_village_write_rolls_back_the_geocode_status(tmp_path):
         assert db.execute("SELECT count(*) FROM location_villages").fetchone()[0] == 0
 
 
-def mixed_cache_world(tmp_path: Path):
-    """Seven matches: current cache, old-SHA cache, moved coordinates, no cache, multiple, unnamed and no_hit."""
-    boundary_path = boundary(tmp_path / "boundary")
-    boundary_obj = load_boundary(boundary_path)
-    rows = [transaction(RELEASE, str(i), address(i)) for i in range(1, 8)]
-    state, mains = make_state(tmp_path, {RELEASE: rows})
-    keys = keys_for(state)
-    village = moa.VillageWriter(boundary_obj)
-    points = {1: P_V1, 2: P_V1, 3: P_V1, 4: P_V1, 5: P_OVERLAP, 6: P_UNNAMED, 7: P_NONE}
-    for number, point in points.items():
-        commit_match(state, village, keys[(RELEASE, str(number))], point)
-    with closing(sqlite3.connect(state)) as db, db:
-        db.execute("UPDATE location_villages SET boundary_sha256 = ? WHERE location_key = ?",
-                   ("0" * 64, keys[(RELEASE, "2")]))          # old boundary hash only
-        db.execute("UPDATE locations SET longitude=?, latitude=? WHERE location_key=?",
-                   (*wgs(*P_V2), keys[(RELEASE, "3")]))       # coordinates moved; cache still has the old point
-        db.execute("DELETE FROM location_villages WHERE location_key=?", (keys[(RELEASE, "4")],))  # never cached
-    return boundary_obj, state, mains, keys
-
-
-def explorer(monkeypatch, boundary_obj, mains, state) -> TestClient:
-    monkeypatch.setattr(p0b, "taipei_today", lambda: AS_OF)
-    return TestClient(create_app(live_source(boundary_obj, mains, state), boundary_obj), base_url=ORIGIN)
-
-
-def scope_located(browser, code: str) -> int:
-    return browser.get(f"/api/scope?village_code={code}").json()["located"]
-
-
-def test_village_scope_counts_rows_whose_cache_is_missing_stale_or_moved(tmp_path, monkeypatch):
-    boundary_obj, state, mains, _ = mixed_cache_world(tmp_path)
-    with explorer(monkeypatch, boundary_obj, mains, state) as browser:
-        assert scope_located(browser, A) == 3 and scope_located(browser, B) == 1
-        assert scope_located(browser, "1000104001") == 0  # the overlapping point is 'multiple', never assigned
-        assert browser.get("/api/overview").json()["count"] == 4
-
-
-def test_village_scope_keeps_a_point_outside_the_simplified_display_box(tmp_path, monkeypatch):
-    root = tmp_path / "boundary"
-    root.mkdir()
-    path = root / "villages-epsg3826.parquet"
-    spur = Polygon([(250000, 2770000), (250100, 2770000), (250100, 2770040), (250115, 2770050),
-                    (250100, 2770060), (250100, 2770100), (250000, 2770100)])
-    gpd.GeoDataFrame({"VILLCODE": [A], "COUNTYNAME": ["臺北市"], "TOWNNAME": ["中正區"], "VILLNAME": ["仁愛里"]},
-                     geometry=[spur], crs="EPSG:3826").to_parquet(path)
-    (root / "manifest.json").write_text(json.dumps({"files": {path.name: sha(path)}}), encoding="utf-8")
-    boundary_obj = load_boundary(path)
-    point = (250110, 2770050)
-    # The fixture discriminates: the point is assigned by the exact polygon but lies outside the display box.
-    assert wgs(*point)[0] > boundary_obj.table.row(0, named=True)["max_lon"]
-    state, mains = make_state(tmp_path, {RELEASE: [transaction(RELEASE, "1", address(1))]})
-    commit_match(state, moa.VillageWriter(boundary_obj), keys_for(state)[(RELEASE, "1")], point)
-    with explorer(monkeypatch, boundary_obj, mains, state) as browser:
-        assert scope_located(browser, A) == 1
-
-
-def test_matched_address_index_is_prepared_optional_for_reads_and_restored_by_backfill(tmp_path, monkeypatch):
+def test_matched_address_index_is_prepared_and_restored_by_backfill(tmp_path):
     boundary_path = boundary(tmp_path / "boundary")
     boundary_obj = load_boundary(boundary_path)
     state, mains = make_state(tmp_path, {RELEASE: [transaction(RELEASE, "1", address(1))]})
@@ -199,90 +137,10 @@ def test_matched_address_index_is_prepared_optional_for_reads_and_restored_by_ba
                               ).fetchone() is not None
 
     assert indexed()
-    with explorer(monkeypatch, boundary_obj, mains, state) as browser:
-        assert scope_located(browser, A) == 1
-        with closing(sqlite3.connect(state)) as db, db:
-            db.execute("DROP INDEX locations_matched_address")  # a state the writer has not migrated yet
-        assert scope_located(browser, A) == 1 and browser.get("/api/overview").json()["count"] == 1
-        moa.backfill_villages(state, boundary_path)
-        assert indexed() and scope_located(browser, A) == 1
-
-
-def test_cache_hits_and_every_fallback_reach_the_same_village(tmp_path, monkeypatch):
-    boundary_obj, state, mains, keys = mixed_cache_world(tmp_path)
-
-    located = builder.read_located(state, [RELEASE], boundary_obj.sha)
-    cached = {row_id: (code, status) for _, row_id, _, _, code, status in located}
-    assert cached["1"] == (A, "assigned")
-    assert cached["2"] == (None, None) and cached["3"] == (None, None) and cached["4"] == (None, None)
-    assert cached["5"] == (None, "multiple") and cached["6"] == (None, "unnamed") and cached["7"] == (None, "no_hit")
-
-    calls = []
-    original = boundary_obj.assigner.assign_pairs
-    monkeypatch.setattr(boundary_obj.assigner, "assign_pairs", lambda pairs: (calls.append(len(pairs)), original(pairs))[1])
-    cohort = builder.TransactionCohort(mains, AS_OF)
-    try:
-        tx = cohort.publish_located(boundary_obj, located)
-    finally:
-        cohort.close()
-    # Only the three stale or missing entries are polygon-tested; cached no_hit/multiple/unnamed never are.
-    assert calls == [3]
-    by_row = dict(zip(tx["source_row_id"].to_list(), zip(tx["village_code"].to_list(), tx["status"].to_list())))
-    assert by_row == {"1": (A, "assigned"), "2": (A, "assigned"), "3": ("1000102001", "assigned"),
-                      "4": (A, "assigned"), "5": (None, "multiple"), "6": (None, "unnamed"), "7": (None, "no_hit")}
-    # Live reads never write: the stale-hash cache row is still there, untouched.
-    assert [row for row in cache_rows(state) if row[1] == "0" * 64] == [(keys[(RELEASE, "2")], "0" * 64, A, "assigned")]
-
-
-def test_same_valid_address_in_two_transactions_is_one_location_two_views(tmp_path):
-    boundary_path = boundary(tmp_path / "boundary")
-    boundary_obj = load_boundary(boundary_path)
-    rows = [transaction(RELEASE, "1", address(9), record="R-1"), transaction(RELEASE, "2", address(9), record="R-2")]
-    state, mains = make_state(tmp_path, {RELEASE: rows})
-    keys = keys_for(state)
-    assert keys[(RELEASE, "1")] == keys[(RELEASE, "2")]
-    commit_match(state, moa.VillageWriter(boundary_obj), keys[(RELEASE, "1")], P_V1)
-    cohort = builder.TransactionCohort(mains, AS_OF)
-    try:
-        tx = cohort.publish_located(boundary_obj, builder.read_located(state, [RELEASE], boundary_obj.sha))
-    finally:
-        cohort.close()
-    assert sorted(tx["source_row_id"].to_list()) == ["1", "2"]
-    assert set(tx["village_code"].to_list()) == {A} and set(tx["status"].to_list()) == {"assigned"}
-
-
-def test_cross_release_duplicate_prefers_matched_copy_and_conflicts_drop_even_when_one_is_matched(tmp_path, monkeypatch):
-    boundary_path = boundary(tmp_path / "boundary")
-    boundary_obj = load_boundary(boundary_path)
-    releases = {
-        RELEASE: [transaction(RELEASE, "x1", address(7), record="R-dup"),
-                  transaction(RELEASE, "c1", address(8), record="R-conflict")],
-        OTHER: [transaction(OTHER, "x1", address(7), record="R-dup"),
-                transaction(OTHER, "c1", address(8), record="R-conflict", price="999")],
-    }
-    state, mains = make_state(tmp_path, releases)
-    keys = keys_for(state)
-    # Simulate an older state that linked only one occurrence of each duplicate.
     with closing(sqlite3.connect(state)) as db, db:
-        db.executemany("""UPDATE source_links SET location_key = NULL, input_status = 'review'
-            WHERE source_release_id = ? AND source_row_id = ?""", [(RELEASE, "x1"), (OTHER, "c1")])
-    village = moa.VillageWriter(boundary_obj)
-    commit_match(state, village, keys[(OTHER, "x1")], P_V1)      # the matched copy lives in the other release
-    commit_match(state, village, keys[(RELEASE, "c1")], P_V2)    # one occurrence of a rejected group
-
-    located = builder.read_located(state, [RELEASE, OTHER], boundary_obj.sha)
-    assert {(release, row_id) for release, row_id, *_ in located} == {(OTHER, "x1"), (RELEASE, "c1")}
-    cohort = builder.TransactionCohort(mains, AS_OF)
-    try:
-        live = cohort.publish_located(boundary_obj, located)
-        offline_counts, offline = cohort.publish([(r, i, x, y) for r, i, x, y, _, _ in located])
-    finally:
-        cohort.close()
-    assert live.select("source_release_id", "source_row_id", "village_code").rows() == [(OTHER, "x1", A)]
-    assert offline.select("source_release_id", "source_row_id").rows() == [(OTHER, "x1")]
-    assert offline_counts["exact_duplicates"] == 1 and offline_counts["conflicts"] == {"groups": 1, "rows": 2}
-    with explorer(monkeypatch, boundary_obj, mains, state) as browser:
-        assert scope_located(browser, A) == 1 and scope_located(browser, B) == 0
+        db.execute("DROP INDEX locations_matched_address")  # a state the writer has not migrated yet
+    moa.backfill_villages(state, boundary_path)
+    assert indexed()
 
 
 def test_backfill_is_local_idempotent_and_keeps_other_boundary_hashes(tmp_path):
@@ -316,32 +174,6 @@ def test_backfill_fails_closed_on_tampered_boundary_and_missing_state(tmp_path):
         assert db.execute("SELECT count(*) FROM location_villages").fetchone()[0] == 0
     with pytest.raises(moa.PilotError):
         moa.backfill_villages(tmp_path / "absent.sqlite3", boundary_path)
-
-
-def test_fifth_committed_trade_updates_the_explorer_without_restart(tmp_path, monkeypatch):
-    monkeypatch.setattr(p0b, "taipei_today", lambda: AS_OF)
-    boundary_path = boundary(tmp_path / "boundary")
-    boundary_obj = load_boundary(boundary_path)
-    rows = [transaction(RELEASE, str(i), address(i), price=str(100000 * i)) for i in range(1, 6)]
-    state, mains = make_state(tmp_path, {RELEASE: rows})
-    keys = keys_for(state)
-    village = moa.VillageWriter(boundary_obj)
-    for number in range(1, 5):
-        commit_match(state, village, keys[(RELEASE, str(number))], P_V1)
-    with closing(sqlite3.connect(state)) as db, db:
-        db.execute("DELETE FROM location_villages WHERE location_key = ?", (keys[(RELEASE, "1")],))
-    with TestClient(create_app(live_source(boundary_obj, mains, state), boundary_obj), base_url=ORIGIN) as browser:
-        assert browser.get("/api/overview").json()["count"] == 4
-        cached = browser.get(f"/api/scope?village_code={A}").json()
-        assert cached["located"] == 4 and "overview" not in cached
-        assert moa.backfill_villages(state, boundary_path)["written"] == 1
-        assert browser.get(f"/api/scope?village_code={A}").json()["revision"] == cached["revision"]
-        commit_match(state, village, keys[(RELEASE, "5")], P_V1)
-        after = browser.get(f"/api/scope?village_code={A}").json()
-        assert after["revision"] != cached["revision"] and after["located"] == 5
-        assert browser.get("/api/overview").json()["count"] == 5
-        annual = {row["year"]: row for row in after["annual"]}
-        assert annual[2024] == {"year": 2024, "n": 5, "median": 300000.0, "ping_wan": "99.2"}
 
 
 POINT_BASES = [P_V1, P_V2, P_UNNAMED, P_OVERLAP, P_NONE]
@@ -409,51 +241,3 @@ def test_backfill_twice_writes_nothing_new_for_any_points(data):
         expected = boundary_obj.assigner.assign_pairs(moved)
         for key, pair, (code, status) in zip(location_keys, moved, expected):
             assert cache[key] == (*pair, code, status)
-
-
-@settings(deadline=None, max_examples=15, suppress_health_check=[HealthCheck.function_scoped_fixture])  # autouse no_network is idempotent
-@given(data=st.data())
-def test_cache_and_fallback_agree_for_any_cache_state(data):
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        boundary_path = boundary(root / "boundary")
-        boundary_obj = load_boundary(boundary_path)
-        count = data.draw(st.integers(min_value=1, max_value=6))
-        state, mains = make_state(root, {RELEASE: [transaction(RELEASE, str(i), address(i)) for i in range(1, count + 1)]})
-        keys = keys_for(state)
-        village = moa.VillageWriter(boundary_obj)
-        row_ids = [str(i) for i in range(1, count + 1)]
-        points = []
-        for row_id in row_ids:
-            key = keys[(RELEASE, row_id)]
-            point = data.draw(projected_points())
-            points.append(point)
-            cache_state = data.draw(st.sampled_from(CACHE_STATES))
-            if cache_state == "stale":
-                # The cache holds another point's coordinates and village; the location has since moved to `point`.
-                current_village = boundary_obj.assigner.assign_pairs([wgs(*point)])[0][0]
-                others = [base for base in POINT_BASES
-                          if boundary_obj.assigner.assign_pairs([wgs(*base)])[0][0] != current_village]
-                commit_match(state, village, key, data.draw(st.sampled_from(others)))
-                with closing(sqlite3.connect(state)) as db, db:
-                    db.execute("UPDATE locations SET longitude=?, latitude=? WHERE location_key=?", (*wgs(*point), key))
-            else:
-                commit_match(state, village, key, point)
-                if cache_state == "missing":
-                    with closing(sqlite3.connect(state)) as db, db:
-                        db.execute("DELETE FROM location_villages WHERE location_key=?", (key,))
-                elif cache_state == "other_sha":
-                    with closing(sqlite3.connect(state)) as db, db:
-                        db.execute("UPDATE location_villages SET boundary_sha256=? WHERE location_key=?",
-                                   (FOREIGN_BOUNDARY, key))
-
-        expected = dict(zip(row_ids, boundary_obj.assigner.assign_pairs([wgs(*point) for point in points])))
-        located = builder.read_located(state, [RELEASE], boundary_obj.sha)
-        cohort = builder.TransactionCohort(mains, AS_OF)
-        try:
-            tx = cohort.publish_located(boundary_obj, located)
-        finally:
-            cohort.close()
-        assert tx.height == count
-        by_row = dict(zip(tx["source_row_id"].to_list(), zip(tx["village_code"].to_list(), tx["status"].to_list())))
-        assert by_row == expected

@@ -158,9 +158,8 @@ dbt 核對來源與暫存表的筆數，地圖和問答服務直接讀取 Parque
 
 | [服務端點](app/p0b.py) | 用途與版本管理 |
 |---|---|
-| `/api/ask` | 落釘問答。啟動時以 `--hedonic` 指定模型 JSON，載入時檢查內容雜湊。要切回舊版，需指定舊檔並重啟。目前未監測上線後的估價誤差。 |
+| `/api/ask` | 落釘問答。啟動時以 `--hedonic` 指定模型 JSON，或以 `--hedonic-registry` 讀取 MLflow champion（兩者互斥）。JSON 載入時檢查內容雜湊；要切回舊版，需指定舊檔並重啟。每次估價在 `data/mlflow/monitor.db` 記一筆彙總（市場、模型版本、狀態、區間寬度、時間，無座標），只記服務流量，不是估價準確度。 |
 | `/api/pin-overview` | 圖釘附近的年度平均單價和重抽樣信賴區間，直接使用成交資料。 |
-| `/api/pin-investigation` | 舊版雙北調查。可指定模型檔或使用本機 MLflow 管理模型版本。只監測服務流量、區間寬度與耗時。 |
 
 無法估價時，成屋和租金仍會顯示相似成交或租約的統計，樣本不足時會加註。預售屋只說明無法估價的原因。[模型服務測試](tests/test_tree_serving.py)
 
@@ -179,6 +178,22 @@ uv run --locked --all-extras --with pytest python -m pytest -q tests
 ```sh
 uv run --locked python -m scripts.run_lvr_pipeline
 ```
+
+### 資料建置（dbt Silver）
+
+```sh
+uv run --locked python -m scripts.build_silver
+```
+
+每次建置寫入 `data/warehouse/silver/<build_id>/`，包含 Parquet 格式的 dbt 產物與 `manifest.json`（輸入與匯出檔的 SHA-256、dbt 版本、測試結果）。只有 dbt build（含 data tests）通過後，`CURRENT` 才會移到新 build。app 讀取 `CURRENT`，變更時自動重新載入，不需重啟。`--as-of` 與 `--profile training` 的建置不會移動 `CURRENT`。保留最新 7 個通過的 build 與 `CURRENT` 指向的 build，失敗的 build 3 天後清除。
+
+每次建置也會產生 lineage 頁面（`tag:silver` 模型）。在本機開啟目前服務的 build：
+
+```sh
+uv run --locked python -m http.server 8085 --bind 127.0.0.1 --directory "data/warehouse/silver/$(cat data/warehouse/silver/CURRENT)/dbt-target"
+```
+
+再開啟 `http://127.0.0.1:8085`。每日建置由 systemd timer `house-pricing-silver-build.timer`（03:30 Asia/Taipei，unit 在 `systemd/`）執行；服務實例會自動換到新的 `CURRENT`。
 
 ## 專案目錄
 

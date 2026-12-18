@@ -12,9 +12,9 @@
 
 | 路徑 | 內容 |
 |---|---|
-| `app/` | P0b FastAPI 服務：地圖、落釘問答與圖表；模型呼叫集中在 `llm.py` |
-| `scripts/` | Ingestion 與 geocoding CLI：`download_lvr_sales`、`backfill_lvr_sales`、`prepare_lvr_parquet`、`run_lvr_pipeline`、`geocode_moa_*`、`geocode_tgos` |
-| `dbt/` | dbt-duckdb project：`staging/stg_lvr__{main,build,land,park}`、`marts/` |
+| `app/` | P0b FastAPI 服務：地圖、落釘問答與圖表；模型呼叫集中在 `llm.py`；讀取 Silver build 經 `silver.py` |
+| `scripts/` | Ingestion、Silver 建置與 geocoding CLI：`download_lvr_sales`、`backfill_lvr_sales`、`prepare_lvr_parquet`、`run_lvr_pipeline`、`build_silver`、`geocode_moa_*`、`geocode_tgos` |
+| `dbt/` | dbt-duckdb project：`staging/stg_lvr__{main,build,land,park}`、`marts/`；`silver/`（staging、intermediate、marts）與 seeds |
 | `docs/` | `north-star.md`、`phase-path.md`、`decision-log.md` 與資料層說明 |
 | `tests/` | pytest，使用合成 fixture，不依賴本機正式資料 |
 | `evals/` | 落釘問答題庫（`text_to_sql/`，Pydantic Evals）與 north-star probe |
@@ -27,6 +27,7 @@
 ```sh
 uv run --locked --all-extras --with pytest python -m pytest -q tests   # 測試（與 CI 相同；需要 extras）
 uv run --locked python -m scripts.run_lvr_pipeline      # 最新 release：download → Parquet → dbt build
+uv run --locked python -m scripts.build_silver   # Silver build（dbt）；app 讀 CURRENT
 uv run --locked python -m scripts.backfill_lvr_sales    # 季包回補（--start/--end）
 uv run --locked --extra p0b python -m app.p0b           # P0b 私人服務（127.0.0.1:8001；8000 給公開實例）
 .venv/bin/python -m scripts.geocode_moa_locations --status   # geocoding 進度（唯讀）

@@ -4,7 +4,11 @@ config-version: 2
 profile: house_pricing
 model-paths: ["models"]
 test-paths: ["tests"]
+seed-paths: ["seeds"]
 clean-targets: ["target", "dbt_packages"]
+
+on-run-start:
+  - "{{ silver_functions() }}"
 
 models:
   house_pricing:
@@ -12,3 +16,31 @@ models:
       +materialized: view
     marts:
       +materialized: table
+    # P2a Silver: built by scripts/build_silver.py (dbt build --select tag:silver), one directory per build.
+    silver:
+      +tags: ["silver"]
+      staging:
+        +materialized: view
+      intermediate:
+        +materialized: table
+      marts:
+        +materialized: external
+
+seeds:
+  house_pricing:
+    silver:
+      +tags: ["silver"]
+      silver_objects:
+        +column_types: {scope: varchar, object: varchar, has_parking: boolean}
+      silver_uses:
+        +column_types: {scope: varchar, use: varchar}
+      silver_building_types:
+        +column_types: {label: varchar, code: varchar}
+      silver_counties:
+        +column_types: {county: varchar}
+      silver_special_notes:
+        +column_types: {note: varchar}
+      silver_price_ranges:
+        +column_types: {kind: varchar, low: double, high: double}
+      silver_cancel_none:
+        +column_types: {value: varchar}
