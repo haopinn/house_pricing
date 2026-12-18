@@ -18,8 +18,6 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-from scripts.pin_valuation_model import CAL_DAYS, COVERAGE, QUANTILE, TEST_DAYS, _ridge_fit, _ridge_log
-
 SCHEMA_VERSION = 1
 TREE_SCHEMA_VERSION = 2  # 95% intervals with interval_level; readers older than 2026-12-14 refuse it
 KIND = "hedonic_ridge"
@@ -34,6 +32,28 @@ BASE_COLUMNS = 6  # log area, rooms, month index, midrise, apartment, age; one t
 # (name, design column, log change of price per unit). The area step is 10%; the time step is 12 months.
 EFFECTS = (("屋齡多 1 年", 5, 1.0), ("坪數多 10%", 0, math.log(1.1)), ("房數多 1 房", 1, 1.0),
            ("華廈相對住宅大樓", 3, 1.0), ("公寓相對住宅大樓", 4, 1.0), ("成交時間晚 1 年", 2, 12.0))
+
+
+RIDGE_ALPHA = 10.0
+TEST_DAYS, CAL_DAYS = 182, 91
+COVERAGE = (0.75, 0.85)
+QUANTILE = 0.8
+
+
+def _ridge_fit(X: np.ndarray, y: np.ndarray) -> dict:
+    mean, scale = X.mean(axis=0), X.std(axis=0)
+    if not np.isfinite(scale).all():
+        raise ValueError("invalid feature scale")
+    scale[scale < 1e-9] = 1.0
+    Z = (X - mean) / scale
+    intercept = float(y.mean())
+    coef = np.linalg.solve(Z.T @ Z + RIDGE_ALPHA * np.eye(Z.shape[1]), Z.T @ (y - intercept))
+    return {"mean": mean.tolist(), "scale": scale.tolist(), "coef": coef.tolist(), "intercept": intercept}
+
+
+def _ridge_log(ridge: dict, x: np.ndarray) -> float:
+    z = (np.asarray(x, dtype=float) - np.asarray(ridge["mean"])) / np.asarray(ridge["scale"])
+    return float(ridge["intercept"] + z @ np.asarray(ridge["coef"]))
 
 
 def _usable(row: dict) -> bool:
@@ -216,6 +236,17 @@ def build(rows: list[dict], as_of: date) -> dict:
     return _result(as_of, "experimental", None, fit(final_rows), half, metrics, effects(final_rows))
 
 
+def training_deals(as_of: date) -> pl.DataFrame:
+    """Deals of a training Silver build as of the valuation date, in the counties the Ridge model is backtested on."""
+    # Imported here: app.analysis_query imports this module.
+    from app.silver import load_silver
+    from scripts.build_silver import training_build
+    from scripts.pin_valuation_data import COUNTIES
+
+    deals = load_silver(training_build(as_of)).book.deals
+    return deals.filter(pl.col("county").is_in(list(COUNTIES)))
+
+
 def save(payload: dict, path: Path) -> None:
     """Write a new JSON file with owner-only permissions. Existing files are never replaced (FileExistsError)."""
     path = Path(path)
@@ -249,16 +280,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.output.exists():
         print("ERROR: output already exists", file=sys.stderr)
         return 1
-    # Imported here: app.analysis_query imports this module.
-    from app.analysis_query import load_book
-    from scripts.geocode_moa_locations import release_paths
     from scripts.p0b_data import taipei_today
-    from scripts.pin_valuation_data import COUNTIES, raw_archives
 
     as_of = args.as_of or taipei_today()
     try:
-        book = load_book(release_paths(), raw_archives(), as_of, COUNTIES)  # backtested on these only
-        payload = build(book.deals.filter(pl.col("kind") == "resale").to_dicts(), as_of)  # rents never train
+        payload = build(training_deals(as_of).filter(pl.col("kind") == "resale").to_dicts(), as_of)  # rents never train
         save(payload, args.output)
     except FileExistsError:
         print("ERROR: output already exists", file=sys.stderr)

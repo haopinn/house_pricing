@@ -1,0 +1,92 @@
+version: 2
+
+models:
+  - name: fct_deals
+    description: One row per deal of the cleaned deal book (app and training read this as DealBook.deals).
+    columns:
+      - name: deal_id
+        data_tests: [not_null, unique]
+      - name: county
+        data_tests: [not_null]
+      - name: trade_date
+        data_tests: [not_null]
+      - name: price_wan_ping
+        data_tests: [not_null]
+      - name: kind
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [resale, presale, rent, rent_reported]
+  - name: fct_deal_members
+    description: Every release occurrence (release, row_id) of a deal.
+    columns:
+      - name: deal_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('fct_deals')
+                field: deal_id
+  - name: fct_deal_exclusions
+    description: Records left out as special transactions or impossible unit prices, one row per record.
+    columns:
+      - name: reason
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [special, price_range]
+  - name: fct_deals_uncleaned
+    description: Deals without cleaning (sales releases only), for training comparisons.
+    columns:
+      - name: deal_id
+        data_tests: [not_null, unique]
+  - name: fct_deal_members_uncleaned
+    columns:
+      - name: deal_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('fct_deals_uncleaned')
+                field: deal_id
+  - name: fct_located_deals
+    description: Deals with a point (WGS84), the source of the point and the cached village for the build's boundary.
+    columns:
+      - name: deal_id
+        data_tests:
+          - not_null
+          - unique
+          - relationships:
+              arguments:
+                to: ref('fct_deals')
+                field: deal_id
+      - name: longitude
+        data_tests: [not_null]
+      - name: latitude
+        data_tests: [not_null]
+      - name: precision
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [building, road_center]
+      - name: provider
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [moa]
+  - name: dq_release_summary
+    description: Release DQ summary, one row per (kind, year of trade date) with geocode coverage; no threshold.
+    columns:
+      - name: kind
+        data_tests: [not_null]
+      - name: year
+        data_tests: [not_null]
+      - name: deals
+        data_tests: [not_null]
+      - name: located
+        data_tests: [not_null]
+  - name: fct_points
+    description: Every release row with a point, WGS84; training locates its deal books with it.
+    columns:
+      - name: longitude
+        data_tests: [not_null]

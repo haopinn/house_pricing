@@ -9,9 +9,10 @@ from hypothesis import example, given, settings, strategies as st
 
 import app.analysis_query as analysis_query
 import scripts.hedonic_model as hedonic_model
-from app.analysis_query import LiveAnalysis, analyze, load_book
+from app.analysis_query import LiveAnalysis, analyze
 from scripts.moa_villages import BuildError
 from scripts.pin_valuation_data import PING_SQM, PRICE_RANGE
+from test_silver_build import silver_book
 from test_analysis_query import (DEALS, KIN, PLACE, POINTS, SQM_PER_PING, TODAY, X, Y, book, deal, points, query,
                                  source_row, write_batches)
 
@@ -45,7 +46,7 @@ def rents_of(loaded):
 
 def test_a_lease_becomes_one_deal_priced_per_ping_and_month(tmp_path):
     mains, archives, rents = sources(tmp_path, [lease(1, "A")], [lease(1, "A"), lease(2, "B", **{"建築完成年月": ""})])
-    loaded = load_book(mains, archives, TODAY, rents=rents)
+    loaded = silver_book(mains, archives, TODAY, rents=rents)
     found = rents_of(loaded).sort("age_years", nulls_last=True)
     assert found.height == 2 and loaded.deals.height == 4            # A once although two releases list it
     row = found.row(0, named=True)
@@ -54,20 +55,25 @@ def test_a_lease_becomes_one_deal_priced_per_ping_and_month(tmp_path):
     assert (row["rooms"], row["age_years"]) == (3, 10.0) and row["area_ping"] == pytest.approx(28)
     assert found["age_years"].to_list() == [10.0, None]
     assert loaded.members.filter(pl.col("row_id").str.starts_with("c:")).height == 3
-    assert rents_of(load_book(mains, archives, TODAY)).height == 0   # without lease files nothing changes
+    assert rents_of(silver_book(mains, archives, TODAY)).height == 0   # without lease files nothing changes
 
 
-@pytest.mark.parametrize("changes,kept", [
+LEASE_CASES = [
     ({"主要用途": "集合住宅"}, True), ({"交易標的": "房地(土地+建物)"}, True), ({"交易標的": "建物"}, True),
     ({"租賃住宅服務": "一般代管"}, True), ({"備註": "租金總額含管理費；"}, True),
     ({"租賃住宅服務": "社會住宅代管"}, False), ({"租賃住宅服務": "社會住宅包租轉租"}, False),
     ({"出租型態": "分租套房"}, False), ({"出租型態": "獨立套房"}, False), ({"出租型態": ""}, False), ({"出租型態": None}, False),
     ({"交易標的": "租賃房屋+車位"}, False), ({"交易標的": "車位"}, False), ({"交易標的": "土地"}, False),
     ({"主要用途": "商業用"}, False), ({"建物型態": "透天厝"}, False), ({"租賃年月日": "1150800"}, False),
-    ({"總額元": "0"}, False), ({"建物總面積平方公尺": ""}, False), ({"編號": ""}, False)])
-def test_only_ordinary_whole_home_leases_count(tmp_path, changes, kept):
-    mains, archives, rents = sources(tmp_path, [lease(1, "A", **changes), lease(2, "B")])
-    assert rents_of(load_book(mains, archives, TODAY, rents=rents)).height == (2 if kept else 1)
+    ({"總額元": "0"}, False), ({"建物總面積平方公尺": ""}, False), ({"編號": ""}, False)]
+
+
+def test_only_ordinary_whole_home_leases_count(tmp_path):
+    """One build for every case: each lease's monthly total (25,000 plus its position) names it."""
+    leases = [lease(i, f"A{i}", **{"總額元": str(25_000 + i), **changes}) for i, (changes, _kept) in enumerate(LEASE_CASES)]
+    mains, archives, rents = sources(tmp_path, leases)
+    found = {round(total * 10_000) for total in rents_of(silver_book(mains, archives, TODAY, rents=rents))["total_wan"]}
+    assert found == {25_000 + i for i, (_changes, kept) in enumerate(LEASE_CASES) if kept}
 
 
 def test_special_and_impossible_leases_are_counted_as_left_out(tmp_path):
@@ -75,7 +81,7 @@ def test_special_and_impossible_leases_are_counted_as_left_out(tmp_path):
         lease(1, "KIN", **{"備註": KIN}), lease(2, "PART", **{"備註": "租賃建物部分範圍，且未計入共有部分面積"}),
         lease(3, "CHEAP", **{"總額元": "2799"}), lease(4, "DEAR", **{"總額元": "140001"}),
         lease(5, "LOW", **{"總額元": "2801"}), lease(6, "HIGH", **{"總額元": "139999"})])      # just inside 100 and 5,000
-    loaded = load_book(mains, archives, TODAY, rents=rents)
+    loaded = silver_book(mains, archives, TODAY, rents=rents)
     assert rents_of(loaded)["total_wan"].sort().to_list() == pytest.approx([0.2801, 13.9999])
     assert sorted(loaded.excluded["reason"].to_list()) == ["price_range", "price_range", "special", "special"]
     assert set(loaded.excluded["kind"]) == {"rent"}
@@ -84,12 +90,12 @@ def test_special_and_impossible_leases_are_counted_as_left_out(tmp_path):
 def test_an_old_release_without_the_lease_type_adds_no_rents(tmp_path):
     old = {k: v for k, v in lease(1, "OLD").items() if k not in ("出租型態", "租賃住宅服務")}
     mains, archives, rents = sources(tmp_path, [old], [lease(1, "NEW")])
-    assert rents_of(load_book(mains, archives, TODAY, rents=rents)).height == 1
+    assert rents_of(silver_book(mains, archives, TODAY, rents=rents)).height == 1
     broken = {k: v for k, v in lease(1, "X").items() if k != "總額元"}
     (tmp_path / "b").mkdir()
     mains, archives, rents = sources(tmp_path / "b", [broken])
     with pytest.raises(BuildError):
-        load_book(mains, archives, TODAY, rents=rents)
+        silver_book(mains, archives, TODAY, rents=rents)
 
 
 RENTS = [deal(200 + i, "信義區", "highrise", DAY, 2.0 + i / 10, 0.08 + i / 100, 10.0, "rent") for i in range(5)]
@@ -108,22 +114,15 @@ def test_rents_are_shown_in_dollars_per_ping_and_month_and_stay_out_of_sales():
 
 def test_the_pin_overview_never_mixes_in_rents(monkeypatch):
     monkeypatch.setattr(analysis_query, "locate_pin", lambda *_: PLACE)
-    monkeypatch.setattr(analysis_query, "read_points", lambda state: (points(POINTS + NEAR), None))
+    monkeypatch.setattr(LiveAnalysis, "_points", lambda *_: (points(POINTS + NEAR), None))
     monkeypatch.setattr(LiveAnalysis, "_book", lambda self, today: book(DEALS + RENTS))
-    result = LiveAnalysis([], [], "unused", None).overview(121.5, 25.0, TODAY)
+    result = LiveAnalysis(None, None).overview(121.5, 25.0, TODAY)
     assert result["n"] == 4 and result["presale"]["n"] == 0
-
-
-def test_the_live_book_is_loaded_with_the_lease_files(monkeypatch):
-    seen = {}
-    monkeypatch.setattr(analysis_query, "load_book", lambda mains, archives, today, **kw: seen.update(kw) or book())
-    LiveAnalysis(["m"], ["a"], "unused", None, rents=["r"])._book(TODAY)
-    assert seen == {"rents": ["r"]}
 
 
 def test_the_ridge_model_never_trains_on_rents(monkeypatch, tmp_path):
     seen = {}
-    monkeypatch.setattr(analysis_query, "load_book", lambda *_, **__: book(DEALS + RENTS))
+    monkeypatch.setattr(hedonic_model, "training_deals", lambda as_of: book(DEALS + RENTS).deals)
     monkeypatch.setattr(hedonic_model, "build", lambda rows, as_of: seen.update(rows=rows) or {
         "status": "unavailable", "reason": "x", "metrics": {}, "effects": []})
     assert hedonic_model.main(["--output", str(tmp_path / "m.json"), "--as-of", "2026-12-10"]) == 0
@@ -136,7 +135,7 @@ def test_historical_rent_chart_combines_reported_leases_without_polluting_whole_
     old_rows = [{**old, "編號": f"OLD{i}", "source_row_id": f"c:{i}", "總額元": str(28000 + 2800 * i)}
                 for i in range(5)]
     mains, archives, rents = sources(tmp_path, old_rows, [lease(1, "NEW")])
-    loaded = load_book(mains, archives, TODAY, rents=rents, presales=[])
+    loaded = silver_book(mains, archives, TODAY, rents=rents, presales=[])
     assert rents_of(loaded).height == 1
     result = analyze(loaded, points([]), query(analysis="chart", kind="rent_reported", months="since_2017",
                      chart={"kind": "line", "x": "time", "y": "price_wan_ping", "scope": "district"}), PLACE, TODAY)
@@ -158,12 +157,9 @@ RENT_EDGES = [bound + step for bound in (round(PRICE_RANGE["rent"][0] * 10_000 *
                                          round(PRICE_RANGE["rent"][1] * 10_000 * 28)) for step in (-1, 0, 1)]
 
 
-@settings(deadline=None, max_examples=20)
-# Each bound and its outside neighbour on every run; generation alone does not reach them reliably.
-@example(leases=[(RENT_EDGES[0], False)])
-@example(leases=[(RENT_EDGES[1], False)])
-@example(leases=[(RENT_EDGES[4], False)])
-@example(leases=[(RENT_EDGES[5], False)])
+# Each example is a dbt build, so the bounds and their outside neighbours share one example and few others run.
+@settings(deadline=None, max_examples=3)
+@example(leases=[(edge, special) for edge in RENT_EDGES for special in (False, True)])
 @given(leases=st.lists(st.tuples(st.one_of(st.sampled_from(RENT_EDGES), st.integers(min_value=1, max_value=200_000)),
                                  st.booleans()), min_size=1, max_size=8))
 def test_every_lease_is_kept_or_counted_as_left_out(leases):
@@ -171,7 +167,7 @@ def test_every_lease_is_kept_or_counted_as_left_out(leases):
             for i, (total, special) in enumerate(leases)]
     with tempfile.TemporaryDirectory() as directory:
         mains, archives, rents = sources(Path(directory), rows)
-        loaded = load_book(mains, archives, TODAY, rents=rents)
+        loaded = silver_book(mains, archives, TODAY, rents=rents)
     low, high = PRICE_RANGE["rent"]
     area_sqm = float(str(28 * SQM_PER_PING))
     # Independent fate per lease: None when kept, otherwise the reason it is left out.

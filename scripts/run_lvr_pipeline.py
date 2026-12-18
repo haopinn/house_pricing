@@ -62,7 +62,7 @@ def run_dbt_build(
             str(profile_dir),
         ]
         subprocess.run([*common[:1], "debug", *common[1:]], cwd=PROJECT_ROOT, env=env, check=True)
-        subprocess.run([*common[:1], "build", *common[1:]], cwd=PROJECT_ROOT, env=env, check=True)
+        subprocess.run([*common[:1], "build", "--exclude", "tag:silver", *common[1:]], cwd=PROJECT_ROOT, env=env, check=True)
 
 
 def _as_yaml_profile(profile: dict[str, Any]) -> str:

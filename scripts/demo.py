@@ -12,6 +12,8 @@ import app.p0b as p0b
 from app.analysis_chat import Conversation
 from app.analysis_query import LiveAnalysis
 from app.chat_trace import ChatTrace
+from app.silver import SilverSource
+from scripts import build_silver
 from scripts.moa_villages import load_boundary
 
 # shortcut: demo reuses test fixtures; move them to a fixtures module if the demo grows
@@ -54,9 +56,12 @@ def build(root):
     state = root / "state.sqlite3"
     geocode(state, [(mains[0].parent.name, str(i), *site) for i, site in enumerate(sites)])
     p0b.taipei_today = lambda: TODAY
-    source = p0b.live_source(prepared, mains, state)
-    analysis = LiveAnalysis(mains, archives, state, prepared)
-    return p0b.create_app(source, prepared, FakeClassifier(), deals=p0b.deal_lookup(source, mains),
+    build_silver.build("app", TODAY, root / "silver", sources={"sales": mains, "presale": [], "rent": [], "history": []},
+                       archives=archives, state=state, boundary=prepared, update_current=True, threads=1)
+    silver = SilverSource(root / "silver")
+    source = p0b.SilverMap(silver, prepared)
+    analysis = LiveAnalysis(silver, prepared)
+    return p0b.create_app(source, prepared, FakeClassifier(), deals=p0b.deal_lookup(source),
                           pin_overview=analysis.overview,
                           conversation=Conversation(interpret, analysis, p0b.taipei_today,
                                                     trace=ChatTrace(root / "p0b" / "chat_traces.sqlite")))

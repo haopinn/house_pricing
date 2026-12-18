@@ -19,46 +19,36 @@ M04、M05 擴充暫停至 P2c 完成（修 bug 除外）。
 第一個空間單位採 NLSC `2026-08-17` 版村里界，只計唯一落入一個具名村里的已定位成交（`status = assigned`），排除宜蘭縣龜山島。[村里界研究](../research/nlsc-village-boundaries.md)。選里面板將在 P2c 以路段取代；村里界繼續用於圖釘落區與 geocode 行政區防呆。
 
 - **啟動：** `uv run --locked --extra p0b python -m app.p0b [--port 8001]`，綁 `127.0.0.1`。公開 demo 是 user unit `house-pricing-p0b-public`（port 8000，`--public-origin https://<host> --local-qwen`，公開實例不得用雲端模型），經 Cloudflare tunnel 轉入。
-- **讀取：** 每次開頁、清除選取、選里或問答，從 MOA SQLite 讀一次已提交的定位。`/api/overview` 讀全部定位；`/api/scope` 與村里問答只讀所選村里外框（外擴約 100 m）內的定位，再依村里代碼精確過濾。`revision` 按查詢範圍計（P2a 改為 dbt build ID）。
+- **讀取：** 從 `CURRENT` 指向的 Silver build 讀取（P2a），不再每次動作讀 MOA SQLite。app 載入一次，`CURRENT` 變更時重新載入，不需重啟。`revision` 為 build ID。
 - **村里摘要：** `/api/villages` 依視窗載入多邊形（zoom ≥ 11）；`/api/scope` 與 `/api/chat`（兩題固定問答）回傳村里年度表（2022–2026；n=0 無已定位成交，n 1–4 樣本不足，n ≥ 5 才給中位數）。
 - **前端：** 全臺滿版地圖與群聚。滑過成交點顯示該位置摘要，點一下顯示全部成交明細（含門牌，`/api/deals`；公開實例將在 P2c 關閉）。
-- **離線建置（保留）：** `scripts/p0b_data.py build` 讀取已釘選的 LVR release 與 MOA 定位狀態，輸出新目錄與含 SHA-256 的 `manifest.json`；既有目錄不覆寫，界線 hash 不符即失敗。
+- **離線建置（已移除，2026-12-18）：** `scripts/p0b_data.py build` 已刪除，由 `scripts.build_silver` 取代（見 P2a）。
 
-### P0b 落釘調查（③–⑥、⑧）
+### P0b 雙北落釘調查（已於 2026-12-18 移除）
 
-私有地圖可放置或拖曳圖釘。`/api/pin-investigation` 查詢雙北 1 公里內近五年的住宅大樓與華廈。成屋每次查詢以一次唯讀 SQLite 交易取得附近已提交的 MOA 點位，再關聯既有成交 Parquet。地圖彙總點、季度中位數及 95% 信賴區間共用同一查詢結果。預售價格沿用本機 ZIP，點位取自當次讀取的官方 CSV。服務啟動可選用經核准的模型參數。
-
-訓練資料包供離線重現與回測。重跑同一版資料時可傳入原資料包及新模型檔名。使用更新資料時先建置新包，再指定新模型檔。回測通過的鎖版參數可用 `--pin-model` 載入，呈現經校準的 80% 單戶預測區間（`scripts/pin_valuation_model.py` 的 `QUANTILE = 0.8`）。落釘問答的合理價改用[單一模型](../research/single_model.md)，為 95% 區間。
-
-```sh
-uv run --locked --extra p0b python -m scripts.pin_valuation_data build --output data/pin-valuation-next
-uv run --locked --extra p0b --with 'scikit-learn==1.9.1' python -m scripts.pin_valuation_model --data data/pin-valuation-next --output data/pin-valuation-next/model.json
-uv run --locked --extra p0b python -m app.p0b --pin-model data/pin-valuation-next/model.json
-```
+雙北落釘調查（`/api/pin-investigation`、`--pin-model`、`--pin-registry`、`--presale-points` 與訓練資料包）已移除，由全臺的落釘概覽（`/api/pin-overview`）與落釘問答取代。
 
 #### 本機 MLflow 登錄與監測（M04 紀錄）
 
-使用 `--extra mlflow`（MLflow 與 scikit-learn）。追蹤與登錄存於 `data/mlflow/mlflow.db`，成品存於 `data/mlflow/artifacts`，與 MOA SQLite 分開。每個市場各一個 run，記錄資料 SHA-256、git commit、參數、診斷、holdout MAE、列數、覆蓋率與方差參數；失敗或不可用的建置也會留下 run（`--no-mlflow` 可略過）。只有 `published` 的模型會註冊為 `pin-valuation-resale` 或 `pin-valuation-presale`，成品是結構化 JSON，不使用 pickle。
+使用 `--extra mlflow`。追蹤與登錄存於 `data/mlflow/mlflow.db`，成品存於 `data/mlflow/artifacts`，與 MOA SQLite 分開。單一模型登錄為 `valuation-single`；`single-2026-12-14.json` 是 version 1 與 champion，其 payload 與檔案相同。
 
 ```sh
-# train: one run per market; the JSON output is unchanged
-uv run --locked --extra p0b --extra mlflow python -m scripts.pin_valuation_model --data data/pin-valuation-next --output data/pin-valuation-next/model.json
-# UI (loopback only): serve the champion of each market; a market without one abstains
-uv run --locked --extra p0b --extra mlflow python -m app.p0b --pin-registry
-# promote a qualified version to champion (rejects absent, unqualified or altered artifacts)
-uv run --locked --extra mlflow python -m scripts.pin_mlflow promote --market resale --version 3
+# register a single-model JSON (PATH) as a new version
+uv run --locked --extra mlflow python -m scripts.pin_mlflow register-single --model PATH
+# promote a version to champion
+uv run --locked --extra mlflow python -m scripts.pin_mlflow promote --version N
 uv run --locked --extra mlflow python -m scripts.pin_mlflow status
-# rollback: restore the champion recorded in previous_champion
-uv run --locked --extra mlflow python -m scripts.pin_mlflow rollback --market resale
-# manual monitoring sync: logs completed days only; re-running logs nothing new
+# roll back the champion
+uv run --locked --extra mlflow python -m scripts.pin_mlflow rollback
+# manual monitoring sync
 uv run --locked --extra mlflow python -m scripts.pin_mlflow monitor-sync
+# serve the champion (mutually exclusive with --hedonic)
+uv run --locked --extra p0b --extra mlflow python -m app.p0b --hedonic-registry
 # MLflow UI, loopback only, run in the foreground and stop with Ctrl-C
 uv run --locked --extra mlflow mlflow ui --backend-store-uri sqlite:///$PWD/data/mlflow/mlflow.db --host 127.0.0.1 --port 5000
 ```
 
-`--pin-registry` 與 `--pin-model` 互斥。監測只存當日每市場、模型版本、狀態的筆數、區間寬度總和與耗時總和，不含座標、識別碼或數值。這些數字只描述服務流量，不是實際準確度；實際準確度要等成交實際價格揭露後另行評估。
-
-取得可使用的官方含座標批次後，將點位標準化為 UTF-8 CSV。啟動服務和建置訓練資料包時皆可指定 `--presale-points`。欄位依序為 `county,record_id,trade_date,longitude,latitude,known_on,project_key`。座標採 WGS84，日期採 `YYYY-MM-DD`，`known_on` 為可驗證的點位可見日。同一建案沿用同一組 `project_key`。按縣市、案件編號和成交日精確配對。交易可見日以原始批次下載日保守認定。
+`/api/ask` 每次估價寫入 `data/mlflow/monitor.db` 一筆彙總：市場 `ask-<kind>`、模型版本、狀態、區間寬度與時間，不含座標。`/api/pin-overview` 不監測。這是 M04 擴充暫停期間的例外，2026-12-18 由使用者決定。這些數字只描述服務流量，不是實際準確度。
 
 ### P0b 落釘多輪問答
 
@@ -70,7 +60,7 @@ LangGraph 的 `interpret` 節點經 pydantic-ai 呼叫模型（`app/llm.py` 的 
 
 每輪回答下有 👍／👎（`POST /api/feedback`，同源 JSON），寫入同檔的 `feedback` 表：以 `(thread_id, turn)` 為鍵，每輪一列，後送的覆蓋先送的，只接受 `turns` 已記錄的輪。👍 立即送出；👎 先送出不帶原因的 👎，再展開選填表單：原因代碼多選（`wrong_numbers`、`misunderstood`、`bad_chart`、`wrongly_refused`、`slow`，去重排序存 JSON），自由文字 strip 後最多 500 字。寫入失敗回 503，回饋內容不進服務日誌。查詢範例：`sqlite3 data/p0b/chat_traces.sqlite "SELECT f.at, f.rating, f.reasons, f.comment, t.question, t.answer FROM feedback f JOIN turns t USING (thread_id, turn) ORDER BY f.at DESC LIMIT 20"`。
 
-落釘後可用自然語言連續追問臺灣本島的成屋成交（2026-12-10 起由雙北開放到本島 19 縣市）。模型（預設 Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。對話被清空或超過 500 個被移出後再問，伺服器會發新的對話識別碼，從第 1 輪重來，所以 `(thread_id, turn)` 不會重複。落釘面板自 2026-12-10 起移除查詢表單，一落釘就顯示 1 公里內自 2017 年起的年度平均單價圖（公寓、華廈、住宅大樓，與問答同一份資料，`/api/pin-overview`）。成屋畫實線，官方預售屋簽約紀錄畫虛線，分市場按年計算平均。年份只顯示年，兩個市場各標最新採計月份。缺值斷線。成屋的 95% 信賴區間以成交位置為單位重抽樣。`/api/pin-investigation` 保留。
+落釘後可用自然語言連續追問臺灣本島的成屋成交（2026-12-10 起由雙北開放到本島 19 縣市）。模型（預設 Pi，`gpt-6-luna`）每輪只回傳要改的條件，程式合併到 LangGraph 保存的狀態，再執行參數化 DuckDB SQL。座標只來自頁面。對話存在記憶體，服務重啟即清空。對話被清空或超過 500 個被移出後再問，伺服器會發新的對話識別碼，從第 1 輪重來，所以 `(thread_id, turn)` 不會重複。落釘面板自 2026-12-10 起移除查詢表單，一落釘就顯示 1 公里內自 2017 年起的年度平均單價圖（公寓、華廈、住宅大樓，與問答同一份資料，`/api/pin-overview`）。成屋畫實線，官方預售屋簽約紀錄畫虛線，分市場按年計算平均。年份只顯示年，兩個市場各標最新採計月份。缺值斷線。成屋的 95% 信賴區間以成交位置為單位重抽樣。
 
 ```sh
 # 訓練可解釋回歸（既有檔案不覆寫）
@@ -87,7 +77,7 @@ uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.js
 - **分析：** 概況、走勢、屋型價差、總價分布、預算涵蓋、與行政區比較、屋齡與單價、新成屋影響、合理價估算。另可問整戶租金概況與合理租金（不含社會住宅、分租和含車位的租約），或查「歷年已申報住宅租約走勢」。已申報住宅租約的口徑涵蓋不同出租型態。預售可查簽約單價走勢，也可問行政區水準的合理價。租金與房價走勢比較、預測與圖釘以外的地點會拒答。
 - **範圍：** 附近是圖釘 1 公里（或 500 公尺）內有座標的成交，行政區是圖釘所在區的全部成交，兩者並列。`n<5` 不給中位數，`n<20` 標樣本不足。座標補齊進度因年份而異，附近筆數不稱為成交量。
 - **Analysis Evidence：** 每個答案可展開 SQL 與參數、空間範圍、資料來源、套用條件（本輪修改／指定／沿用／預設）、樣本數、資料新鮮度、模型版本與執行軌跡。 定位覆蓋率及其分子只供維運。問答日誌記錄行政區樣本數和覆蓋率，回答、證據面板及 API 回應省略該指標及其分子。
-- **歷史季包：** 2017–2022 使用 `scripts.backfill_lvr_sales --start 106S1 --end 111S4 --main-only` 補齊買賣主表，原始 ZIP 保留。再用 `scripts.prepare_lvr_history` 產生 P0b 三市場清單，啟動時傳入 `--history data/parquet/moi_lvr/p0b_history.json`。清單、原始 ZIP 與 Parquet 留在本機。舊租賃缺少出租型態時只進入已申報住宅租約趨勢。歷史定位只讀已存在且經現行界線核對的門牌點。
+- **歷史季包：** 2017–2022 使用 `scripts.backfill_lvr_sales --start 106S1 --end 111S4 --main-only` 補齊買賣主表，原始 ZIP 保留。再用 `scripts.prepare_lvr_history` 產生三市場清單 `data/parquet/moi_lvr/p0b_history.json`，由 `scripts.build_silver` 讀取。清單、原始 ZIP 與 Parquet 留在本機。舊租賃缺少出租型態時只進入已申報住宅租約趨勢。歷史定位只讀已存在且經現行界線核對的門牌點。
 - **評測：** 見 [題庫結果](../evals/text_to_sql/RESULTS.md)。
 
 ### P0b 落釘問答圖表（M02，⑥–⑧）
@@ -119,23 +109,42 @@ uv run --locked --extra p0b python -m evals.text_to_sql.run_eval --output NEW.js
 - `dataease/SQLBot` 的 `backend/apps/chat/task/llm.py`。追查查詢執行、結果保存和圖表串流。
 - `Canner/WrenAI` 的 `docs/core/reference/architecture.md`。研究語意層如何定義指標及規劃 SQL。
 
-## P2a：dbt Silver（①–③、⑥；M01；P1–P4 的資料可信度，H2）
+## P2a：dbt Silver（①–③、⑥；M01；P1–P4 的資料可信度，H2）✅（2026-12-18）
 
-把 `app/analysis_query.py` 的 `load_book`、`read_points` 與 `scripts/pin_valuation_data.py` 裡的 Silver 邏輯搬進 dbt，app 只讀 dbt 產物。暖身已完成：移除 P0a（2026-12-16）。
+把 `load_book`、`read_points` 與 Python Silver 邏輯搬進 dbt；app 只讀 Silver build。暖身已完成：移除 P0a（2026-12-16）。
 
-- `prepare_lvr_parquet` 加 `location_key` 欄；地址正規化（`classify`、`location_key`）留在 Python，dbt 只做 join。
-- dbt profile 以 `attach`（`type: sqlite`、`read_only`）讀 MOA SQLite 快照。staging 補 `stg_lvr__sales`／`__presale`／`__rent`、`stg_moa__locations`、`stg_moa__location_villages`。
-- intermediate：`int_deals__candidates`（民國日期、萬元/坪、車位拆分、屋齡）→ `int_deals__flagged`（特殊交易、單價範圍，即清理旗標）→ `int_deals__deduped`（跨 release 去重）。
-- marts：`fct_deals`、`fct_deal_members`、`fct_located_deals`，以 `external` 寫 Parquet；每次 build 寫新目錄，dbt tests 通過後 app 才切換。
-- 每日 build：systemd timer；build 前用 SQLite backup 拍快照並記 SHA-256；`revision` 等於 build ID。app 每次 build 後載入一次記憶體，不在每次請求查硬碟。
-- geocode precision：`building`／`road_center`（同座標被 5 棟以上共用）＋`provider`。
-- 訓練資料包改讀 dbt 產物，作為 Gold point-in-time 特徵表的起點。
+**摘要：**
+- **建置：** `uv run --locked python -m scripts.build_silver` 寫入 `data/warehouse/silver/<build_id>/`：`inputs.parquet`、MOA 匯出、`history_links.parquet`，以及 Parquet 的 dbt marts（`fct_deals`、`fct_deal_members`、`fct_deal_exclusions`、`fct_deals_uncleaned`、`fct_deal_members_uncleaned`、`fct_located_deals`、`fct_points`、`dq_release_summary`）。`manifest.json` 記輸入與匯出檔的 SHA-256、dbt 版本、測試結果與 `points_checked_epoch`。
+- **發布：** `CURRENT` 只在 dbt build（含 data tests）通過後移動；`--as-of` 與 `--profile training` 不移動。保留最新 7 個通過的 build 加 `CURRENT` 指向的 build，失敗的 build 3 天後清除。app 載入 `CURRENT` 一次，變更時重新載入。`revision` 為 build ID（`/api/overview`、`/api/scope`、`/api/chat`、`/api/deals`、`/api/pin-overview`、`/api/ask`）。
+- **同一套規則：** 成屋、預售、租賃共用 `deal_candidates` macro（`dbt/macros/silver_candidates.sql`），只有 `silver_market` 參數不同。
+- **Profiles：** `app` 含 pinned releases、2017–2022 歷史、預售登記，以及已核對與已申報的租約；`training` 含 pinned releases、同一份預售登記，只含已核對的租約。訓練改讀 app 的預售登記（2026-12-18 決定），`tree_model` 不再讀原始 ZIP 的預售合約。
+- **MOA 快照：** 一次唯讀讀取（`read_snapshot`）匯出為 Parquet，SHA-256 記於 manifest。不每日複製 1.2 GB 的 SQLite，也不用 DuckDB sqlite extension。
+- **歷史門牌：** `classify`／`location_key` 留在 Python，寫入 `history_links.parquet`，dbt 只做 join。已發布的 `main.parquet` 不改寫。
+- **precision：** `fct_located_deals.precision` 在 5 個以上不同地址位置共用同一點時為 `road_center`，否則為 `building`；`provider` 為 `moa`。
+- **地圖與村里面板：** 讀 `fct_located_deals`（2022–2026 成屋、落在具名村里）。村里由地理編碼快取取得，無快取的點在每次建置時對多邊形測試一次。村里中位數改為萬元／坪，清理與問答相同，數字因此與舊的元／m² 面板不同。
+- **移除：** 雙北落釘調查、`TransactionCohort`、`scripts/p0b_data.py build`、`app/live.py`、`load_book`、`read_points`、`matched_history_points` 與 Python Silver 列函式。`app.p0b --history` 只為相容舊啟動指令而保留，內容忽略。
+- **公開實例：** 2026-12-18 以新程式重啟，改在 bwrap 白名單沙箱內執行：程式與 Silver build 唯讀，只有 `data/p0b` 與 `data/mlflow`（`/api/ask` 估價監測）可寫。公開與私人實例可同時執行：併行落釘概覽 p50 皆 0.091 秒，各約 1.0 GiB。
+- **地理編碼佇列：** `scripts.geocode_moa_locations --prioritize` 改排 `CURRENT` build 的成屋成交。執行中的地理編碼服務未變更或重啟。
+- **研究腳本：** `research/national_resale_data.py` 未改，它有自己的清理函式，從未引用已刪除的 Python 路徑。
+- **每日 build：** `systemd/house-pricing-silver-build.service` 與 `.timer`（03:30 Asia/Taipei）以 symlink 安裝並啟用（2026-12-18）；手動執行一次成功，服務實例不需重啟即換到新 build。
+- **訓練檢查：** `tree_model verify` 於新路徑通過，三類都維持開放。同日（2026-12-18）以舊程式重跑作對照：成屋 MAPE 舊程式 15.9%（測試 24,855 筆）、新路徑 16.0%（24,456 筆）；預售 13.6% → 13.3%（47,320 → 49,855 筆，改用預售登記多出的合約）；租金 14.8% → 14.8%。涵蓋率都在帶內。與 2026-12-14 驗證的 13.8%（18,320 筆）相比的上升，來自 4 天內新定位的測試成交（舊程式同日也是 15.9%），不是資料路徑改變。上線模型仍是 `single-2026-12-14.json`。
 
-**驗收：**
-- 對等檢查：`fct_deals` 與現行 `load_book().deals` 逐列相等，合成 fixture 與正式資料各跑一次。
-- dbt tests 產出 release DQ 摘要，含逐年定位覆蓋率。
-- 效能：記錄每日 build 耗時，以及改版前後 `/api/ask`、`/api/pin-overview` 的 p50／p95（現況每次請求重讀點位 1.41–1.46 秒，499,060 列）。
-- 刪除 Python Silver 路徑後全套測試通過；README 附 `dbt docs` lineage。
+**驗收結果：**
+- **對等：** 刪除前，19 縣市真實資料與 Python 成交簿逐列比對：1,501,005 筆成交、1,501,025 列成員、133,627 筆排除，零差異（含浮點數）。合併三個市場的 macro 後，新的真實 build 與前一版逐列相同（成交、成員、排除與未清理 marts）。合成 fixture 的 Python 輸出凍結於 `tests/data/silver_golden.json`。
+- **DQ 摘要：** `dq_release_summary` 含逐年覆蓋，例如成屋 2023 年 42,335／71,857（58.9%）。
+- **真實 build：** 66 秒，dbt 峰值 RSS 3.2 GiB（DuckDB `memory_limit` 3GB），60／60 個 dbt 節點通過。定位成交 301,897 筆（佇列 196,314、歷史 105,583）。
+- **服務記憶體與速度**（實測）：
+
+  | | 舊 :8000 | 新 build，:8001 |
+  |---|---|---|
+  | 常駐記憶體 | 3.44 GiB | 0.92 GiB（啟動後）；換 build 9 次後 1.03–1.13 GiB，未持續上升 |
+  | 峰值 | 6.26 GiB | 1.07 GiB；換 build 時 1.26 GiB（新舊 build 短暫並存） |
+  | `/api/pin-overview` p50 | 2.26 s | 0.066 s |
+  | `/api/pin-overview` p95 | 44 s（當日重建時） | 0.172 s |
+  | `/api/overview` | 9.7 s，28.2 MiB | 0.01 s，13.3 MiB |
+
+- **記憶體目標**（常駐 ≤ 1.0 GiB、峰值 ≤ 1.5 GiB）：啟動後兩項皆達成；每日換 build 後常駐約高出 0.1 GiB，使用者同意以此上線（2026-12-18）。達成的方法：服務端的 `located_deals` 直接用 `fct_located_deals` 的點（不再每次 join 150 萬筆成員），服務端不載入 `fct_deal_members`。多日運行是否上升尚未觀察。
+- **測試：** 刪除 Python Silver 路徑後全套 551 項通過（含 CI 同款的 dbt build 與 data tests）。每次建置產生 lineage 頁面 `dbt-target/index.html`（測試檢查），開啟方式見 README。
 
 ## P2-R：事件研究先導（與 P2a 平行；⑤；M06；P4，H3）
 

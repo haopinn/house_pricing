@@ -14,7 +14,6 @@ import app.p0b as p0b
 from app.analysis_chat import DEFAULT_QUERY, PATCH_SCHEMA, Conversation, Patch, interpret_question, merge, pct
 from app.analysis_query import analyze
 from app.llm import MODEL, ChatFailure
-from scripts.moa_villages import load_boundary
 from test_analysis_query import ALL, PLACE, book, points
 from test_p0b_service import ORIGIN, FakePi, assistant, live_world
 
@@ -213,10 +212,8 @@ def pi_reply():
 
 def client(tmp_path, conversation):
     tmp_path.mkdir(exist_ok=True)
-    boundary_path, main_path, state = live_world(tmp_path)
-    prepared = load_boundary(boundary_path)
-    return TestClient(p0b.create_app(p0b.live_source(prepared, [main_path], state), prepared, conversation=conversation),
-                      base_url=ORIGIN["Origin"])
+    prepared, source, _ = live_world(tmp_path)
+    return TestClient(p0b.create_app(source, prepared, conversation=conversation), base_url=ORIGIN["Origin"])
 
 
 def test_question_cannot_become_a_pi_argument_and_coordinates_stay_local(tmp_path, monkeypatch):

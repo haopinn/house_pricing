@@ -12,7 +12,6 @@ import math
 import os
 import re
 import sys
-from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -21,16 +20,8 @@ import polars as pl
 
 from scripts import hedonic_model
 from scripts.hedonic_model import BUILDING_TYPES
-from scripts.pin_valuation_data import (
-    ALL_COUNTIES,
-    PRICE_RANGE,
-    _archive_index,
-    _presale_candidates,
-    _select,
-    leave_out_special,
-    raw_archives,
-)
-from scripts.pin_valuation_model import _ridge_fit
+from scripts.pin_valuation_data import PRICE_RANGE, _archive_index, raw_archives
+from scripts.hedonic_model import _ridge_fit
 
 KINDS = ("resale", "presale", "rent")
 TREES = 800
@@ -57,11 +48,6 @@ SEASON = re.compile(r"season=(\d+)S([1-4])")  # ROC year and quarter, e.g. seaso
 QUARTER_END = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
 COVERAGE_OFF = "95% 區間覆蓋率不在 92–98%"
 UNSEEN_OFF = "2026 年起的 95% 區間覆蓋率不在 92–98%"
-PRESALE_SCHEMA = {"county": pl.String, "town": pl.String, "building_type": pl.String, "kind": pl.String,
-                  "trade_date": pl.Date, "area_ping": pl.Float64, "rooms": pl.Int64, "age_years": pl.Float64,
-                  "price_wan_ping": pl.Float64, "x": pl.Float64, "y": pl.Float64, "available_on": pl.Date}
-
-
 def train(X: np.ndarray, y: np.ndarray, trees: int):
     from sklearn.ensemble import HistGradientBoostingRegressor
 
@@ -218,22 +204,6 @@ def evaluation_frame(book, points: pl.DataFrame, days: dict[str, date]) -> pl.Da
             .with_columns(available_on=pl.max_horizontal(pl.col("trade_date").dt.offset_by(f"{AVAILABLE_DAYS}d"),
                                                          pl.col("released_on")))
             .drop("released_on"))
-
-
-def presale_register(archives, days: dict[str, date], today: date) -> pl.DataFrame:
-    """Presale contracts from the official registers, cleaned as resales; public from the later of 90 days and their release."""
-    stats = {"presale": Counter()}
-    rows = []
-    for release, (path, captured) in _archive_index(archives).items():
-        rows += _presale_candidates(path, release, captured, {}, today, stats, counties=ALL_COUNTIES, clean=True)
-    leave_out_special(rows)
-    _select(rows)
-    return pl.DataFrame([{
-        "county": r["county"], "town": r["town"], "building_type": r["building_type"], "kind": "presale",
-        "trade_date": r["trade_date"], "area_ping": r["area_ping"], "rooms": r["rooms"], "age_years": None,
-        "price_wan_ping": r["price_wan_ping"], "x": None, "y": None,
-        "available_on": max(r["trade_date"] + timedelta(days=AVAILABLE_DAYS), days[r["release"]]),
-    } for r in rows if r["reason"] is None], schema=PRESALE_SCHEMA)
 
 
 def _served() -> pl.Expr:
@@ -506,18 +476,18 @@ def publish(frame: pl.DataFrame, verification: dict, as_of: date) -> dict:
 
 
 def load_frames(today: date) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """(frame, uncleaned): every kind as the cleaned evaluation frame, and resales as the online model saw them."""
-    # Imported here: app.analysis_query imports this module.
-    from app.analysis_query import load_book, read_points
-    from scripts.geocode_moa_locations import RENT_RELEASES, STATE, release_paths
+    """(frame, uncleaned): every kind as the cleaned evaluation frame, and resales as the online model saw them.
 
-    archives = raw_archives()
-    days = release_days(archives)
-    points = read_points(STATE)[0]
-    book = load_book(release_paths(), archives, today, rents=release_paths(RENT_RELEASES))
-    frame = evaluation_frame(book, points, days).filter(pl.col("kind") != "presale")
-    frame = pl.concat([frame, presale_register(archives, days, today)], how="diagonal")
-    uncleaned = evaluation_frame(load_book(release_paths(), archives, today, clean=False), points, days)
+    Both come from one training Silver build as of `today`; presale contracts are the app's presale registers.
+    """
+    # Imported here: app.analysis_query imports this module.
+    from app.silver import load_training
+    from scripts.build_silver import training_build
+
+    days = release_days(raw_archives())
+    book, uncleaned_book, points = load_training(training_build(today))
+    frame = evaluation_frame(book, points, days)
+    uncleaned = evaluation_frame(uncleaned_book, points, days)
     return frame, uncleaned.filter((pl.col("kind") == "resale") & pl.col("price_wan_ping").is_between(*PRICE_RANGE["resale"]))
 
 

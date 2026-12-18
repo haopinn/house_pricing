@@ -8,8 +8,7 @@ from hypothesis import given, settings, strategies as st
 import app.analysis_query as analysis_query
 import app.p0b as p0b
 from app.analysis_query import LiveAnalysis, analyze
-from app.pin_investigation import overview as history
-from scripts.moa_villages import load_boundary
+from app.pin_overview import overview as history
 from test_analysis_query import DEALS, PLACE, TODAY, X, Y, POINTS, book, deal, points, query
 from test_p0b_service import ORIGIN, live_world
 
@@ -17,9 +16,9 @@ from test_p0b_service import ORIGIN, live_world
 @pytest.fixture
 def live(monkeypatch):
     monkeypatch.setattr(analysis_query, "locate_pin", lambda boundary, lon, lat: PLACE if lon > 121 else None)
-    monkeypatch.setattr(analysis_query, "read_points", lambda state: (points(), None))
+    monkeypatch.setattr(LiveAnalysis, "_points", lambda *_: (points(), None))
     monkeypatch.setattr(LiveAnalysis, "_book", lambda self, today: book())
-    return LiveAnalysis([], [], "unused", None)
+    return LiveAnalysis(None, None)
 
 
 def test_overview_counts_every_building_type_within_one_kilometre(live):
@@ -45,7 +44,7 @@ def test_overview_draws_presale_as_a_second_history(live, monkeypatch):
     presale = [deal(20 + i, "信義區", "highrise", date(2024, 2, 1), 2000, 70 + 10 * i, None, "presale") for i in range(3)]
     monkeypatch.setattr(LiveAnalysis, "_book", lambda self, today: book(DEALS + presale))
     near = [("r1", str(20 + i), X + 100, Y) for i in range(2)] + [("r1", "22", X + 5000, Y)]
-    monkeypatch.setattr(analysis_query, "read_points", lambda state: (points(POINTS + near), None))
+    monkeypatch.setattr(LiveAnalysis, "_points", lambda *_: (points(POINTS + near), None))
     result = live.overview(121.5, 25.0, TODAY)
     assert (result["n"], result["sites"], result["latest_trade_date"]) == (4, 3, "2026-10-01")     # unchanged by presale
     assert sum(f["properties"]["n"] for f in result["points"]["features"]) == 4
@@ -92,12 +91,11 @@ def test_resale_band_brackets_the_mean_and_presale_has_none():
 
 
 def test_overview_endpoint(tmp_path):
-    boundary_path, main_path, state = live_world(tmp_path)
-    prepared = load_boundary(boundary_path)
+    prepared, source, _ = live_world(tmp_path)
     body = {"longitude": 121.5, "latitude": 25.0}
 
     def client(pin_overview):
-        app = p0b.create_app(p0b.live_source(prepared, [main_path], state), prepared, pin_overview=pin_overview)
+        app = p0b.create_app(source, prepared, pin_overview=pin_overview)
         return TestClient(app, base_url=ORIGIN["Origin"])
 
     def broken(*_):
@@ -123,7 +121,7 @@ def test_live_overview_filters_pre_2017_and_unlocated_deals(live, monkeypatch):
                 (4, date(2017, 4, 3), 75, "presale"), (5, date(2017, 3, 1), 99, "resale")]]
     located = points([("r1", str(i), X + 50, Y) for i in range(1, 5)])
     monkeypatch.setattr(LiveAnalysis, "_book", lambda *_: book(rows, ()))
-    monkeypatch.setattr(analysis_query, "read_points", lambda *_: (located, None))
+    monkeypatch.setattr(LiveAnalysis, "_points", lambda *_: (located, None))
     result = live.overview(121.5, 25.0, TODAY)
     assert result["n"] == 2 and result["years"][0]["mean"] == 50
     assert result["latest_trade_date"] == "2017-06-05"
@@ -155,9 +153,9 @@ def test_overview_and_chat_count_the_same_deals_for_any_book(rows):
     frame = book(deals, extra_members=())
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(analysis_query, "locate_pin", lambda boundary, lon, lat: PLACE if lon > 121 else None)
-        patch.setattr(analysis_query, "read_points", lambda state: (points(located), None))
+        patch.setattr(LiveAnalysis, "_points", lambda *_: (points(located), None))
         patch.setattr(LiveAnalysis, "_book", lambda self, today: frame)
-        live = LiveAnalysis([], [], "unused", None)
+        live = LiveAnalysis(None, None)
         overview_n = live.overview(121.5, 25.0, TODAY)["n"]
     chat = analyze(frame, points(located), query(months="since_2017"), PLACE, TODAY)
     assert overview_n == chat["scopes"]["nearby"]["n"] == len(inside)

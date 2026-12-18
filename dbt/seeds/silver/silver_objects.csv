@@ -1,0 +1,6 @@
+scope,object,has_parking
+sale,房地(土地+建物),false
+sale,房地(土地+建物)+車位,true
+rent,租賃房屋,false
+rent,建物,false
+rent,房地(土地+建物),false

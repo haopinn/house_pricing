@@ -1,0 +1,650 @@
+{
+ "note": "Python deal book (load_book, read_points, matched_history_points) on the test_silver_build fixture, frozen 2026-12-18 before the Python path was deleted.",
+ "deals": [
+  {
+   "deal_id": 1,
+   "county": "臺北市",
+   "town": "中正區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": null,
+   "kind": "presale"
+  },
+  {
+   "deal_id": 2,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-01",
+   "total_wan": 2.5,
+   "price_wan_ping": 0.08928571428571429,
+   "area_ping": 28.0,
+   "rooms": 3,
+   "age_years": 7.0,
+   "kind": "rent"
+  },
+  {
+   "deal_id": 3,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-01",
+   "total_wan": 2.5,
+   "price_wan_ping": 0.08928571428571429,
+   "area_ping": 28.0,
+   "rooms": 3,
+   "age_years": 7.0,
+   "kind": "rent_reported"
+  },
+  {
+   "deal_id": 4,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-01",
+   "total_wan": 2.5,
+   "price_wan_ping": 0.08928571428571429,
+   "area_ping": 28.0,
+   "rooms": 3,
+   "age_years": 7.0,
+   "kind": "rent_reported"
+  },
+  {
+   "deal_id": 5,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-01",
+   "total_wan": 2.5,
+   "price_wan_ping": 0.08928571428571429,
+   "area_ping": 28.0,
+   "rooms": 3,
+   "age_years": 7.0,
+   "kind": "rent_reported"
+  },
+  {
+   "deal_id": 6,
+   "county": "桃園市",
+   "town": "中壢區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 7,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 1200.0,
+   "price_wan_ping": 41.32231404958677,
+   "area_ping": 24.2,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 8,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 9,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 10,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "apartment",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 11,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.00000000000027,
+   "area_ping": 39.99999999999979,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 12,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": null,
+   "age_years": null,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 13,
+   "county": "臺北市",
+   "town": "中正區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 14,
+   "county": "臺北市",
+   "town": "中正區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 15,
+   "county": "臺北市",
+   "town": "中正區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  }
+ ],
+ "members": [
+  {
+   "deal_id": 1,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "p1"
+  },
+  {
+   "deal_id": 2,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "c1"
+  },
+  {
+   "deal_id": 2,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "c1"
+  },
+  {
+   "deal_id": 3,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "c2"
+  },
+  {
+   "deal_id": 4,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "c3"
+  },
+  {
+   "deal_id": 5,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "c4"
+  },
+  {
+   "deal_id": 6,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "11"
+  },
+  {
+   "deal_id": 7,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "1"
+  },
+  {
+   "deal_id": 7,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "1"
+  },
+  {
+   "deal_id": 8,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "6"
+  },
+  {
+   "deal_id": 9,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "8"
+  },
+  {
+   "deal_id": 10,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "13"
+  },
+  {
+   "deal_id": 11,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "15"
+  },
+  {
+   "deal_id": 12,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "19"
+  },
+  {
+   "deal_id": 13,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "21"
+  },
+  {
+   "deal_id": 14,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "22"
+  },
+  {
+   "deal_id": 15,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "23"
+  }
+ ],
+ "excluded": [
+  {
+   "kind": "presale",
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "reason": "price_range"
+  },
+  {
+   "kind": "rent",
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-01",
+   "reason": "price_range"
+  },
+  {
+   "kind": "resale",
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "reason": "special"
+  },
+  {
+   "kind": "resale",
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "reason": "price_range"
+  },
+  {
+   "kind": "resale",
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "reason": "special"
+  },
+  {
+   "kind": "resale",
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "reason": "special"
+  }
+ ],
+ "located": [
+  [
+   1,
+   250249.99999999907,
+   2770050.0
+  ],
+  [
+   6,
+   250050.00000000058,
+   2770050.0000000005
+  ],
+  [
+   7,
+   250050.00000000058,
+   2770050.0000000005
+  ],
+  [
+   8,
+   250249.99999999907,
+   2770050.0
+  ],
+  [
+   13,
+   250050.00000000058,
+   2770050.0000000005
+  ]
+ ],
+ "uncleaned_deals": [
+  {
+   "deal_id": 1,
+   "county": "桃園市",
+   "town": "中壢區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 2,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 1200.0,
+   "price_wan_ping": 41.32231404958677,
+   "area_ping": 24.2,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 3,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 4,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 30.0,
+   "price_wan_ping": 1.5,
+   "area_ping": 20.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 5,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 6,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 7,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": null,
+   "kind": "presale"
+  },
+  {
+   "deal_id": 8,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "apartment",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 9,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.00000000000027,
+   "area_ping": 39.99999999999979,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 10,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 11,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": null,
+   "age_years": null,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 12,
+   "county": "臺北市",
+   "town": "信義區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 13,
+   "county": "臺北市",
+   "town": "中正區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 14,
+   "county": "臺北市",
+   "town": "中正區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  },
+  {
+   "deal_id": 15,
+   "county": "臺北市",
+   "town": "中正區",
+   "building_type": "highrise",
+   "trade_date": "2024-03-15",
+   "total_wan": 2000.0,
+   "price_wan_ping": 50.0,
+   "area_ping": 40.0,
+   "rooms": 3,
+   "age_years": 13.0,
+   "kind": "resale"
+  }
+ ],
+ "uncleaned_members": [
+  {
+   "deal_id": 1,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "11"
+  },
+  {
+   "deal_id": 2,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "1"
+  },
+  {
+   "deal_id": 2,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "1"
+  },
+  {
+   "deal_id": 3,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "2"
+  },
+  {
+   "deal_id": 3,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "2"
+  },
+  {
+   "deal_id": 4,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "5"
+  },
+  {
+   "deal_id": 5,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "6"
+  },
+  {
+   "deal_id": 6,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "8"
+  },
+  {
+   "deal_id": 7,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "10"
+  },
+  {
+   "deal_id": 8,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "13"
+  },
+  {
+   "deal_id": 9,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "15"
+  },
+  {
+   "deal_id": 10,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "18"
+  },
+  {
+   "deal_id": 11,
+   "release": "sha256-0ce572bc1c97953002dae54bb2e7918b8e844be7e52eaa57e534805df21407f6",
+   "row_id": "19"
+  },
+  {
+   "deal_id": 12,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "20"
+  },
+  {
+   "deal_id": 13,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "21"
+  },
+  {
+   "deal_id": 14,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "22"
+  },
+  {
+   "deal_id": 15,
+   "release": "sha256-81e470233150c97b714b1720520b901e7533d4432322d2e5384b4745219e8647",
+   "row_id": "23"
+  }
+ ],
+ "releases": 3,
+ "captured_on": "2024-07-15"
+}

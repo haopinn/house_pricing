@@ -9,32 +9,22 @@ import calendar
 import hashlib
 import json
 import math
-from collections import Counter
+import threading
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
-from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import duckdb
 import polars as pl
 
-from app.pin_investigation import HISTORY_START, RADIUS_M, overview
+from app.pin_overview import HISTORY_START, RADIUS_M, overview
 from scripts.hedonic_model import TREE_KIND, predict_log
 from scripts.moa_villages import Boundary
+from scripts.pin_mlflow import record_pin
 from scripts.tree_model import predict_log as predict_tree_log
-from scripts.pin_valuation_data import (
-    ALL_COUNTIES,
-    BUILDING_TYPES,
-    TAIPEI,
-    _TO_3826,
-    _archive_index,
-    _matched_links,
-    _rent_candidates,
-    _resale_candidates,
-    _select,
-    leave_out_special,
-)
+from scripts.pin_valuation_data import BUILDING_TYPES, TAIPEI, _TO_3826
 
 TYPES = {**BUILDING_TYPES, "公寓(5樓含以下無電梯)": "apartment"}
 MIN_MEDIAN_N = 5
@@ -67,77 +57,6 @@ class DealBook:
     captured_on: date | None  # latest archive capture date
 
 
-def load_book(mains, archives, today: date, counties: tuple[str, ...] = ALL_COUNTIES, rents=(),
-              clean: bool = True, *, presales=None) -> DealBook:
-    index = _archive_index(archives)
-    released = {release: captured for release, (_path, captured) in index.items()}
-    stats = {market: Counter() for market in ("resale", "rent", "presale")}
-    rows: list[dict] = []
-    for path in mains:
-        rows += _resale_candidates(Path(path), {}, released, today, stats, types=TYPES, counties=counties,
-                                   require_age=False, clean=clean)
-    if presales is not None:
-        rows = [row for row in rows if row["kind"] != "presale"]
-        for path in presales:
-            rows += _resale_candidates(Path(path), {}, released, today, stats, types=TYPES, counties=counties,
-                                       require_age=False, clean=clean, market="presale")
-    for path in rents:  # rents are always clean
-        rows += _rent_candidates(Path(path), released, today, stats, types=TYPES, counties=counties,
-                                 include_reported=presales is not None)
-    if clean:
-        leave_out_special(rows)
-    _select(rows)
-
-    deal_rows = sorted((r for r in rows if r["reason"] is None),
-                       key=lambda r: (r["market"], r["county"], r["record_id"]))
-    deal_ids = {(r["market"], r["county"], r["record_id"]): i for i, r in enumerate(deal_rows, start=1)}
-    deals = [{"deal_id": i, "county": r["county"], "town": r["town"], "building_type": r["building_type"],
-              "trade_date": r["trade_date"], "total_wan": r["total_wan"], "price_wan_ping": r["price_wan_ping"],
-              "area_ping": r["area_ping"], "rooms": r["rooms"], "age_years": r["age_years"],
-              "kind": r["kind"]}
-             for i, r in enumerate(deal_rows, start=1)]
-
-    members = []
-    for r in rows:
-        key = (r["market"], r["county"], r["record_id"])
-        if key in deal_ids and r["reason"] in (None, "duplicate"):
-            members.append({"deal_id": deal_ids[key], "release": r["release"], "row_id": r["row_id"]})
-
-    left_out: dict[tuple[str, str, str], dict] = {}
-    for r in rows:
-        key = (r["market"], r["county"], r["record_id"])
-        if r["reason"] in ("special", "price_range") and key not in deal_ids:
-            left_out.setdefault(key, r)
-    excluded = [{"kind": r["kind"], "county": r["county"], "town": r["town"], "building_type": r["building_type"],
-                 "trade_date": r["trade_date"], "reason": r["reason"]}
-                for _key, r in sorted(left_out.items())]
-
-    captured = [c for _path, c in index.values() if c is not None]
-    return DealBook(
-        deals=pl.DataFrame(deals, schema=DEAL_SCHEMA),
-        members=pl.DataFrame(members, schema=MEMBER_SCHEMA),
-        excluded=pl.DataFrame(excluded, schema=EXCLUDED_SCHEMA),
-        releases=len(index),
-        captured_on=max(captured) if captured else None,
-    )
-
-
-def read_points(state: Path) -> tuple[pl.DataFrame, float | None]:
-    """Matched address points, projected to EPSG:3826 in one vectorised call."""
-    kept = []
-    for (release, row_id), (longitude, latitude, epoch, _key) in _matched_links(state).items():
-        if longitude is None or latitude is None:
-            continue
-        kept.append((release, row_id, float(longitude), float(latitude), epoch))
-    if not kept:
-        return pl.DataFrame(schema=POINT_SCHEMA), None
-    xs, ys = _TO_3826.transform([k[2] for k in kept], [k[3] for k in kept])
-    frame = pl.DataFrame({"release": [k[0] for k in kept], "row_id": [k[1] for k in kept],
-                          "x": [float(v) for v in xs], "y": [float(v) for v in ys]}, schema=POINT_SCHEMA)
-    epochs = [float(k[4]) for k in kept if k[4] is not None]
-    return frame, (max(epochs) if epochs else None)
-
-
 def locate_pin(boundary: Boundary, longitude: float, latitude: float) -> dict | None:
     [(village, status)] = boundary.assigner.assign_pairs([(longitude, latitude)])
     if status != "assigned" or village is None:
@@ -158,6 +77,10 @@ def open_connection(book: DealBook, points: pl.DataFrame) -> duckdb.DuckDBPyConn
     con.register("members", book.members)
     con.register("excluded", book.excluded)
     con.register("points", points)
+    if "deal_id" in points.columns:  # the Silver build already chose each deal's point (fct_located_deals)
+        con.execute("CREATE VIEW located_deals AS SELECT d.*, p.x, p.y FROM deals AS d "
+                    "LEFT JOIN points AS p ON p.deal_id = d.deal_id")
+        return con
     # A deal can have several release occurrences; only the first positioned one supplies its point.
     con.execute("""
         CREATE VIEW located_deals AS
@@ -707,64 +630,95 @@ def analyze(book: DealBook, points: pl.DataFrame, query: dict, place: dict, toda
 
 
 class LiveAnalysis:
-    """Per-request analysis over pinned releases and the live MOA points. One DealBook per `today`."""
+    """Per-request analysis over the served Silver build: its deal book and its points (one build, one revision)."""
 
-    def __init__(self, mains, archives, state, boundary, model=None, rents=(), *, history=None):
-        history_sales, presales, history_rents = history if history is not None else ([], None, [])
-        self._mains = [*mains, *history_sales]
-        self._presales = presales
-        self._history_paths = list(dict.fromkeys([*history_sales, *(presales or []), *history_rents]))
-        self._history_points = None
-        self._archives = list(archives)
-        self._state = Path(state)
+    def __init__(self, source, boundary, model=None):
+        self._source = source  # app.silver.SilverSource; tests replace _book, _points and _paths
         self._boundary = boundary
         self._model = model
-        self._rents = list(dict.fromkeys([*rents, *history_rents]))
-        self._books: dict[date, DealBook] = {}
+        self._request = threading.local()  # the build one request reads, so a moving CURRENT cannot mix two builds
+
+    def _silver(self):
+        pinned = getattr(self._request, "silver", None)
+        return pinned if pinned is not None else self._source.current()
+
+    def _pinned(self, answer):
+        """Run answer() against one build, chosen at the start of the request."""
+        self._request.silver = None if self._source is None else self._source.current()
+        try:
+            return answer()
+        finally:
+            self._request.silver = None
 
     def _book(self, today: date) -> DealBook:
-        if today not in self._books:
-            options = {"presales": self._presales} if self._presales is not None else {}
-            self._books.clear()
-            self._books[today] = load_book(self._mains, self._archives, today, rents=self._rents, **options)
-        if self._history_paths and self._history_points is None:
-            from app.analysis_history import matched_history_points
-            self._history_points = matched_history_points(
-                self._history_paths, self._state, self._boundary, today, POINT_SCHEMA)
-        return self._books[today]
+        return self._silver().book
 
     def _points(self):
-        points, epoch = read_points(self._state)
-        if self._history_points is not None:
-            points = pl.concat([points, self._history_points]).unique(
-                subset=["release", "row_id"], keep="first")
-        return points, epoch
+        silver = self._silver()
+        return silver.points, silver.checked_epoch
+
+    def _paths(self) -> tuple[list, list]:
+        """Sales and rent release files of the build, for the complete years of regional charts."""
+        if self._source is None:
+            return [], []
+        silver = self._silver()
+        return silver.mains, silver.rents
+
+    def _revision(self) -> str | None:
+        return None if self._source is None else self._silver().build_id
 
     def __call__(self, query: dict, longitude: float, latitude: float, today: date) -> dict | None:
-        place = locate_pin(self._boundary, longitude, latitude)
-        if place is None:
-            return None
-        book = self._book(today)
-        points, epoch = self._points()
-        years = None
-        from app.charts import area_metrics
-        spec = query.get("chart") or {}
-        if query.get("analysis") == "chart" and area_metrics(spec.get("scope", "nearby"), spec.get("x"), spec.get("y")):
-            # complete calendar years, needed only by regional comparisons
-            from app.chart_regions import complete_years
-            years = complete_years(self._mains, self._rents, today, query["months"])
-        result = analyze(book, points, query, place, today, self._model, boundary=self._boundary, years=years)
-        result.update(
-            place={"county": place["county"], "town": place["town"], "longitude": longitude,
-                   "latitude": latitude, "x": place["x"], "y": place["y"], "radius_m": int(query["radius_m"])},
-            releases=book.releases,
-            captured_on=book.captured_on.isoformat() if book.captured_on else None,
-            points_checked_at=_checked_at(epoch),
-        )
+        def answer() -> dict | None:
+            place = locate_pin(self._boundary, longitude, latitude)
+            if place is None:
+                return None
+            book = self._book(today)
+            points, epoch = self._points()
+            years = None
+            from app.charts import area_metrics
+            spec = query.get("chart") or {}
+            if query.get("analysis") == "chart" and area_metrics(spec.get("scope", "nearby"), spec.get("x"), spec.get("y")):
+                # complete calendar years, needed only by regional comparisons
+                from app.chart_regions import complete_years
+                years = complete_years(*self._paths(), today, query["months"])
+            result = analyze(book, points, query, place, today, self._model, boundary=self._boundary, years=years)
+            result.update(
+                place={"county": place["county"], "town": place["town"], "longitude": longitude,
+                       "latitude": latitude, "x": place["x"], "y": place["y"], "radius_m": int(query["radius_m"])},
+                releases=book.releases,
+                captured_on=book.captured_on.isoformat() if book.captured_on else None,
+                points_checked_at=_checked_at(epoch),
+                revision=self._revision(),
+            )
+            return result
+
+        if query.get("analysis") != "estimate":
+            return self._pinned(answer)
+        market = f"ask-{query.get('kind') or 'resale'}"
+        version = self._model["version"] if self._model is not None else "none"
+        started = perf_counter()
+        try:
+            result = self._pinned(answer)
+        except Exception:
+            record_pin(market, version, "error", 0.0, (perf_counter() - started) * 1000, today)
+            raise
+        estimate = result.get("estimate") if result is not None else None
+        if estimate:
+            status, width = "ok", float(estimate["high"] - estimate["low"])
+        elif result is not None and result.get("closed"):
+            status, width = "closed", 0.0
+        elif result is None:
+            status, width = "outside", 0.0
+        else:
+            status, width = "abstain", 0.0
+        record_pin(market, version, status, width, (perf_counter() - started) * 1000, today)
         return result
 
     def overview(self, longitude: float, latitude: float, today: date) -> dict | None:
         """Shown when a pin is placed: located deals since 2017 within 1 km, the same deals the chat counts."""
+        return self._pinned(lambda: self._overview(longitude, latitude, today))
+
+    def _overview(self, longitude: float, latitude: float, today: date) -> dict | None:
         place = locate_pin(self._boundary, longitude, latitude)
         if place is None:
             return None
@@ -777,7 +731,7 @@ class LiveAnalysis:
                 for day, price, x, y, kind in found if kind != "presale"]
         presale = [{"trade_date": day, "price_wan_ping": price, "x": x, "y": y, "location_group": (round(x), round(y))}
                    for day, price, x, y, kind in found if kind == "presale"]
-        return overview(rows, place["x"], place["y"], today, presale)
+        return {**overview(rows, place["x"], place["y"], today, presale), "revision": self._revision()}
 
 
 def _checked_at(epoch: float | None) -> str | None:

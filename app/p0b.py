@@ -1,11 +1,13 @@
-"""Serve the P0b village explorer over loopback from the live MOA SQLite state."""
+"""Serve the P0b explorer over loopback from the Silver build that CURRENT names (one build, one revision)."""
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import sqlite3
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -16,7 +18,7 @@ from urllib.parse import urlsplit
 import polars as pl
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from langgraph.graph import END, START, StateGraph
@@ -29,31 +31,28 @@ from app.analysis_chat import Conversation, interpret_question
 from app.chat_trace import ChatTrace
 from app.analysis_query import LiveAnalysis
 from app import qwen
-from app.live import Captured, LiveSource
 from app.llm import ChatFailure, pi_classify, schema_json
-from app.pin_investigation import PinRequest, investigate, live_pin_query
-from scripts.geocode_moa_locations import RENT_RELEASES, STATE, release_paths
+from app.silver import Silver, SilverSource
 from scripts.hedonic_model import load_hedonic
-from scripts.p0b_data import (BOUNDARY, BOUNDARY_VERSION, Boundary, BuildError, TransactionCohort, load_boundary,
-                              read_located, taipei_today)
-from scripts.pin_valuation_data import PING_SQM, _number, _text, age_years, raw_archives, roc_date
+from scripts.p0b_data import BOUNDARY, BOUNDARY_VERSION, Boundary, BuildError, load_boundary, taipei_today
+from scripts.pin_valuation_data import PING_SQM, _number, _text, age_years, roc_date
 
 ASSETS = Path(__file__).resolve().parent
+logger = logging.getLogger("uvicorn.error")
 YEARS = tuple(range(2022, 2027))
 MIN_MEDIAN_N = 5
 MAX_BBOX_SPAN = 3.0
-# Village display boxes come from polygons simplified by DISPLAY_TOLERANCE_M (20 m); pad ~100 m to keep every assigned point.
-BBOX_PAD_DEG = 0.001
+UNAVAILABLE = "成交資料尚未建置或暫時無法讀取，請先執行 python -m scripts.build_silver。"
 # A drawn dot is rounded to its map tile, so a click is matched to the nearest located deal within about 50 m.
 DEAL_REACH_DEG = 0.0005
 DEAL_COLUMNS = ("source_row_id", "土地位置建物門牌", "交易年月日", "總價元", "建物移轉總面積平方公尺", "土地移轉總面積平方公尺",
                 "建物型態", "移轉層次", "總樓層數", "建物現況格局-房", "建物現況格局-廳", "建物現況格局-衛",
                 "建築完成年月", "主要用途", "主要建材", "電梯", "有無管理組織", "備註")
 Question = Literal["count", "annual_median"]
-QUESTIONS: dict[Question, str] = {"count": "已定位成交有幾筆？", "annual_median": "各年申報單價中位數？"}
-PHRASES: dict[Question, str] = {"count": "這個範圍的已定位成交筆數？", "annual_median": "各年度申報單價中位數？"}
+QUESTIONS: dict[Question, str] = {"count": "已定位成交有幾筆？", "annual_median": "各年單價中位數？"}
+PHRASES: dict[Question, str] = {"count": "這個範圍的已定位成交筆數？", "annual_median": "各年度單價中位數？"}
 PROMPT = ("你是查詢路由器。只分類問題，不回答或計算。已定位成交筆數回傳 count；"
-          "各年度申報單價中位數回傳 annual_median；其他回傳 unsupported。依指定 JSON schema 輸出。")
+          "各年度單價中位數回傳 annual_median；其他回傳 unsupported。依指定 JSON schema 輸出。")
 
 
 def apply_private_headers(response, explorer: bool) -> None:
@@ -158,13 +157,15 @@ class ChatState(TypedDict, total=False):
 
 
 @dataclass(frozen=True)
-class View:
-    """One consistent read of the committed matches (all of them, or those near one village): assigned rows,
-    village-year medians and overview points."""
-    as_of: str
-    assigned: pl.DataFrame
+class MapView:
+    """What the map, the village panel and the dot details show for one build: located resale deals of YEARS that lie
+    in a named village, their village-year medians (萬元/坪) and the overview body, serialized once."""
+    revision: str
+    rows: pl.DataFrame
     annual: dict[tuple[str, int], tuple[int, float | None]]
-    points: dict
+    located: dict[str, int]
+    body: bytes
+    sales: dict[str, Path]
 
 
 def check_bbox(west: float, south: float, east: float, north: float) -> None:
@@ -189,38 +190,67 @@ def bbox_view(villages: pl.DataFrame, west: float, south: float, east: float, no
     return {"type": "FeatureCollection", "features": features}
 
 
-def _annual(assigned: pl.DataFrame) -> dict[tuple[str, int], tuple[int, float | None]]:
-    grouped = assigned.group_by(["village_code", "year"]).agg(
-        pl.len().alias("n"), pl.col("price").median().alias("median"))
-    return {(code, int(year)): (int(n), float(median) if n >= MIN_MEDIAN_N else None)
-            for code, year, n, median in grouped.iter_rows()}
+def map_view(silver: Silver, boundary: Boundary) -> MapView:
+    """Villages come from the geocoder's cache; a point without a cache entry for this boundary is tested once here."""
+    rows = silver.located.filter((pl.col("kind") == "resale") & pl.col("trade_date").dt.year().is_in(list(YEARS)))
+    missing = rows["village_status"].is_null()
+    if missing.any():
+        pairs = list(rows.filter(missing).select("longitude", "latitude").iter_rows())
+        found = iter(boundary.assigner.assign_pairs(pairs))
+        codes, statuses = [], []
+        for code, status, absent in zip(rows["village_code"], rows["village_status"], missing):
+            if absent:
+                code, status = next(found)
+            codes.append(code)
+            statuses.append(status)
+        rows = rows.with_columns(pl.Series("village_code", codes, dtype=pl.String),
+                                 pl.Series("village_status", statuses, dtype=pl.String))
+    rows = rows.filter(pl.col("village_status") == "assigned").with_columns(year=pl.col("trade_date").dt.year())
+    grouped = rows.group_by(["village_code", "year"]).agg(pl.len().alias("n"), pl.col("price_wan_ping").median())
+    annual = {(code, int(year)): (int(n), float(median) if n >= MIN_MEDIAN_N else None)
+              for code, year, n, median in grouped.iter_rows()}
+    located = dict(rows.group_by("village_code").len().iter_rows())
+    body = json.dumps({"revision": silver.build_id, "boundary_version": BOUNDARY_VERSION,
+                       "points": point_collection(list(rows.select("longitude", "latitude").iter_rows())),
+                       "count": rows.height}, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return MapView(revision=silver.build_id, rows=rows, annual=annual, located=located, body=body, sales=silver.sales)
 
 
-def build_view(day: date, tx: pl.DataFrame) -> View:
-    assigned = tx.filter(pl.col("status") == "assigned")
-    return View(as_of=day.isoformat(), assigned=assigned, annual=_annual(assigned),
-                points=point_collection(list(assigned.select("longitude", "latitude").iter_rows())))
+class SilverMap:
+    """The map view of the served build, made once per build."""
 
+    def __init__(self, source: SilverSource, boundary: Boundary):
+        self._source = source
+        self._boundary = boundary
+        self._lock = threading.Lock()
+        self._view: MapView | None = None
 
-def overview_body(captured: Captured[View]) -> dict:
-    return {"revision": captured.revision, "boundary_version": BOUNDARY_VERSION,
-            "points": captured.data.points, "count": captured.data.assigned.height}
+    def view(self) -> MapView:
+        try:
+            silver = self._source.current()
+            with self._lock:
+                if self._view is None or self._view.revision != silver.build_id:
+                    self._view = None
+                    self._view = map_view(silver, self._boundary)
+                return self._view
+        except Exception as error:
+            logger.warning("map view unavailable error=%s", type(error).__name__)
+            raise HTTPException(503, UNAVAILABLE) from None
 
 
 def ping_wan(median: float | None) -> str | None:
-    """Median TWD/m² as 萬 TWD per 坪 (400/121 m²), one decimal, rounded half up."""
+    """A 萬元/坪 median, one decimal, rounded half up."""
     if median is None:
         return None
-    return str((Decimal(str(median)) * 400 / (121 * 10000)).quantize(Decimal("0.1"), ROUND_HALF_UP))
+    return str(Decimal(str(median)).quantize(Decimal("0.1"), ROUND_HALF_UP))
 
 
-def scope_view(names: dict[str, dict], view: View, code: str) -> dict:
-    located = view.assigned.filter(pl.col("village_code") == code).height
+def scope_view(names: dict[str, dict], view: MapView, code: str) -> dict:
     annual = []
     for year in YEARS:
         n, median = view.annual.get((code, year), (0, None))
         annual.append({"year": year, "n": n, "median": median, "ping_wan": ping_wan(median)})
-    return {"village": {"code": code, **names[code]}, "located": located, "annual": annual}
+    return {"village": {"code": code, **names[code]}, "located": view.located.get(code, 0), "annual": annual}
 
 
 def annual_label(row: dict) -> str:
@@ -228,7 +258,7 @@ def annual_label(row: dict) -> str:
         return "無已定位成交"
     if row["n"] < MIN_MEDIAN_N:
         return "樣本不足"
-    return f"{row['median']:,}".removesuffix(".0") + " 元/m²"
+    return f"{ping_wan(row['median'])} 萬元/坪"
 
 
 def answer_text(scope: dict, question_id: Question) -> str:
@@ -237,41 +267,11 @@ def answer_text(scope: dict, question_id: Question) -> str:
     if question_id == "count":
         return f"{place}：已定位成交 {scope['located']:,} 筆（2022–2026 年）。"
     rows = "；".join(f"{row['year']} 年 {annual_label(row)}（n={row['n']}）" for row in scope["annual"])
-    return f"{place}各年申報單價中位數：{rows}。"
+    return f"{place}各年單價中位數：{rows}。"
 
 
 def classify_chat(question_id: Question) -> IntentResult:
     return pi_classify(PROMPT, f"{PHRASES[question_id]}\n{INTENT_SCHEMA}", IntentResult)
-
-
-def live_source(boundary: Boundary, mains: list[Path], state: Path = STATE) -> LiveSource:
-    """Read committed matches and their cached villages on every capture.
-
-    The transaction cohort (eligible rows, group statistics, conflicts) is prepared only when the Taipei date rolls over.
-    """
-    releases = [path.parent.name for path in mains]
-    cohorts: dict[str, TransactionCohort] = {}
-    bounds = {row["village_code"]: (row["min_lon"] - BBOX_PAD_DEG, row["min_lat"] - BBOX_PAD_DEG,
-                                    row["max_lon"] + BBOX_PAD_DEG, row["max_lat"] + BBOX_PAD_DEG)
-              for row in boundary.table.iter_rows(named=True)}
-
-    def build(day: str, located: list) -> View:
-        cohort = cohorts.get(day)
-        if cohort is None:
-            for old in cohorts.values():
-                old.close()
-            cohorts.clear()
-            cohort = cohorts[day] = TransactionCohort(mains, date.fromisoformat(day))
-        tx = cohort.publish_located(boundary, located)
-        return build_view(date.fromisoformat(day), tx)
-
-    # shortcut: a village read still scans the whole partial index (34 ms simulated at full coverage);
-    # add a longitude-leading index if it gets slow
-    return LiveSource(read=lambda: read_located(state, releases, boundary.sha), build=build,
-                      key=lambda: taipei_today().isoformat(),
-                      evidence=lambda rows: [row[:4] for row in rows],
-                      read_scope=lambda scope: read_located(state, releases, boundary.sha,
-                                                            scope if isinstance(scope, tuple) else bounds[scope]))
 
 
 def _trimmed(value: float) -> str:
@@ -297,35 +297,45 @@ def deal_view(row: dict) -> dict:
              ("管理組織", _text(row, "有無管理組織")), ("備註", _text(row, "備註"))]
     return {"date": trade.isoformat() if trade else None,
             "total": f"{_trimmed(total / 10000)} 萬元" if total else None,
-            "unit": f"{ping_wan(row['price'])} 萬元/坪", "items": [[label, value] for label, value in items if value]}
+            "unit": f"{ping_wan(row['price_wan_ping'])} 萬元/坪", "items": [[label, value] for label, value in items if value]}
 
 
-def deal_lookup(source: LiveSource, mains: list[Path]) -> Callable[[float, float], dict]:
+def deal_lookup(source: SilverMap) -> Callable[[float, float], dict]:
     """The deals drawn as one dot, newest first: every located deal at the coordinate nearest to the click."""
-    paths = {path.parent.name: path for path in mains}
 
     def lookup(longitude: float, latitude: float) -> dict:
-        captured = source.capture((longitude - DEAL_REACH_DEG, latitude - DEAL_REACH_DEG,
-                                   longitude + DEAL_REACH_DEG, latitude + DEAL_REACH_DEG))
-        near = captured.data.assigned
+        view = source.view()
+        near = view.rows.filter(pl.col("longitude").is_between(longitude - DEAL_REACH_DEG, longitude + DEAL_REACH_DEG)
+                                & pl.col("latitude").is_between(latitude - DEAL_REACH_DEG, latitude + DEAL_REACH_DEG))
         distance = (pl.col("longitude") - longitude) ** 2 + (pl.col("latitude") - latitude) ** 2
         spot = near.sort(distance).select("longitude", "latitude").head(1)
         here = near.join(spot, on=["longitude", "latitude"])
         rows = []
-        for (release,), group in here.group_by("source_release_id"):
-            details = (pl.scan_parquet(paths[release])
-                       .filter(pl.col("source_row_id").is_in(group["source_row_id"].to_list()))
+        for (release,), group in here.group_by("release"):
+            details = (pl.scan_parquet(view.sales[release])
+                       .filter(pl.col("source_row_id").is_in(group["row_id"].to_list()))
                        .select(DEAL_COLUMNS).collect())
-            rows += details.join(group.select("source_row_id", "price"), on="source_row_id").to_dicts()
+            rows += details.join(group.select(pl.col("row_id").alias("source_row_id"), "price_wan_ping"),
+                                 on="source_row_id").to_dicts()
         deals = sorted((deal_view(row) for row in rows), key=lambda deal: deal["date"] or "", reverse=True)
-        return {"revision": captured.revision, "n": len(deals), "deals": deals}
+        return {"revision": view.revision, "n": len(deals), "deals": deals}
 
     return lookup
 
 
-def create_app(source: LiveSource, boundary: Boundary,
+def load_valuation_model(hedonic: Path | None, registry: bool) -> dict | None:
+    """The served single model: the registry champion, or a published JSON file, or nothing (estimates off)."""
+    if registry:
+        import scripts.pin_mlflow
+        champion = scripts.pin_mlflow.load_champion()
+        return None if champion is None else champion["payload"]
+    if hedonic is not None:
+        return load_hedonic(hedonic)
+    return None
+
+
+def create_app(source: SilverMap, boundary: Boundary,
                classifier: Callable[[Question], IntentResult] | None = None, *,
-               pin_query: Callable[[PinRequest, date], dict] | None = None,
                conversation: Conversation | None = None,
                pin_overview: Callable[[float, float, date], dict | None] | None = None,
                deals: Callable[[float, float], dict] | None = None,
@@ -372,7 +382,7 @@ def create_app(source: LiveSource, boundary: Boundary,
 
     @app.get("/api/overview")
     def overview():
-        return JSONResponse(overview_body(source.capture()))
+        return Response(source.view().body, media_type="application/json")
 
     @app.get("/api/villages")
     def villages(west: float = Query(...), south: float = Query(...),
@@ -383,18 +393,8 @@ def create_app(source: LiveSource, boundary: Boundary,
     @app.get("/api/scope")
     def scope(village_code: str = Query(..., min_length=1, max_length=32)):
         require_village(village_code)
-        captured = source.capture(village_code)
-        return {"revision": captured.revision, **scope_view(names, captured.data, village_code)}
-
-    @app.post("/api/pin-investigation")
-    def pin_investigation(body: PinRequest, request: Request):
-        require_same_origin_json(request, public_origin)
-        today = taipei_today()
-        try:
-            result = pin_query(body, today) if pin_query is not None else investigate(None, body, today)
-        except Exception:
-            raise HTTPException(503, "落釘調查資料暫時無法使用。") from None
-        return JSONResponse(result)
+        view = source.view()
+        return {"revision": view.revision, **scope_view(names, view, village_code)}
 
     @app.post("/api/deals")
     def deals_at_dot(body: PinPoint, request: Request):
@@ -449,15 +449,15 @@ def create_app(source: LiveSource, boundary: Boundary,
     def chat(body: ChatRequest, request: Request):
         require_same_origin_json(request, public_origin)
         require_village(body.village_code)
-        captured = source.capture(body.village_code)  # the single live read for this action
-        scope_body = scope_view(names, captured.data, body.village_code)
+        view = source.view()
+        scope_body = scope_view(names, view, body.village_code)
         try:
             with tracing_context(enabled=False):
                 reply = graph.invoke({"village_code": body.village_code, "question_id": body.question_id,
                                       "scope": scope_body})["answer"]
         except ChatFailure as error:
             raise HTTPException(error.status, str(error)) from None
-        return {"answer": reply, "village_code": body.village_code, "revision": captured.revision,
+        return {"answer": reply, "village_code": body.village_code, "revision": view.revision,
                 "scope": scope_body}
 
     return app
@@ -468,13 +468,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--public-origin", help="public https origin served through a tunnel, e.g. https://example.com")
     parser.add_argument("--local-qwen", action="store_true", help="use local qwen35-server for pin questions")
-    pin_source = parser.add_mutually_exclusive_group()
-    pin_source.add_argument("--pin-model", type=Path, help="approved pin model JSON (file, no MLflow)")
-    pin_source.add_argument("--pin-registry", action="store_true",
-                            help="serve the champion of each market from data/mlflow; markets without one abstain")
-    parser.add_argument("--presale-points", type=Path, help="official presale point CSV")
-    parser.add_argument("--hedonic", type=Path, help="valuation model JSON from scripts.hedonic_model or scripts.tree_model")
-    parser.add_argument("--history", type=Path, help="validated P0b historical market manifest")
+    model_source = parser.add_mutually_exclusive_group()
+    model_source.add_argument("--hedonic", type=Path, help="valuation model JSON from scripts.hedonic_model or scripts.tree_model")
+    model_source.add_argument("--hedonic-registry", action="store_true",
+                              help="serve the champion of the single model from data/mlflow")
+    # shortcut: accepted and ignored so older start commands keep working; drop it when none are left
+    parser.add_argument("--history", type=Path, help="ignored: the Silver build already includes the history")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
@@ -495,20 +494,14 @@ def main(argv: list[str] | None = None) -> int:
         public_origin = f"https://{parts.hostname}" + (f":{port}" if port is not None else "")
     try:
         boundary = load_boundary(BOUNDARY)
-        mains = release_paths()
-        source = live_source(boundary, mains, STATE)
-        source.capture()
-        archives = raw_archives()
-        pin_query = live_pin_query(mains, archives, STATE, presale_points=args.presale_points,
-                                   model_path=args.pin_model, registry=args.pin_registry)
-        model = load_hedonic(args.hedonic)
-        if args.hedonic is not None and model is None:
+        silver = SilverSource()
+        silver.current()  # fail closed at start when there is no passed build
+        source = SilverMap(silver, boundary)
+        source.view()
+        model = load_valuation_model(args.hedonic, args.hedonic_registry)
+        if (args.hedonic is not None or args.hedonic_registry) and model is None:
             print("WARNING: 估價模型無法使用，估價功能停用。", file=sys.stderr)
-        from app.analysis_history import history_inputs
-        history = history_inputs(args.history) if args.history is not None else None
-        live = LiveAnalysis(mains, archives, STATE, boundary, model=model, rents=release_paths(RENT_RELEASES),
-                            history=history)
-        live._book(taipei_today())  # build the deal book now so the first pin of the day does not wait for it
+        live = LiveAnalysis(silver, boundary, model=model)
         trace = ChatTrace()
         if args.local_qwen:
             conversation = Conversation(qwen.interpret_local, live, taipei_today, model=qwen.MODEL, trace=trace)
@@ -524,8 +517,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: P0b 資料無法載入（{type(error).__name__}）。", file=sys.stderr)
         return 1
     classifier = (lambda question_id: IntentResult(intent=question_id)) if args.local_qwen else classify_chat
-    uvicorn.run(create_app(source, boundary, classifier, pin_query=pin_query, conversation=conversation,
-                           pin_overview=live.overview, deals=deal_lookup(source, mains), public_origin=public_origin),
+    uvicorn.run(create_app(source, boundary, classifier, conversation=conversation,
+                           pin_overview=live.overview, deals=deal_lookup(source), public_origin=public_origin),
                 host="127.0.0.1", port=args.port,
                 proxy_headers=False, access_log=False)
     return 0

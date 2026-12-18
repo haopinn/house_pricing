@@ -1,0 +1,39 @@
+{#- DuckDB macros that reproduce the Python cleaning rules the deal book was built with.
+    tests/test_silver_functions.py loads the SQL between the macro tags directly and checks it against Python. -#}
+{% macro silver_functions() %}
+-- str.strip(): every character for which Python's str.isspace() is true, at both ends.
+CREATE OR REPLACE MACRO py_strip(s) AS regexp_replace(s,
+    '^[\t\n\x0B\x0C\r\x1C-\x1F \x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+|[\t\n\x0B\x0C\r\x1C-\x1F \x{85}\x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+$',
+    '', 'g');
+-- _text(): a missing value is the empty string.
+CREATE OR REPLACE MACRO py_text(s) AS coalesce(py_strip(s), '');
+-- float() reads full-width digits as digits. shortcut: other scripts' decimal digits are not mapped, add them if a source ever uses them.
+CREATE OR REPLACE MACRO py_digits(s) AS translate(s, '０１２３４５６７８９', '0123456789');
+-- The text _number() hands to float(): commas removed, digits mapped, whitespace stripped.
+CREATE OR REPLACE MACRO py_number_text(t) AS py_strip(py_digits(replace(t, ',', '')));
+-- _number(): Python float() grammar (single underscores between digits allowed), finite values only.
+CREATE OR REPLACE MACRO py_number(t) AS CASE
+    WHEN regexp_full_match(py_number_text(t),
+        '[+-]?(?:[0-9](?:_?[0-9])*(?:\.(?:[0-9](?:_?[0-9])*)?)?|\.[0-9](?:_?[0-9])*)(?:[eE][+-]?[0-9](?:_?[0-9])*)?')
+     AND isfinite(TRY_CAST(replace(py_number_text(t), '_', '') AS DOUBLE))
+    THEN TRY_CAST(replace(py_number_text(t), '_', '') AS DOUBLE) END;
+-- roc_date(): exactly seven ASCII digits YYYMMDD, a real calendar date.
+CREATE OR REPLACE MACRO py_roc_date(t) AS CASE WHEN regexp_full_match(t, '[0-9]{7}') THEN
+    CAST(try_strptime(CAST(CAST(substr(t, 1, 3) AS INTEGER) + 1911 AS VARCHAR) || substr(t, 4, 4), '%Y%m%d') AS DATE) END;
+-- _int(): one to three ASCII digits.
+CREATE OR REPLACE MACRO py_int(t) AS CASE WHEN regexp_full_match(t, '[0-9]{1,3}') THEN CAST(t AS BIGINT) END;
+-- age_years(): completed years at the trade date; unknown or negative is NULL.
+CREATE OR REPLACE MACRO py_age_years(completed, trade) AS CASE WHEN completed IS NULL OR completed > trade THEN NULL
+    ELSE CAST(year(trade) - year(completed)
+              - CASE WHEN month(trade) * 100 + day(trade) < month(completed) * 100 + day(completed) THEN 1 ELSE 0 END
+              AS DOUBLE) END;
+-- _county() before the county check: the first matching release suffix is removed.
+CREATE OR REPLACE MACRO lvr_area_name(x) AS CASE
+    WHEN suffix(x, '不動產買賣') THEN left(x, length(x) - 5)
+    WHEN suffix(x, '土地預售屋買賣') THEN left(x, length(x) - 7)
+    WHEN suffix(x, '停車場預售屋買賣') THEN left(x, length(x) - 8)
+    WHEN suffix(x, '預售屋買賣') THEN left(x, length(x) - 5)
+    WHEN suffix(x, '不動產租賃') THEN left(x, length(x) - 5)
+    ELSE x END;
+CREATE OR REPLACE MACRO lvr_area(description) AS lvr_area_name(replace(py_text(description), '台', '臺'));
+{% endmacro %}

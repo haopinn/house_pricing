@@ -1,25 +1,24 @@
-"""Local MLflow tracking and registry for the pin valuation model, plus aggregate serving monitoring.
+"""Local MLflow registry for the served single valuation model, plus aggregate serving monitoring of /api/ask.
 
 Stores (under data/mlflow, not in Git):
-  mlflow.db      MLflow tracking and registry (SQLite), separate from the MOA database
+  mlflow.db      MLflow tracking and registry (SQLite)
   artifacts/     MLflow artifact root
   monitor.db     aggregate request counts only (no coordinates, identifiers or values)
 
 Commands (run from the repo root):
+  python -m scripts.pin_mlflow register-single --model PATH
+  python -m scripts.pin_mlflow promote --version N
+  python -m scripts.pin_mlflow rollback
   python -m scripts.pin_mlflow status
-  python -m scripts.pin_mlflow promote --market resale --version N
-  python -m scripts.pin_mlflow rollback --market resale
   python -m scripts.pin_mlflow monitor-sync [--today YYYY-MM-DD]
 
-Runs are written by python -m scripts.pin_valuation_model (add --no-mlflow to skip).
-Serving reads only the structured JSON artifact of a champion; no pyfunc model is loaded and nothing is unpickled.
+Serving reads only the structured JSON artifact of the champion; no pyfunc model is loaded and nothing is unpickled.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import re
 import sqlite3
 import subprocess
 import sys
@@ -28,19 +27,19 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from scripts.hedonic_model import load_hedonic
+
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "mlflow"
 MLFLOW_DB = DATA / "mlflow.db"
 ARTIFACTS = DATA / "artifacts"
 MONITOR_DB = DATA / "monitor.db"
 TRACKING_URI = f"sqlite:///{MLFLOW_DB}"
-EXPERIMENT = "pin-valuation"
-MONITOR_EXPERIMENT = "pin-monitor"
-MARKETS = ("resale", "presale")
-MODEL_NAMES = {"resale": "pin-valuation-resale", "presale": "pin-valuation-presale"}
+EXPERIMENT = "valuation-single"
+MONITOR_EXPERIMENT = "valuation-monitor"
+MODEL_NAME = "valuation-single"
+PAYLOAD_NAME = "single_model.json"
 ALIAS = "champion"
-PAYLOAD_NAME = "pin_model.json"
-SCHEMA_VERSION = 1
 TAIPEI = ZoneInfo("Asia/Taipei")
 
 try:  # the mlflow extra is optional; the serving path must still import without it
@@ -53,21 +52,20 @@ except Exception:  # noqa: BLE001
 _BASE = _PythonModel or object
 
 
-class PinJsonModel(_BASE):
+class JsonModel(_BASE):
     """Pyfunc wrapper around the structured JSON artifact. Logged as models-from-code: no pickle is stored."""
 
     def load_context(self, context):
-        with open(context.artifacts["pin_model_json"], encoding="utf-8") as handle:
+        with open(context.artifacts["model_json"], encoding="utf-8") as handle:
             self.entry = json.load(handle)
 
     def predict(self, context, model_input, params=None):
-        # Identity only; pricing is done by app.pin_investigation from the same JSON.
-        return {"market": self.entry["market"], "as_of": self.entry["as_of"],
-                "transactions_sha256": self.entry["transactions_sha256"]}
+        # Identity only; pricing is done by app.analysis_query from the same JSON.
+        return {"kind": self.entry["kind"], "version": self.entry["version"], "as_of": self.entry["as_of"]}
 
 
 if _set_model is not None:
-    _set_model(PinJsonModel())
+    _set_model(JsonModel())
 
 
 class RegistryError(Exception):
@@ -105,118 +103,86 @@ def git_commit() -> str:
         return "unknown"
 
 
-def _manifest_sha(data_dir: Path) -> str:
-    try:
-        return str(json.loads((Path(data_dir) / "manifest.json").read_text(encoding="utf-8"))["transactions_sha256"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return "unknown"
+def _numeric_leaves(value, prefix: str = "") -> dict[str, float]:
+    """Every numeric leaf under a dotted key. None, bools, strings and lists are skipped."""
+    if isinstance(value, dict):
+        out: dict[str, float] = {}
+        for key, item in value.items():
+            out.update(_numeric_leaves(item, f"{prefix}.{key}" if prefix else str(key)))
+        return out
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return {}
+    return {prefix: float(value)}
 
 
-def _metrics(diagnostics: dict) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for key in ("usable_rows", "fit_rows", "calibration_rows", "test_rows"):
-        if key in diagnostics:
-            out[f"count.{key}"] = float(diagnostics[key])
-    for name, hold in diagnostics.get("holdouts", {}).items():
-        out[f"holdout.{name}.fit_rows"] = float(hold["fit_rows"])
-        out[f"holdout.{name}.eval_rows"] = float(hold["eval_rows"])
-        if hold.get("n_common") is not None:
-            out[f"holdout.{name}.n_common"] = float(hold["n_common"])
-        for method, mae in (hold.get("mae_wan_ping") or {}).items():
-            if mae is not None:
-                out[f"holdout.{name}.mae.{method}"] = float(mae)
-    for stratum, check in diagnostics.get("calibration", {}).items():
-        for key, value in check.items():
-            if value is not None:
-                out[f"calibration.{stratum}.{key}"] = float(value)
-    return out
+def _version_with_sha(client, sha: str) -> str | None:
+    """A registered version whose source run carries this payload hash, if any."""
+    for mv in client.search_model_versions(f"name='{MODEL_NAME}'"):
+        if client.get_run(mv.run_id).data.tags.get("payload_sha256") == sha:
+            return str(mv.version)
+    return None
 
 
-def _log_published(mlflow, market: str, payload: dict, entry: dict) -> None:
-    model = entry["model"]
-    for key, value in model["variogram"].items():  # variance parameters
-        mlflow.log_metric(f"variogram.{key}", float(value))
-    structured = {"schema_version": SCHEMA_VERSION, "market": market, "status": "published",
-                  "as_of": entry["as_of"], "transactions_sha256": payload["transactions_sha256"],
-                  "radius_m": payload["radius_m"], "model": model, "calibration": entry["calibration"]}
-    text = json.dumps(structured, ensure_ascii=False, sort_keys=True, allow_nan=False,
-                      separators=(",", ":")).encode("utf-8")
-    sha = hashlib.sha256(text).hexdigest()
+def register_single(path: Path) -> str:
+    """Register a published single-model file as a new version of MODEL_NAME, unless its bytes are already registered."""
+    path = Path(path)
+    data = path.read_bytes()
+    payload = load_hedonic(path)
+    if payload is None:
+        raise RegistryError("not a published single model")
+    sha = hashlib.sha256(data).hexdigest()
+    client = _client()
+    existing = _version_with_sha(client, sha)
+    if existing is not None:
+        return existing
+
+    mlflow = _mlflow()
+    _use_experiment(mlflow)
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / PAYLOAD_NAME
-        path.write_bytes(text)
-        mlflow.log_artifact(str(path))
-        mlflow.pyfunc.log_model(
-            name="model",
-            python_model=str(Path(__file__).resolve()),
-            artifacts={"pin_model_json": str(path)},
-            registered_model_name=MODEL_NAMES[market],
-            pip_requirements=["mlflow"],
-        )
-    mlflow.set_tags({"payload_sha256": sha, "qualified": "true"})
+        artifact = Path(tmp) / PAYLOAD_NAME
+        artifact.write_bytes(data)
+        with mlflow.start_run(run_name=f"single-{payload['as_of']}") as run:
+            run_id = run.info.run_id
+            mlflow.set_tags({"payload_sha256": sha, "qualified": "true", "status": "published",
+                             "kind": payload["kind"], "model_version": payload["version"],
+                             "git_commit": git_commit()})
+            mlflow.log_params({"as_of": payload["as_of"], "kind": payload["kind"],
+                               "model_version": payload["version"]})
+            mlflow.log_metrics(_numeric_leaves(payload.get("metrics") or {}))
+            mlflow.log_artifact(str(artifact))
+            mlflow.pyfunc.log_model(
+                name="model",
+                python_model=str(Path(__file__).resolve()),
+                artifacts={"model_json": str(artifact)},
+                registered_model_name=MODEL_NAME,
+                pip_requirements=["mlflow"],
+            )
+    for mv in client.search_model_versions(f"name='{MODEL_NAME}'"):
+        if mv.run_id == run_id:
+            return str(mv.version)
+    raise RegistryError("registered version not found")
 
 
-def _record_market(mlflow, payload: dict, market: str, entry: dict, base: dict, params: dict) -> str:
-    status = entry["status"]
-    with mlflow.start_run(run_name=f"{market}-{payload['as_of']}-{status}") as run:
-        mlflow.set_tags({**base, "market": market, "status": status, "reason": entry.get("reason") or "none",
-                         "qualified": "false"})
-        mlflow.log_params({"as_of": payload["as_of"], "radius_m": str(payload["radius_m"]), **params})
-        mlflow.log_metrics(_metrics(entry.get("diagnostics", {})))
-        if status == "published":
-            _log_published(mlflow, market, payload, entry)
-        return run.info.run_id
-
-
-def record_payload(payload: dict, *, output_name: str, params: dict) -> list[str]:
-    """One MLflow run per market for a completed build, including unavailable markets."""
-    mlflow = _mlflow()
-    _use_experiment(mlflow)
-    base = {"dataset_sha256": payload["transactions_sha256"], "git_commit": git_commit(), "output": output_name}
-    return [_record_market(mlflow, payload, market, payload["markets"][market], base, params) for market in MARKETS]
-
-
-def record_failure(data_dir: Path, reason: str, output_name: str) -> list[str]:
-    """One failed run per market when the build itself raised. Only the exception class name is stored."""
-    mlflow = _mlflow()
-    _use_experiment(mlflow)
-    commit, sha = git_commit(), _manifest_sha(data_dir)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-    run_ids = []
-    for market in MARKETS:
-        with mlflow.start_run(run_name=f"{market}-failed-{stamp}") as run:
-            mlflow.set_tags({"status": "failed", "reason": reason, "market": market, "dataset_sha256": sha,
-                             "git_commit": commit, "output": output_name, "qualified": "false"})
-            run_ids.append(run.info.run_id)
-    return run_ids
-
-
-def _check_payload(payload: dict, market: str) -> None:
-    if (not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION
-            or payload.get("market") != market or payload.get("status") != "published"
-            or not isinstance(payload.get("model"), dict) or not isinstance(payload.get("calibration"), dict)
-            or not isinstance(payload.get("as_of"), str)
-            or not re.fullmatch(r"[a-f0-9]{64}", str(payload.get("transactions_sha256", "")))):
-        raise RegistryError("payload is not a qualified published model")
-
-
-def _verified_payload(client, run_id: str, expected_sha: str | None, market: str) -> dict:
-    """Fetch the JSON artifact from the version's source run and check it against the logged hash."""
+def _verified_payload(client, run_id: str, expected_sha: str | None) -> dict:
+    """Fetch the JSON artifact from the version's source run, check its hash, and accept it only if load_hedonic does."""
     if not expected_sha:
         raise RegistryError("source run has no payload hash")
     with tempfile.TemporaryDirectory() as tmp:
         data = Path(client.download_artifacts(run_id, PAYLOAD_NAME, tmp)).read_bytes()
-    if hashlib.sha256(data).hexdigest() != expected_sha:
-        raise RegistryError("artifact hash does not match the run")
-    payload = json.loads(data.decode("utf-8"))
-    _check_payload(payload, market)
+        if hashlib.sha256(data).hexdigest() != expected_sha:
+            raise RegistryError("artifact hash does not match the run")
+        candidate = Path(tmp) / "candidate.json"
+        candidate.write_bytes(data)
+        payload = load_hedonic(candidate)
+    if payload is None:
+        raise RegistryError("payload is not a published single model")
     return payload
 
 
-def _qualified_version(client, market: str, version: str):
-    mv = client.get_model_version(MODEL_NAMES[market], str(version))
+def _qualified_version(client, version: str):
+    mv = client.get_model_version(MODEL_NAME, str(version))
     tags = client.get_run(mv.run_id).data.tags
-    if tags.get("qualified") != "true" or tags.get("status") != "published" or tags.get("market") != market:
+    if tags.get("qualified") != "true" or tags.get("status") != "published":
         raise RegistryError("version is not a qualified published model")
     return mv, tags
 
@@ -230,56 +196,52 @@ def _alias_version(client, name: str) -> str | None:
         return None
 
 
-def promote(market: str, version: str) -> str | None:
+def promote(version: str) -> str | None:
     """Point champion at a qualified version. Rejects absent, unqualified or tampered artifacts."""
     client = _client()
-    name = MODEL_NAMES[market]
-    mv, tags = _qualified_version(client, market, version)
-    _verified_payload(client, mv.run_id, tags.get("payload_sha256"), market)
-    previous = _alias_version(client, name)
+    mv, tags = _qualified_version(client, version)
+    _verified_payload(client, mv.run_id, tags.get("payload_sha256"))
+    previous = _alias_version(client, MODEL_NAME)
     if previous == str(version):
         return previous
-    client.set_model_version_tag(name, str(version), "previous_champion", previous or "")
-    client.set_model_version_tag(name, str(version), "promoted_at", datetime.now(UTC).isoformat(timespec="seconds"))
-    client.set_registered_model_alias(name, ALIAS, str(version))
+    client.set_model_version_tag(MODEL_NAME, str(version), "previous_champion", previous or "")
+    client.set_model_version_tag(MODEL_NAME, str(version), "promoted_at",
+                                 datetime.now(UTC).isoformat(timespec="seconds"))
+    client.set_registered_model_alias(MODEL_NAME, ALIAS, str(version))
     return previous
 
 
-def rollback(market: str) -> str:
+def rollback() -> str:
     """Restore the champion recorded on the current champion's previous_champion tag."""
     client = _client()
-    name = MODEL_NAMES[market]
-    current = client.get_model_version_by_alias(name, ALIAS)
+    current = client.get_model_version_by_alias(MODEL_NAME, ALIAS)
     target = current.tags.get("previous_champion")
     if not target:
         raise RegistryError("no previous champion recorded")
-    mv, tags = _qualified_version(client, market, target)
-    _verified_payload(client, mv.run_id, tags.get("payload_sha256"), market)
-    client.set_model_version_tag(name, target, "rolled_back_from", str(current.version))
-    client.set_registered_model_alias(name, ALIAS, target)
+    mv, tags = _qualified_version(client, target)
+    _verified_payload(client, mv.run_id, tags.get("payload_sha256"))
+    client.set_model_version_tag(MODEL_NAME, target, "rolled_back_from", str(current.version))
+    client.set_registered_model_alias(MODEL_NAME, ALIAS, target)
     return target
 
 
-def load_champions() -> dict[str, dict]:
-    """Champion per market for serving. A missing alias or failed check drops only that market."""
+def load_champion() -> dict | None:
+    """The served single model: version, run, payload hash and payload. None (with a type-name warning) if unavailable."""
     if not MLFLOW_DB.exists():
-        print("WARNING: MLflow registry not found; all markets abstain", file=sys.stderr)
-        return {}
-    client = _client()
-    champions: dict[str, dict] = {}
-    for market in MARKETS:
-        try:
-            mv = client.get_model_version_by_alias(MODEL_NAMES[market], ALIAS)
-            tags = client.get_run(mv.run_id).data.tags
-            if tags.get("qualified") != "true" or tags.get("status") != "published" or tags.get("market") != market:
-                raise RegistryError("champion is not qualified")
-            payload = _verified_payload(client, mv.run_id, tags.get("payload_sha256"), market)
-        except Exception as error:  # abstain for this market only; the reason is a type name
-            print(f"WARNING: {market} champion unavailable ({type(error).__name__}); abstaining", file=sys.stderr)
-            continue
-        champions[market] = {"version": str(mv.version), "run_id": mv.run_id,
-                             "payload_sha256": tags["payload_sha256"], "payload": payload}
-    return champions
+        print("WARNING: MLflow registry not found; estimates are off", file=sys.stderr)
+        return None
+    try:
+        client = _client()
+        mv = client.get_model_version_by_alias(MODEL_NAME, ALIAS)
+        tags = client.get_run(mv.run_id).data.tags
+        if tags.get("qualified") != "true" or tags.get("status") != "published":
+            raise RegistryError("champion is not qualified")
+        payload = _verified_payload(client, mv.run_id, tags.get("payload_sha256"))
+    except Exception as error:  # estimates are switched off; the reason is a type name only
+        print(f"WARNING: champion unavailable ({type(error).__name__}); estimates are off", file=sys.stderr)
+        return None
+    return {"version": str(mv.version), "run_id": mv.run_id, "payload_sha256": tags["payload_sha256"],
+            "payload": payload}
 
 
 MONITOR_SCHEMA = (
@@ -298,11 +260,12 @@ MONITOR_UPSERT = (
 
 
 def record_pin(market: str, version: str, status: str, width: float, elapsed_ms: float, day: date,
-               path: Path = MONITOR_DB) -> None:
+               path: Path | None = None) -> None:
     """Add one request to its day aggregate. Never raises: on lock contention or any failure the count is dropped."""
+    target = path or MONITOR_DB
     try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        con = sqlite3.connect(path, timeout=0.2, isolation_level=None)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        con = sqlite3.connect(target, timeout=0.2, isolation_level=None)
         try:
             con.execute("PRAGMA journal_mode=WAL")
             for statement in MONITOR_SCHEMA:
@@ -327,15 +290,16 @@ def _monitor_run(client, con: sqlite3.Connection, experiment_id: str, market: st
     return run.info.run_id
 
 
-def monitor_sync(today: date, path: Path = MONITOR_DB) -> int:
+def monitor_sync(today: date, path: Path | None = None) -> int:
     """Log each completed (day, market) aggregate once. Steps are day ordinals, so they increase per run."""
-    if not path.exists():
+    target = path or MONITOR_DB
+    if not target.exists():
         return 0
     mlflow = _mlflow()
     client = _client()
     experiment_id = _use_experiment(mlflow, MONITOR_EXPERIMENT)
     logged = 0
-    con = sqlite3.connect(path, timeout=5, isolation_level=None)
+    con = sqlite3.connect(target, timeout=5, isolation_level=None)
     try:
         for statement in MONITOR_SCHEMA:
             con.execute(statement)
@@ -364,26 +328,31 @@ def monitor_sync(today: date, path: Path = MONITOR_DB) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("status", help="show the champion per market")
+    s = sub.add_parser("register-single", help="register a published single-model file as a new version")
+    s.add_argument("--model", type=Path, required=True)
     p = sub.add_parser("promote", help="point champion at a qualified version")
-    p.add_argument("--market", choices=MARKETS, required=True)
     p.add_argument("--version", required=True)
-    r = sub.add_parser("rollback", help="restore the previous champion")
-    r.add_argument("--market", choices=MARKETS, required=True)
+    sub.add_parser("rollback", help="restore the previous champion")
+    sub.add_parser("status", help="show the champion")
     m = sub.add_parser("monitor-sync", help="log completed-day monitoring aggregates to MLflow")
     m.add_argument("--today", type=date.fromisoformat, help="default: today in Asia/Taipei")
     args = parser.parse_args(argv)
     try:
-        if args.command == "status":
-            champions = load_champions()
-            print(json.dumps({k: {"version": v["version"], "run_id": v["run_id"],
-                                  "payload_sha256": v["payload_sha256"], "as_of": v["payload"]["as_of"]}
-                              for k, v in champions.items()}, indent=2, sort_keys=True))
+        if args.command == "register-single":
+            print(register_single(args.model))
         elif args.command == "promote":
-            previous = promote(args.market, args.version)
-            print(f"{args.market} champion -> {args.version} (previous: {previous or 'none'})")
+            previous = promote(args.version)
+            print(f"champion -> {args.version} (previous: {previous or 'none'})")
         elif args.command == "rollback":
-            print(f"{args.market} champion -> {rollback(args.market)}")
+            print(f"champion -> {rollback()}")
+        elif args.command == "status":
+            champion = load_champion()
+            if champion is None:
+                print("none")
+            else:
+                print(json.dumps({"version": champion["version"], "payload_sha256": champion["payload_sha256"],
+                                  "as_of": champion["payload"]["as_of"],
+                                  "model_version": champion["payload"]["version"]}, indent=2, sort_keys=True))
         elif args.command == "monitor-sync":
             today = args.today or datetime.now(TAIPEI).date()
             print(f"logged {monitor_sync(today)} monitor values")
